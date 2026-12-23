@@ -1,12 +1,12 @@
 // Registry of every game item, aligned with the coal -> rocket progression
 // (phase 6).
 //
-// NOTE: the plan's "factuanti:stone" item is OMITTED — the terrain node
-// factuanti:stone is already an item (auto ITEM_NODE), re-registering it
-// under that name would collide. Items backed by nodes (solar_panel,
-// battery) are in the registry (ids for recipes/dropdowns) but their C++
-// registration is skipped — the node already auto-registers the ITEM_NODE
-// of the same name.
+// NOTE: items backed by nodes (stone, solar_panel, battery) are in the
+// registry so their names resolve for recipes and dropdowns, but their C++
+// registration is skipped — the node already auto-registers an ITEM_NODE of
+// the same name (see node_registration.cpp). Stone was originally omitted;
+// it is now included (F03) because the concrete chain consumes stone as
+// aggregate.
 
 /// A game item.
 #[derive(Clone, Debug)]
@@ -29,13 +29,24 @@ impl ItemRegistry {
     pub fn load() -> Self {
         let items = vec![
             // Tier 0: surface resources
-            // (stone omitted — the factuanti:stone node is already an item)
             GameItem {
                 id: 2,
                 name: "factuanti:coal",
                 display_name: "Coal",
                 texture: "factuanti_item_coal.png",
                 stack_max: 999,
+                tier: 0,
+            },
+            // Stone is node-backed (the factuanti:stone node auto-registers
+            // the ITEM_NODE; C++ skips re-registering it). It is in the
+            // registry so the concrete chain can consume it as aggregate.
+            // stack_max matches the C++ ITEM_NODE limit (99).
+            GameItem {
+                id: 3,
+                name: "factuanti:stone",
+                display_name: "Stone",
+                texture: "factuanti_stone.png",
+                stack_max: 99,
                 tier: 0,
             },
             // Tier 1: basic ores
@@ -668,10 +679,106 @@ impl ItemRegistry {
     pub fn len(&self) -> usize {
         self.items.len()
     }
+
+    pub fn id_space(&self) -> u32 {
+        self.items
+            .iter()
+            .map(|i| i.id)
+            .max()
+            .map(|max| max as u32 + 1)
+            .unwrap_or(0)
+    }
+
+    /// Single stack-limit source for an item id (F03). `None` marks an
+    /// unknown/gap id — callers must reject it and never fall back to a
+    /// fabricated limit (F03 §5). Valid limits are 1..=65535.
+    pub fn stack_max_of(&self, id: u16) -> Option<u32> {
+        self.get(id).map(|i| i.stack_max)
+    }
+
+    /// Registry entries sorted by id — the single ordering shared by item
+    /// dropdowns and their selection→id mapping (F03 §4). Dropdown
+    /// selection 1 is "None"; selection k>1 maps to `sorted_entries()[k-2]`.
+    /// Iterating real entries (not a dense `1..len` range) is what keeps
+    /// sparse high ids (raw ores, gangue, oil, rocket) selectable.
+    pub fn sorted_entries(&self) -> Vec<&GameItem> {
+        let mut entries: Vec<&GameItem> = self.items.iter().collect();
+        entries.sort_by_key(|i| i.id);
+        entries
+    }
 }
 
 impl Default for ItemRegistry {
     fn default() -> Self {
         Self::load()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// F03 §6: every unified entry round-trips to a valid nonzero stack
+    /// limit, and unknown/gap ids are rejected (None) — never a fabricated
+    /// fallback limit.
+    #[test]
+    fn stack_max_of_matches_every_entry_and_rejects_unknowns() {
+        let reg = ItemRegistry::load();
+        // Every registered entry: limit matches the registry and is in range.
+        for item in reg.all() {
+            let limit = reg.stack_max_of(item.id);
+            assert_eq!(
+                limit,
+                Some(item.stack_max),
+                "limit mismatch for {}",
+                item.name
+            );
+            let l = limit.unwrap();
+            assert!(
+                (1..=65535).contains(&l),
+                "limit out of range for {}",
+                item.name
+            );
+        }
+        // Node-backed items (solar_panel=60, battery=61) and sparse raw/gangue
+        // ids all resolve.
+        assert!(reg.stack_max_of(60).is_some());
+        assert!(reg.stack_max_of(61).is_some());
+        assert!(reg.stack_max_of(201).is_some()); // raw_coal_normal
+        assert!(reg.stack_max_of(260).is_some()); // gangue
+                                                  // Unknown ids return None — id 0 is the reserved "empty" sentinel,
+                                                  // not a real item; 65535 is past the id space.
+        assert!(reg.stack_max_of(0).is_none());
+        assert!(reg.stack_max_of(65535).is_none());
+    }
+
+    /// F03 §4: the dropdown ordering is the registry sorted by id — it must
+    /// include every real entry (no gap placeholders) and the sparse high
+    /// ids a dense `1..len` iteration would have omitted.
+    #[test]
+    fn sorted_entries_is_sorted_and_covers_sparse_ids() {
+        let reg = ItemRegistry::load();
+        let entries = reg.sorted_entries();
+        // Sorted by id, ascending.
+        for w in entries.windows(2) {
+            assert!(
+                w[0].id < w[1].id,
+                "not sorted: {} then {}",
+                w[0].id,
+                w[1].id
+            );
+        }
+        // One entry per registry item, every one named (no gap placeholders).
+        assert_eq!(entries.len(), reg.len());
+        for e in &entries {
+            assert!(!e.name.is_empty(), "empty-named entry id {}", e.id);
+        }
+        // Sparse high ids present (raw grade + gangue) — the dense bug dropped
+        // everything past the entry count.
+        assert!(
+            entries.iter().any(|e| e.id == 201),
+            "raw_coal_normal missing"
+        );
+        assert!(entries.iter().any(|e| e.id == 260), "gangue missing");
     }
 }

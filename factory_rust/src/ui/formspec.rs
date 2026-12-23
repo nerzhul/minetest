@@ -120,11 +120,9 @@ fn build_machine_formspec(
 
     // Barre de progression
     if let Some(r) = recipe {
-        let pct = if r.time_ticks > 0 {
-            ((machine.progress as u32 * 100) / r.time_ticks).min(100)
-        } else {
-            0
-        };
+        let pct = (machine.progress * 100)
+            .checked_div(r.time_ticks)
+            .map_or(0, |v| v.min(100));
         fs.push_str(&format!(
             "label[0,0.8;Progress: {}% ({}/{})]",
             pct, machine.progress, r.time_ticks
@@ -239,11 +237,9 @@ fn build_fluid_formspec(
     capacity: u32,
 ) -> String {
     let p = pos_str(pos);
-    let pct = if capacity > 0 {
-        ((volume * 100) / capacity).min(100)
-    } else {
-        0
-    };
+    let pct = (volume * 100)
+        .checked_div(capacity)
+        .map_or(0, |v| v.min(100));
 
     let mut fs = String::new();
     let is_boiler = info.description.contains("Boiler");
@@ -331,11 +327,15 @@ fn build_container_formspec(info: &NodeFactuantiInfo, pos: BlockPos) -> String {
 fn item_dropdown_items() -> String {
     let registry = content::item_registry();
     let mut items = String::from("None");
-    for id in 1..registry.len() as u16 {
-        let name = registry.id_to_name(id);
-        let pretty = name
+    // F03 §4: iterate the real registry entries sorted by id — not a dense
+    // `1..len` range, which showed empty gap entries and omitted every
+    // sparse high id (raw ores, gangue, oil, rocket). Selection k>1 maps to
+    // sorted_entries()[k-2] (see apply_logistics_config).
+    for entry in registry.sorted_entries() {
+        let pretty = entry
+            .name
             .strip_prefix("factuanti:")
-            .unwrap_or(name)
+            .unwrap_or(entry.name)
             .replace('_', " ");
         items.push(',');
         items.push_str(&escape(&pretty));
@@ -577,6 +577,17 @@ mod tests {
         let mut sim = FactorySim::new(2);
         let pos = bp(0, 0, 0);
         sim.add_machine(pos, MachineType::Generator);
+        // F05/6.4: production is fuel-driven (starts at zero). Fuel it with
+        // coal and tick so the formspec shows the actual produced output.
+        sim.machine_put_input(
+            pos,
+            ItemStack {
+                item_id: 2, // purified coal (4 heat -> 100 EU/tick)
+                count: 10,
+            },
+            0,
+        );
+        sim.tick_blocking();
         let fs = build_node_formspec(&sim, pos, "factuanti:generator_coal").unwrap();
         assert!(fs.contains("Coal Generator (0,0,0)"), "title: {}", fs);
         assert!(fs.contains("Production: 100 EU/tick"), "production: {}", fs);

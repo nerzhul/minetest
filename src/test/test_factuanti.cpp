@@ -9,6 +9,8 @@
 #include "factuanti/formspec_bridge.h"
 #include "factuanti/node_registration.h"
 #include "factuanti/ore_registration.h"
+#include "factuanti/placement.h"
+#include "factuanti/craft_registration.h"
 #include "itemdef.h"
 #include "mapgen/mg_ore.h"
 #include "nodedef.h"
@@ -16,6 +18,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <vector>
 
 // === Vérifications d'ABI (POD Rust ↔ C++) =================================
 // Les tailles/offsets ci-dessous ont été mesurés côté Rust
@@ -27,8 +30,8 @@ static_assert(sizeof(StateChangePayloadPod) == 4,
 		"ABI: StateChangePayloadPod");
 static_assert(sizeof(ProgressPayloadPod) == 4,
 		"ABI: ProgressPayloadPod");
-static_assert(sizeof(CyclePayloadPod) == 16,
-		"ABI: CyclePayloadPod (phase 6b: 2 inputs + 2 outputs)");
+static_assert(sizeof(CyclePayloadPod) == 32,
+		"ABI: CyclePayloadPod (F11: 4 inputs + 4 outputs)");
 static_assert(sizeof(NodeChangePayloadPod) == 8,
 		"ABI: NodeChangePayloadPod");
 static_assert(sizeof(InventoryPayloadPod) == 6,
@@ -41,10 +44,10 @@ static_assert(sizeof(TurbinePowerPayloadPod) == 4,
 		"ABI: TurbinePowerPayloadPod");
 static_assert(sizeof(MilestonePayloadPod) == 16,
 		"ABI: MilestonePayloadPod (u8 + padding + pointeur, align 8)");
-static_assert(sizeof(DeltaPayloadPod) == 16,
-		"ABI: DeltaPayloadPod (union, align 8 — élargie par MilestonePayload)");
+static_assert(sizeof(DeltaPayloadPod) == 32,
+		"ABI: DeltaPayloadPod (union, align 8 — widened by CyclePayload 4/4)");
 static_assert(sizeof(BlockPosPod) == 6, "ABI: BlockPosPod");
-static_assert(sizeof(SimDeltaPod) == 32, "ABI: SimDeltaPod");
+static_assert(sizeof(SimDeltaPod) == 48, "ABI: SimDeltaPod");
 static_assert(offsetof(SimDeltaPod, payload) == 16,
 		"ABI: SimDeltaPod::payload offset");
 static_assert(sizeof(SimItemStackPod) == 4, "ABI: SimItemStackPod");
@@ -117,10 +120,26 @@ TEST_CASE("Factuanti: mapping item_id <-> nom", "[factuanti]")
 	CHECK(bridge.itemIdToName(1).empty()); // id inutilisé
 	CHECK(bridge.itemIdToName(999).empty());
 
+	// Phase 6b: sparse high ids must round-trip — the id space reaches 260
+	// (raw ore 200-259, gangue 260), so iterating only the entry count
+	// would truncate them.
+	CHECK(bridge.itemIdToName(90) == "factuanti:crude_oil_barrel");
+	CHECK(bridge.itemIdToName(91) == "factuanti:rocket_fuel_barrel");
+	CHECK(bridge.itemIdToName(100) == "factuanti:rocket_structure");
+	CHECK(bridge.itemIdToName(104) == "factuanti:rocket_fairing");
+	CHECK(bridge.itemIdToName(201) == "factuanti:raw_coal_normal");
+	CHECK(bridge.itemIdToName(259) == "factuanti:raw_uranium_ore_pure");
+	CHECK(bridge.itemIdToName(260) == "factuanti:gangue");
+
 	CHECK(bridge.itemNameToId("factuanti:iron_ore") == 10);
 	CHECK(bridge.itemNameToId("factuanti:gear") == 24);
 	CHECK(bridge.itemNameToId("factuanti:coal") == 2);
 	CHECK(bridge.itemNameToId("inconnu:item") == 0);
+	CHECK(bridge.itemNameToId("factuanti:crude_oil_barrel") == 90);
+	CHECK(bridge.itemNameToId("factuanti:rocket_structure") == 100);
+	CHECK(bridge.itemNameToId("factuanti:raw_coal_normal") == 201);
+	CHECK(bridge.itemNameToId("factuanti:raw_uranium_ore_pure") == 259);
+	CHECK(bridge.itemNameToId("factuanti:gangue") == 260);
 }
 
 TEST_CASE("Factuanti: machineTypeFromNodeName", "[factuanti]")
@@ -131,6 +150,118 @@ TEST_CASE("Factuanti: machineTypeFromNodeName", "[factuanti]")
 	CHECK(factuanti::machineTypeFromNodeName("factuanti:generator_coal") == MTP_GENERATOR);
 	CHECK(factuanti::machineTypeFromNodeName("factuanti:purifier_mk1") == MTP_PURIFIER);
 	CHECK(factuanti::machineTypeFromNodeName("factuanti:chest") == 255);
+}
+
+// === F01 native placement: pure decision helpers ============================
+// The side-effecting adapter (addNodeWithEvent + item consumption) needs the
+// F09 stock-client harness; these pure helpers carry the placement rules that
+// the adapter mirrors from core.item_place_node / Game::nodePlacement.
+
+TEST_CASE("Factuanti: placement — param2 facedir/wallmounted (F01)", "[factuanti]")
+{
+	// Belts are CPT2_FACEDIR: cardinal direction from player to node,
+	// computed as (under - player) — the client prediction formula, so the
+	// server placement matches what the client predicted.
+	const v3s16 under(0, 0, 0);
+	const v3s16 above(0, 1, 0);
+	// Player south (+Z): dir = (0,0,-5), |Z| dominant negative -> 2.
+	CHECK(factuanti::placementParam2(CPT2_FACEDIR, under, above,
+			v3s16(0, 0, 5)) == 2);
+	// Player north (-Z): dir.Z positive -> 0.
+	CHECK(factuanti::placementParam2(CPT2_FACEDIR, under, above,
+			v3s16(0, 0, -5)) == 0);
+	// Player west (-X): dir.X positive -> 1.
+	CHECK(factuanti::placementParam2(CPT2_FACEDIR, under, above,
+			v3s16(-5, 0, 0)) == 1);
+	// Player east (+X): dir.X negative -> 3.
+	CHECK(factuanti::placementParam2(CPT2_FACEDIR, under, above,
+			v3s16(5, 0, 0)) == 3);
+	// A node without param2 semantics always places with param2 0.
+	CHECK(factuanti::placementParam2(CPT2_NONE, under, above,
+			v3s16(0, 0, 5)) == 0);
+	// Wallmounted: dir = under - above = (0,-1,0), |Y| dominant negative
+	// -> 1.
+	CHECK(factuanti::placementParam2(CPT2_WALLMOUNTED, under, above,
+			v3s16(0, 0, 0)) == 1);
+}
+
+TEST_CASE("Factuanti: placement — buildable_to target resolution (F01)", "[factuanti]")
+{
+	const v3s16 under(1, 2, 3);
+	const v3s16 above(1, 3, 3);
+	v3s16 place_to;
+	factuanti::PlaceReject reject;
+
+	// Under buildable (replaceable, e.g. snow) -> place into under.
+	CHECK(factuanti::resolvePlaceTarget(true, true, under, above,
+			place_to, reject));
+	CHECK(place_to == under);
+	CHECK(reject == factuanti::PlaceReject::None);
+
+	// Only above buildable -> place into above.
+	CHECK(factuanti::resolvePlaceTarget(false, true, under, above,
+			place_to, reject));
+	CHECK(place_to == above);
+	CHECK(reject == factuanti::PlaceReject::None);
+
+	// Neither buildable -> rejection, no placement.
+	CHECK(!factuanti::resolvePlaceTarget(false, false, under, above,
+			place_to, reject));
+	CHECK(reject == factuanti::PlaceReject::NotBuildable);
+}
+
+// === F06 player crafts: the Rust core emits validated craft definitions =====
+// The full CraftDefManager + getCraftResult path needs the F09 stock-client
+// harness (an IGameDef); this test verifies the Rust content, validation and
+// the POD ABI at the FFI boundary.
+
+static std::vector<std::string> g_craft_test_outputs;
+static std::vector<std::string> g_craft_test_inputs;
+static std::vector<uint16_t> g_craft_test_input_counts;
+static std::vector<uint16_t> g_craft_test_output_counts;
+
+extern "C" void factuanti_test_craft_callback(const CraftDefPod *pod)
+{
+	if (!pod || !pod->output || !pod->input)
+		return;
+	// Copy the strings: the POD pointers are only valid during the call.
+	g_craft_test_outputs.emplace_back(pod->output);
+	g_craft_test_inputs.emplace_back(pod->input);
+	g_craft_test_input_counts.push_back(pod->input_count);
+	g_craft_test_output_counts.push_back(pod->output_count);
+}
+
+TEST_CASE("Factuanti: FFI — player crafts (F06)", "[factuanti]")
+{
+	g_craft_test_outputs.clear();
+	g_craft_test_inputs.clear();
+	g_craft_test_input_counts.clear();
+	g_craft_test_output_counts.clear();
+
+	const uint32_t count = factory_register_crafts(factuanti_test_craft_callback);
+	CHECK(count == 4);
+	CHECK(g_craft_test_outputs.size() == 4);
+
+	// Every Tier-1 craft: a single stone input within the 3×3 grid.
+	for (size_t i = 0; i < g_craft_test_outputs.size(); i++) {
+		CHECK(g_craft_test_inputs[i] == "factuanti:stone");
+		CHECK(g_craft_test_input_counts[i] >= 1);
+		CHECK(g_craft_test_input_counts[i] <= 9);
+		CHECK(g_craft_test_output_counts[i] == 1);
+	}
+
+	// The four Tier-1 outputs are each present exactly once.
+	auto count_of = [&](const std::string &name) {
+		uint32_t n = 0;
+		for (const auto &o : g_craft_test_outputs)
+			if (o == name)
+				n++;
+		return n;
+	};
+	CHECK(count_of("factuanti:furnace_mk1") == 1);
+	CHECK(count_of("factuanti:chest") == 1);
+	CHECK(count_of("factuanti:generator_coal") == 1);
+	CHECK(count_of("factuanti:purifier_mk1") == 1);
 }
 
 // === FFI simulation : cycle complet sans environnement ======================
@@ -673,9 +804,11 @@ TEST_CASE("Factuanti: FFI — soumission config trieur appliquée",
 	const int16_t x = 0, y = 0, z = 0;
 	CHECK(factory_add_logistics(handle, x, y, z, 0, 0)); // Sorter, avant Nord
 
-	// Configuration via soumission formspec : SortByType (mode 4),
-	// minerai (filter/sort index 2 → item 1) → sortie 0,
-	// charbon (index 6 → item 5) → sortie 2.
+	// Configuration via formspec submit: SortByType (mode 4) with two sort
+	// mappings. Selections resolve to real item ids through the registry
+	// sorted order (F03 §4), not the former dense "id = n-1" assumption.
+	// This checks the submit applies without error — item routing itself is
+	// covered by the Rust logistics tests (no pure-FFI belt item injection).
 	CHECK(factory_handle_formspec_submit(handle, x, y, z,
 			"sorter_mode=4\nsort_out0=2\nsort_out2=6\n"));
 

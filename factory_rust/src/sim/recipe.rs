@@ -25,16 +25,20 @@ impl RecipeSlot {
 
 /// A machine recipe.
 ///
-/// Phase 6b: extended to bounded 2-input / 2-output lists (the original
-/// 1->1 format could not express purification: 4 raw ore -> concentrate +
-/// gangue in one cycle). Existing 1->1 recipes leave the second slot empty.
+/// Bounded 4-input / 4-output lists. Phase 6b extended the original 1->1
+/// format to 2/2 (purification: 4 raw ore -> concentrate + gangue in one
+/// cycle); F11 expanded it to 4/4 so multi-input chains (solar: glass +
+/// silver + copper) fit within the fixed CyclePayload FFI boundary. Recipes
+/// with fewer slots leave the trailing slots empty (item 0 = absent).
 #[derive(Clone, Debug)]
 pub struct Recipe {
     pub id: u16,
-    /// Inputs consumed per cycle (up to 2, item 0 = absent).
-    pub inputs: [RecipeSlot; 2],
-    /// Outputs produced per cycle (up to 2, item 0 = absent).
-    pub outputs: [RecipeSlot; 2],
+    /// Inputs consumed per cycle (up to 4, item 0 = absent). Expanded from
+    /// 2 to 4 (F11: solar needs glass + silver + copper) to match the
+    /// 4-input/4-output CyclePayload FFI boundary.
+    pub inputs: [RecipeSlot; 4],
+    /// Outputs produced per cycle (up to 4, item 0 = absent).
+    pub outputs: [RecipeSlot; 4],
     /// Cycle duration in ticks (20 TPS = 50ms per tick).
     pub time_ticks: u32,
     /// Required machine type.

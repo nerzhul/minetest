@@ -8,7 +8,7 @@
 
 use super::delta::{DeltaType, SimDelta};
 use super::machine::{
-    fuel_heat, ItemStack, MachineState, MachineType, BOIL_FUEL_HEAT, MINER_CYCLE_TICKS,
+    fuel_heat, stack_limit, ItemStack, MachineState, MachineType, BOIL_FUEL_HEAT, MINER_CYCLE_TICKS,
 };
 use super::{BlockPos, FactorySim};
 
@@ -24,12 +24,14 @@ const ITEM_RAW_COAL_PURE: u16 = 203;
 const ITEM_GANGUE: u16 = 260;
 const ITEM_CEMENT: u16 = 31;
 const ITEM_CONCRETE: u16 = 32;
+// F03: stone is node-backed (id 3), added to the registry for the concrete chain.
+const ITEM_STONE: u16 = 3;
 
 fn sim_with_threads() -> FactorySim {
     FactorySim::new(4)
 }
 
-fn poll(sim: &mut FactorySim, buffer: &mut Vec<SimDelta>) -> Vec<SimDelta> {
+fn poll(sim: &mut FactorySim, buffer: &mut [SimDelta]) -> Vec<SimDelta> {
     // NOTE: the buffer is a fixed-capacity arena — poll_deltas fills the
     // first entries. We copy the first n without modifying the buffer (a
     // drain() would permanently reshuffle it).
@@ -71,6 +73,64 @@ fn recipe_validation() {
     assert!(!sim.set_machine_recipe(furnace, 999));
     // Unknown machine
     assert!(!sim.set_machine_recipe(BlockPos { x: 999, y: 0, z: 0 }, 0));
+}
+
+#[test]
+fn steel_recipes_require_iron_and_coal() {
+    // F11: steel = iron_ingot x2 + coal x1 -> steel_ingot x1. The old recipes
+    // used iron alone (coal was a comment-only intention); verify both the
+    // furnace and electric-furnace steel recipes now take coal as a real
+    // second input. Identified by the iron_ingot x2 first input (the only
+    // furnace/EF recipe with that input — iron_plate uses iron x1).
+    let sim = sim_with_threads();
+    for machine in [MachineType::Furnace, MachineType::ElectricFurnace] {
+        let steel = sim
+            .recipes()
+            .all()
+            .iter()
+            .find(|r| {
+                r.machine_type == machine
+                    && r.inputs[0].item == ITEM_IRON_INGOT
+                    && r.inputs[0].count == 2
+            })
+            .expect("steel recipe not found");
+        assert!(steel.inputs[1].is_used(), "steel needs a second input");
+        assert_eq!(steel.inputs[1].item, ITEM_COAL);
+        assert_eq!(steel.inputs[1].count, 1);
+        assert!(steel.outputs[0].is_used());
+    }
+}
+
+#[test]
+fn solar_recipe_uses_glass_silver_copper() {
+    // F11: solar panel = glass x2 + silver_ingot x1 + copper_plate x2 ->
+    // solar_panel x1. Three DISTINCT input types within the 4-slot FFI
+    // boundary — proves the multi-type input path end to end.
+    let sim = sim_with_threads();
+    const ITEM_GLASS: u16 = 34;
+    const ITEM_SILVER_INGOT: u16 = 51;
+    const ITEM_COPPER_PLATE: u16 = 23;
+    const ITEM_SOLAR_PANEL: u16 = 60;
+
+    let solar = sim
+        .recipes()
+        .all()
+        .iter()
+        .find(|r| r.machine_type == MachineType::Assembler && r.outputs[0].item == ITEM_SOLAR_PANEL)
+        .expect("solar recipe not found");
+
+    assert_eq!(solar.inputs[0].item, ITEM_GLASS);
+    assert_eq!(solar.inputs[0].count, 2);
+    assert_eq!(solar.inputs[1].item, ITEM_SILVER_INGOT);
+    assert_eq!(solar.inputs[1].count, 1);
+    assert_eq!(solar.inputs[2].item, ITEM_COPPER_PLATE);
+    assert_eq!(solar.inputs[2].count, 2);
+    assert!(
+        !solar.inputs[3].is_used(),
+        "solar uses 3 of the 4 input slots"
+    );
+    assert_eq!(solar.outputs[0].count, 1);
+    assert!(!solar.outputs[1].is_used());
 }
 
 #[test]
@@ -291,39 +351,94 @@ fn furnace_output_full_state() {
     power_machine(&mut sim, p);
     sim.set_machine_recipe(p, 0);
 
-    // Entrée maximale : 4 slots × 99 minerai = 396 (plafond MAX_STACK_SIZE)
-    for slot in 0..4u8 {
-        assert!(sim.machine_put_input(
+    // Phase 6b.3: fill every output slot to the registry ceiling (999
+    // ingots). Reaching that through production would take ~4000 cycles,
+    // so the slots are set directly via the test-only helper.
+    let ingot_limit = stack_limit(ITEM_IRON_INGOT) as u16;
+    for slot in 0..4 {
+        sim.debug_set_output_slot(
             p,
-            ItemStack {
-                item_id: ITEM_IRON_ORE,
-                count: 99
-            },
             slot,
-        ));
+            ItemStack {
+                item_id: ITEM_IRON_INGOT,
+                count: ingot_limit,
+            },
+        );
     }
-
-    // 396 cycles remplissent les 4 slots de sortie (99 lingots chacun).
-    // On draine les deltas régulièrement (sinon la queue s'accumule et
-    // le dernier poll ne verrait que les premiers deltas).
-    let mut buffer = vec![SimDelta::dummy(); 64];
-    for _ in 0..(396 * 60) {
-        sim.tick_blocking();
-        poll(&mut sim, &mut buffer);
-    }
-
-    // Réapprovisionner l'entrée (sinon NoInput se déclenche avant la
-    // vérification de la sortie)
     assert!(sim.machine_put_input(
         p,
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 99
         },
-        0,
+        0
     ));
 
-    // Tick suivant : sortie pleine → OutputFull
+    // Output full (every slot at the ceiling) -> OutputFull.
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+    let deltas = poll(&mut sim, &mut buffer);
+    let has_output_full = deltas.iter().any(|d| {
+        d.delta_type == DeltaType::MachineStateChange
+            && unsafe { d.payload.state_change }.new_state == MachineState::OutputFull
+    });
+    assert!(has_output_full, "OutputFull expected when output is full");
+
+    // Phase 6b.3: the input is NOT consumed when the output is full.
+    let machine = sim.get_machine(p).unwrap();
+    let ore: u16 = machine
+        .input
+        .iter()
+        .filter(|s| s.item_id == ITEM_IRON_ORE)
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(ore, 99, "input preserved when output is full");
+}
+
+#[test]
+fn purifier_count_aware_no_truncation() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Purifier);
+    power_machine(&mut sim, p);
+    // Recipe 36: 4 raw_coal_impure -> 1 coal (concentrate) + 3 gangue.
+    assert!(sim.set_machine_recipe(p, 36));
+
+    // Phase 6b.3: isolate the count-aware check. The concentrate slot has
+    // room (500), but every gangue slot is nearly full (ceiling-2) while
+    // the recipe outputs 3 gangue — the FULL count does not fit. The old
+    // slot-existence check would have accepted a nearly-full gangue slot
+    // (count < limit), produced, and truncated the surplus.
+    let gangue_limit = stack_limit(ITEM_GANGUE);
+    sim.debug_set_output_slot(
+        p,
+        0,
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 500,
+        },
+    );
+    for slot in 1..4 {
+        sim.debug_set_output_slot(
+            p,
+            slot,
+            ItemStack {
+                item_id: ITEM_GANGUE,
+                count: (gangue_limit - 2) as u16,
+            },
+        );
+    }
+    assert!(sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_RAW_COAL_IMPURE,
+            count: 4
+        },
+        0
+    ));
+
+    // Tick: gangue (3) fits nowhere -> OutputFull.
+    let mut buffer = vec![SimDelta::dummy(); 64];
     sim.tick_blocking();
     let deltas = poll(&mut sim, &mut buffer);
     let has_output_full = deltas.iter().any(|d| {
@@ -332,7 +447,31 @@ fn furnace_output_full_state() {
     });
     assert!(
         has_output_full,
-        "OutputFull attendu quand la sortie est pleine"
+        "OutputFull expected: gangue count (3) does not fit a nearly-full slot"
+    );
+
+    // No truncation + input preserved.
+    let machine = sim.get_machine(p).unwrap();
+    let gangue: u32 = machine
+        .output
+        .iter()
+        .filter(|s| s.item_id == ITEM_GANGUE)
+        .map(|s| s.count as u32)
+        .sum();
+    assert_eq!(
+        gangue,
+        3 * (gangue_limit - 2),
+        "gangue stacks untouched (no truncation)"
+    );
+    let raw: u16 = machine
+        .input
+        .iter()
+        .filter(|s| s.item_id == ITEM_RAW_COAL_IMPURE)
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(
+        raw, 4,
+        "input preserved when output cannot hold the full count"
     );
 }
 
@@ -925,11 +1064,20 @@ fn machine_power_node_created_with_machine() {
     assert_eq!(sim.power_node_count(), before);
     assert!(sim.power_grid.get_network(bp(0, 0, 0)).is_none());
 
-    // Un générateur est un node Generator (production), pas Consumer
+    // A generator is a Generator node (production), not a Consumer. F05/6.4:
+    // its production starts at ZERO (fuel-driven via update_coal_generators),
+    // not the static base — no free power.
     sim.add_machine(bp(5, 0, 0), MachineType::Generator);
     let node = *sim.power_grid.get_node(bp(5, 0, 0)).unwrap();
     assert_eq!(node.node_type, PowerNodeType::Generator);
-    assert_eq!(node.production, GENERATOR_PRODUCTION_EU);
+    assert_eq!(
+        node.production, 0,
+        "coal generator starts unfueled (no free power)"
+    );
+    assert!(
+        node.is_dynamic,
+        "coal generator is a dynamic (fuel-driven) node"
+    );
 }
 
 #[test]
@@ -1146,7 +1294,7 @@ fn fluid_turbine_produces_eu() {
         .collect();
     assert!(!eu_deltas.is_empty(), "la turbine doit émettre un delta EU");
     assert!(
-        eu_deltas.iter().any(|&eu| eu == 25),
+        eu_deltas.contains(&25),
         "5 vapeur × 5 EU/vapeur = 25 EU attendus, reçus: {:?}",
         eu_deltas
     );
@@ -1252,7 +1400,7 @@ fn fluid_state_change_delta_emitted() {
 use super::{LogisticsType, SorterMode, SplitterMode, LOGISTICS_MAX_BUFFER};
 
 /// Récolte les deltas InventoryPut émis vers une position donnée.
-fn collect_puts(sim: &mut FactorySim, buffer: &mut Vec<SimDelta>, target: BlockPos) -> Vec<u16> {
+fn collect_puts(sim: &mut FactorySim, buffer: &mut [SimDelta], target: BlockPos) -> Vec<u16> {
     let n = sim.poll_deltas(buffer);
     buffer[..n]
         .iter()
@@ -1264,7 +1412,7 @@ fn collect_puts(sim: &mut FactorySim, buffer: &mut Vec<SimDelta>, target: BlockP
 /// Poll TOUTE la queue une seule fois et retourne les (position, item_id)
 /// des deltas InventoryPut — pour filtrer plusieurs cibles sans vider la
 /// queue entre les filtres.
-fn poll_all_puts(sim: &mut FactorySim, buffer: &mut Vec<SimDelta>) -> Vec<(BlockPos, u16)> {
+fn poll_all_puts(sim: &mut FactorySim, buffer: &mut [SimDelta]) -> Vec<(BlockPos, u16)> {
     let n = sim.poll_deltas(buffer);
     buffer[..n]
         .iter()
@@ -1667,9 +1815,18 @@ use crate::sim::power::CHARGE_RATE_PER_TICK;
 #[test]
 fn milestone_produce_power_fires() {
     let mut sim = sim_with_threads();
-    // Un générateur à charbon : 100 EU/tick → jalon 2 (10 000 EU) en
-    // 100 ticks.
+    // F05/6.4: the coal generator is fuel-driven — unfueled it produces
+    // nothing. Fuel it with purified coal (4 heat/tick = 1 coal/tick, 100
+    // EU/tick) so 100 ticks reach the 10 000 EU Electrification milestone.
     sim.add_machine(bp(0, 0, 0), MachineType::Generator);
+    sim.machine_put_input(
+        bp(0, 0, 0),
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 200,
+        },
+        0,
+    );
 
     let mut buffer = vec![SimDelta::dummy(); 64];
     let mut milestone_ids: Vec<u8> = Vec::new();
@@ -1684,11 +1841,79 @@ fn milestone_produce_power_fires() {
     }
     assert!(
         milestone_ids.contains(&2),
-        "le jalon Electrification (10 000 EU) doit se déclencher, reçus: {:?}",
+        "the Electrification milestone (10 000 EU) must fire, got: {:?}",
         milestone_ids
     );
-    // Une seule fois (pas de spam à chaque tick)
+    // Once only (no spam every tick)
     assert_eq!(milestone_ids.iter().filter(|&&id| id == 2).count(), 1);
+}
+
+#[test]
+fn coal_generator_unfueled_produces_nothing() {
+    // F05/6.4: no free-power bypass. An unfueled coal generator produces
+    // zero EU, accrues no production counter, and cannot reach the
+    // Electrification milestone — even after many ticks.
+    let mut sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    sim.add_machine(pos, MachineType::Generator);
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let mut milestone_ids: Vec<u8> = Vec::new();
+    for _ in 0..120 {
+        sim.tick_blocking();
+        let n = sim.poll_deltas(&mut buffer);
+        for d in buffer[..n].iter() {
+            if d.delta_type == DeltaType::MilestoneReached {
+                milestone_ids.push(unsafe { d.payload.milestone }.milestone_id);
+            }
+        }
+    }
+    assert_eq!(
+        sim.power_production_at(pos),
+        0,
+        "unfueled generator produces nothing"
+    );
+    assert_eq!(sim.total_eu_produced(), 0, "no EU accrued without fuel");
+    assert!(
+        !milestone_ids.contains(&2),
+        "Electrification milestone must not fire unfueled, got: {:?}",
+        milestone_ids
+    );
+}
+
+#[test]
+fn coal_generator_fueled_produces_and_consumes() {
+    // F05/6.4: a fueled generator produces EU and consumes its coal through
+    // the inventory path (4 heat = 1 purified coal -> 100 EU per tick).
+    let mut sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    sim.add_machine(pos, MachineType::Generator);
+    sim.machine_put_input(
+        pos,
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 10,
+        },
+        0,
+    );
+
+    sim.tick_blocking();
+    assert_eq!(
+        sim.power_production_at(pos),
+        100,
+        "fueled generator produces 100 EU/tick"
+    );
+    assert!(sim.total_eu_produced() >= 100, "EU counted when produced");
+
+    // Exactly one coal consumed per tick (10 -> 9).
+    let coal_left: u16 = sim
+        .get_machine(pos)
+        .unwrap()
+        .input
+        .iter()
+        .map(|s| if s.item_id == ITEM_COAL { s.count } else { 0 })
+        .sum();
+    assert_eq!(coal_left, 9, "one coal consumed per production tick");
 }
 
 #[test]
@@ -2021,6 +2246,54 @@ fn mixer_concrete_with_gangue() {
         }
     }
     assert_eq!(cycles, 1, "un cycle béton après 80 ticks");
+}
+
+#[test]
+fn mixer_concrete_with_stone() {
+    // F11: concrete, stone aggregate — 1 cement + 2 stone -> 2 concrete.
+    // Stone is node-backed (id 3, F03); this verifies the aggregate recipe
+    // resolves stone and the cycle completes. Water is the F21 fluid path.
+    let mut sim = sim_with_threads();
+    let p = bp(0, 0, 0);
+    sim.add_machine(p, MachineType::Mixer);
+    power_machine(&mut sim, p);
+    assert!(sim.set_machine_recipe(p, 18)); // stone-aggregate concrete
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_CEMENT,
+            count: 1,
+        },
+        0,
+    );
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_STONE,
+            count: 2,
+        },
+        1,
+    );
+
+    let mut buffer = vec![SimDelta::dummy(); 256];
+    let mut cycles = 0;
+    for _ in 0..80 {
+        sim.tick_blocking();
+        let deltas = poll(&mut sim, &mut buffer);
+        for d in &deltas {
+            if d.delta_type == DeltaType::CycleComplete {
+                cycles += 1;
+                let payload = unsafe { d.payload.cycle };
+                assert_eq!(payload.input_item_0, ITEM_CEMENT);
+                assert_eq!(payload.input_count_0, 1);
+                assert_eq!(payload.input_item_1, ITEM_STONE);
+                assert_eq!(payload.input_count_1, 2);
+                assert_eq!(payload.output_item_0, ITEM_CONCRETE);
+                assert_eq!(payload.output_count_0, 2);
+            }
+        }
+    }
+    assert_eq!(cycles, 1, "one concrete cycle after 80 ticks");
 }
 
 #[test]

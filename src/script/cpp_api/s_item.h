@@ -7,6 +7,7 @@
 #include "cpp_api/s_base.h"
 #include "irr_v3d.h"
 #include <optional>
+#include <string>
 
 struct PointedThing;
 struct ItemStack;
@@ -40,6 +41,13 @@ public:
 			const InventoryList *old_craft_grid, const InventoryLocation &craft_inv);
 	bool item_CraftPredict(ItemStack &item, ServerActiveObject *user,
 			const InventoryList *old_craft_grid, const InventoryLocation &craft_inv);
+
+	/// Whether `pos` is protected against player `name`. Mirrors the Lua
+	/// core.is_protected() call made by core.item_place_node, so the native
+	/// placement fallback enforces the same protection rules. Returns false
+	/// when no protection mod is loaded (the builtin default) or Lua is
+	/// unavailable.
+	bool isProtected(v3s16 pos, const std::string &name);
 
 protected:
 	friend class LuaItemStack;

@@ -158,7 +158,7 @@ impl Belt {
         }
 
         // Sort by descending progress (most advanced first)
-        self.items.sort_by(|a, b| b.progress.cmp(&a.progress));
+        self.items.sort_by_key(|b| std::cmp::Reverse(b.progress));
 
         // Visual delta: inform the C++ there are (still) items on the belt
         // (meta/texture — advanced rendering in phase 4).
@@ -193,7 +193,7 @@ impl Belt {
             progress: 0,
         });
         // Re-sort (descending progress)
-        self.items.sort_by(|a, b| b.progress.cmp(&a.progress));
+        self.items.sort_by_key(|b| std::cmp::Reverse(b.progress));
         true
     }
 }

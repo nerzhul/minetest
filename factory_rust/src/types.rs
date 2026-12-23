@@ -134,3 +134,20 @@ pub struct ItemDefPod {
     /// Type: 0 = normal item (craft), 1 = tool, 2 = module.
     pub item_type: u8,
 }
+
+/// Transitional startup registration boundary for player crafts (F06).
+/// A shapeless craft with a single input type; the C++ adapter expands it
+/// into `input_count` per-slot recipe entries (Luanti shapeless crafting
+/// matches per slot, max 9 = the 3×3 grid). Generalize when shaped or
+/// multi-input crafts are added.
+#[repr(C)]
+pub struct CraftDefPod {
+    /// Output item/node name (null-terminated).
+    pub output: *const c_char,
+    /// Input item/node name (null-terminated).
+    pub input: *const c_char,
+    /// Output count.
+    pub output_count: u16,
+    /// Number of input slots (each holds one `input` item); ≤ 9.
+    pub input_count: u16,
+}

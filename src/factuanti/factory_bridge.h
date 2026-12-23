@@ -82,17 +82,27 @@ struct ProgressPayloadPod {
 };
 
 struct CyclePayloadPod {
-	// Phase 6b: bounded 2 inputs / 2 outputs (mirror of
-	// sim::delta::CyclePayload) — purification produces concentrate and
-	// gangue in the same cycle. item/count 0 = unused slot.
+	// Phase 6b: bounded inputs/outputs (mirror of sim::delta::CyclePayload)
+	// — purification produces concentrate and gangue in the same cycle.
+	// F11: expanded to 4 inputs / 4 outputs so multi-input chains (solar:
+	// glass + silver + copper) fit. item/count 0 = unused slot. Field order
+	// MUST match the Rust CyclePayload (ABI).
 	uint16_t input_item_0;
 	uint16_t input_count_0;
 	uint16_t input_item_1;
 	uint16_t input_count_1;
+	uint16_t input_item_2;
+	uint16_t input_count_2;
+	uint16_t input_item_3;
+	uint16_t input_count_3;
 	uint16_t output_item_0;
 	uint16_t output_count_0;
 	uint16_t output_item_1;
 	uint16_t output_count_1;
+	uint16_t output_item_2;
+	uint16_t output_count_2;
+	uint16_t output_item_3;
+	uint16_t output_count_3;
 };
 
 struct NodeChangePayloadPod {
@@ -260,6 +270,20 @@ bool factory_set_miner_target(FactoryHandle *handle, int16_t x, int16_t y,
 // Registre d'items (mapping item_id ↔ nom).
 const char *factory_item_name(uint16_t item_id);
 uint32_t factory_item_count();
+// Taille de l'espace d'ids (id max + 1) : les ids sont épars (bruts 200-259,
+// gangue 260), donc factory_item_count() tronquerait les ids élevés.
+uint32_t factory_item_id_space();
+
+// F01 : classification exacte d'un node par son nom complet — le NodeRegistry
+// Rust est l'autorité unique. Retourne le MachineType (0-9) ou 255 pour un
+// node non-machine / inconnu. Remplace le matching par sous-chaîne C++.
+uint8_t factory_node_machine_type(const char *name);
+
+// F01: placeability of a node by exact name (Rust NodeRegistry). Returns
+// false for an unknown or non-placeable node. Consumed by the native
+// placement adapter (INTERACT_PLACE fallback) to scope the path to Factuanti
+// nodes and leave other items to the Lua path.
+bool factory_node_placeable(const char *name);
 
 } // extern "C"
 

@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 thread_local! {
     static STRING_STORAGE: std::cell::RefCell<Vec<CString>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn store_string(s: &str) -> *const c_char {
@@ -520,7 +520,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             light_source: 0,
             group_cracky: 3,
             group_crumbly: 0,
-            group_factory_machine: 0,
+            group_factory_machine: 1,
             group_factory_belt: 0,
             group_factory_power: 0,
             group_factory_fluid: 1,

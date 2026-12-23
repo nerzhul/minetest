@@ -266,3 +266,34 @@ void ScriptApiItem::pushPointedThing(const PointedThing &pointed, bool hitpoint)
 	push_pointed_thing(L, pointed, false, hitpoint);
 }
 
+bool ScriptApiItem::isProtected(v3s16 pos, const std::string &name)
+{
+	SCRIPTAPI_PRECHECKHEADER
+
+	int error_handler = PUSH_ERROR_HANDLER(L);
+
+	// Protection is enforced in Lua: the builtin core.is_protected returns
+	// false and protection mods override it. This mirrors the call made by
+	// core.item_place_node so the native placement fallback applies the same
+	// rules. StackUnroller (from SCRIPTAPI_PRECHECKHEADER) unwinds on return
+	// and on a PCALL_RES error, so partial pops below are best-effort.
+	lua_getglobal(L, "core");
+	bool result = false;
+	if (lua_istable(L, -1)) {
+		lua_getfield(L, -1, "is_protected");
+		if (lua_isfunction(L, -1)) {
+			pushFloatPos(L, v3f((f32)pos.X, (f32)pos.Y, (f32)pos.Z));
+			lua_pushstring(L, name.c_str());
+			PCALL_RES(lua_pcall(L, 2, 1, error_handler));
+			result = lua_toboolean(L, -1) != 0;
+			lua_pop(L, 1); // result
+		} else {
+			lua_pop(L, 1); // missing or non-function is_protected
+		}
+		lua_pop(L, 1); // core
+	} else {
+		lua_pop(L, 1); // missing core global
+	}
+	return result;
+}
+

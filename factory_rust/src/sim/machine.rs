@@ -104,8 +104,22 @@ pub struct Machine {
     pub miner_ore_purity: u8,
 }
 
-/// Maximum stack size (placeholder before the full item registry).
+/// Fallback stack ceiling for item ids absent from the registry. The real
+/// per-item ceiling comes from the registry (stack_limit below); raw and
+/// concentrate items allow 999, so this 99 default only applies to unknown
+/// ids.
 pub const MAX_STACK_SIZE: u16 = 99;
+
+/// Per-item stack ceiling from the item registry (phase 6b.3). The registry
+/// allows up to 999 for raw/concentrate items, so the old hardcoded
+/// MAX_STACK_SIZE=99 truncated legitimate outputs and capped inputs at an
+/// arbitrary value. Falls back to MAX_STACK_SIZE for unknown ids.
+pub fn stack_limit(item_id: u16) -> u32 {
+    crate::content::item_registry()
+        .get(item_id)
+        .map(|i| i.stack_max)
+        .unwrap_or(MAX_STACK_SIZE as u32)
+}
 
 /// Ore mining cycle: 60 ticks (3 seconds at 20 TPS).
 pub const MINER_CYCLE_TICKS: u32 = 60;
@@ -225,31 +239,43 @@ impl Machine {
         }
     }
 
-    /// First output slot that can receive `item` (existing non-full stack,
-    /// then empty slot), else None.
-    fn find_output_slot(&self, item: u16) -> Option<usize> {
+    /// First output slot that can hold `needed` of `item` — an existing
+    /// non-full stack of the same item, or an empty slot — else None.
+    ///
+    /// Count-aware (phase 6b.3): reserves room for the FULL output amount
+    /// against the item's real registry ceiling, so a nearly-full stack
+    /// never truncates production.
+    fn find_output_slot(&self, item: u16, needed: u16) -> Option<usize> {
+        let limit = stack_limit(item);
         for (i, stack) in self.output.iter().enumerate() {
-            if stack.item_id == item && stack.count < MAX_STACK_SIZE {
+            if stack.item_id == item && (stack.count as u32) + (needed as u32) <= limit {
                 return Some(i);
             }
         }
-        self.output.iter().position(|s| s.is_empty())
+        if (needed as u32) <= limit {
+            return self.output.iter().position(|s| s.is_empty());
+        }
+        None
     }
 
     /// Adds `count` of `item` to the output (slot found by
-    /// find_output_slot). Returns false if full.
+    /// find_output_slot). Returns false if there is no room for the full
+    /// amount — callers pre-check, so a partial stack is never written.
     fn produce_to_output(&mut self, item: u16, count: u16) -> bool {
-        let Some(idx) = self.find_output_slot(item) else {
+        let Some(idx) = self.find_output_slot(item, count) else {
             return false;
         };
         let stack = &mut self.output[idx];
+        let limit = stack_limit(item);
         if stack.is_empty() {
             *stack = ItemStack {
                 item_id: item,
                 count,
             };
         } else {
-            stack.count = stack.count.saturating_add(count).min(MAX_STACK_SIZE);
+            // find_output_slot already guaranteed `count` fits; the clamp
+            // is a safety net only.
+            stack.count = ((stack.count as u32) + (count as u32)).min(limit) as u16;
         }
         true
     }
@@ -305,14 +331,36 @@ impl Machine {
             }
         }
 
-        // Check that ALL outputs have room BEFORE consuming the input (the
+        // Reserve room for ALL outputs BEFORE consuming the input (the
         // known phase 6b pitfall: a full output must neither destroy
-        // material nor desynchronise the C++ view).
+        // material nor desynchronise the C++ view). Phase 6b.3: simulate
+        // placing every output (count-aware, distinct slots) so a
+        // multi-output recipe (concentrate + gangue) never loses or
+        // truncates an output when slots are scarce.
+        let mut reserved = self.output;
         for out in recipe.outputs.iter() {
             if !out.is_used() {
                 continue;
             }
-            if self.find_output_slot(out.item).is_none() {
+            let limit = stack_limit(out.item);
+            let mut placed = false;
+            for stack in reserved.iter_mut() {
+                if stack.item_id == out.item && (stack.count as u32) + (out.count as u32) <= limit {
+                    stack.count += out.count;
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed && (out.count as u32) <= limit {
+                if let Some(slot) = reserved.iter_mut().position(|s| s.is_empty()) {
+                    reserved[slot] = ItemStack {
+                        item_id: out.item,
+                        count: out.count,
+                    };
+                    placed = true;
+                }
+            }
+            if !placed {
                 self.set_state(MachineState::OutputFull, deltas);
                 return;
             }
@@ -347,17 +395,10 @@ impl Machine {
             }
 
             // C++ view delta: consume/add in the node metadata
-            deltas.push(SimDelta::cycle_complete(
-                self.pos,
-                recipe.inputs[0].item,
-                recipe.inputs[0].count,
-                recipe.inputs[1].item,
-                recipe.inputs[1].count,
-                recipe.outputs[0].item,
-                recipe.outputs[0].count,
-                recipe.outputs[1].item,
-                recipe.outputs[1].count,
-            ));
+            let inputs = std::array::from_fn(|i| (recipe.inputs[i].item, recipe.inputs[i].count));
+            let outputs =
+                std::array::from_fn(|i| (recipe.outputs[i].item, recipe.outputs[i].count));
+            deltas.push(SimDelta::cycle_complete(self.pos, inputs, outputs));
         }
     }
 
@@ -378,8 +419,8 @@ impl Machine {
             return;
         }
 
-        // Output room?
-        if self.find_output_slot(self.miner_target_item).is_none() {
+        // Output room for the 1 raw item this cycle produces?
+        if self.find_output_slot(self.miner_target_item, 1).is_none() {
             self.set_state(MachineState::OutputFull, deltas);
             return;
         }
@@ -399,14 +440,8 @@ impl Machine {
             self.produce_to_output(self.miner_target_item, 1);
             deltas.push(SimDelta::cycle_complete(
                 self.pos,
-                0,
-                0,
-                0,
-                0, // no input
-                self.miner_target_item,
-                1, // produces 1 raw
-                0,
-                0,
+                [(0, 0); 4],                                           // no input
+                [(self.miner_target_item, 1), (0, 0), (0, 0), (0, 0)], // produces 1 raw
             ));
         }
     }

@@ -73,6 +73,15 @@ fn consume_fuel(machine: &mut Machine, heat_needed: u32) -> u32 {
     heat_needed - need
 }
 
+/// F05/6.4: fuel heat a coal generator consumes per production tick (one
+/// boil-equivalent, same unit as the boiler). Balance default.
+const GEN_FUEL_HEAT_PER_TICK: u32 = BOIL_FUEL_HEAT;
+
+/// EU produced per unit of fuel heat consumed. Purified coal (4 heat) yields
+/// GENERATOR_PRODUCTION_EU per tick; raw coal yields proportionally to its
+/// purity via fuel_heat. Balance default.
+const EU_PER_FUEL_HEAT: u32 = GENERATOR_PRODUCTION_EU / BOIL_FUEL_HEAT;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct BlockPos {
     pub x: i16,
@@ -89,8 +98,8 @@ pub struct ChunkPos {
 impl BlockPos {
     pub fn chunk_pos(&self) -> ChunkPos {
         ChunkPos {
-            cx: self.x.div_euclid(16) as i16,
-            cz: self.z.div_euclid(16) as i16,
+            cx: self.x.div_euclid(16),
+            cz: self.z.div_euclid(16),
         }
     }
 }
@@ -139,6 +148,11 @@ pub struct FactorySim {
     /// every tick from the day/night cycle.
     dynamic_generators: HashSet<BlockPos>,
 
+    /// Positions of coal generators (F05/6.4) — production driven by fuel
+    /// (coal in the input inventory) in update_coal_generators, not by the
+    /// day/night cycle. Their power node starts at zero: no free power.
+    coal_generators: HashSet<BlockPos>,
+
     /// Positions of boilers (coal burning — tick_boilers).
     boiler_positions: HashSet<BlockPos>,
 
@@ -174,6 +188,7 @@ impl FactorySim {
             current_generation: 0,
             time_of_day: 0.5, // noon by default (sun at zenith)
             dynamic_generators: HashSet::new(),
+            coal_generators: HashSet::new(),
             boiler_positions: HashSet::new(),
             completed_milestones: HashSet::new(),
             total_produced: HashMap::new(),
@@ -193,7 +208,13 @@ impl FactorySim {
         // power_draw). Without this node, the machine belongs to no network
         // and would be unpowered.
         let power_node = if machine_type == MachineType::Generator {
-            PowerNode::new_generator(pos, GENERATOR_PRODUCTION_EU)
+            // F05/6.4: the coal generator is a dynamic power node whose
+            // production starts at ZERO and is driven by fuel (coal in the
+            // input inventory) in update_coal_generators — no free power.
+            self.coal_generators.insert(pos);
+            let mut node = PowerNode::new_dynamic_generator(pos, GENERATOR_PRODUCTION_EU);
+            node.production = 0;
+            node
         } else {
             PowerNode::new_consumer(pos, machine.power_draw)
         };
@@ -210,6 +231,7 @@ impl FactorySim {
     pub fn remove_machine(&mut self, pos: BlockPos) {
         if self.machines.remove(&pos).is_some() {
             self.power_grid.remove_node(pos);
+            self.coal_generators.remove(&pos);
             if let Some(chunk) = self.machines_by_chunk.get_mut(&pos.chunk_pos()) {
                 chunk.retain(|&p| p != pos);
                 if chunk.is_empty() {
@@ -249,16 +271,34 @@ impl FactorySim {
             return false;
         }
         let existing = machine.input[idx];
+        // Phase 6b.3: cap at the item registry's real stack limit (not the
+        // old hardcoded 99), consistent with the output side.
+        let limit = stack_limit(item.item_id);
         if existing.is_empty() {
-            machine.input[idx] = item;
+            let mut stack = item;
+            stack.count = (stack.count as u32).min(limit) as u16;
+            machine.input[idx] = stack;
         } else if existing.item_id == item.item_id {
             let total = existing.count as u32 + item.count as u32;
-            machine.input[idx].count = total.min(MAX_STACK_SIZE as u32) as u16;
+            machine.input[idx].count = total.min(limit) as u16;
         } else {
             return false;
         }
         self.current_generation = self.current_generation.wrapping_add(1);
         true
+    }
+
+    /// Test-only (phase 6b.3): set a machine output slot directly. Reaching
+    /// a nearly-full stack (registry ceiling 999) through production would
+    /// take thousands of cycles, which is impractical in tests.
+    #[cfg(test)]
+    pub fn debug_set_output_slot(&mut self, pos: BlockPos, slot: usize, item: ItemStack) {
+        if let Some(machine) = self.machines.get_mut(&pos) {
+            if slot < machine.output.len() {
+                machine.output[slot] = item;
+            }
+            self.current_generation = self.current_generation.wrapping_add(1);
+        }
     }
 
     /// Removes up to `count` items from the first non-empty output slot.
@@ -643,6 +683,33 @@ impl FactorySim {
         }
     }
 
+    /// F05/6.4: coal-generator production driven by fuel. Runs on the main
+    /// thread before the power tick (same threading model as the solar
+    /// update_dynamic_generators). The generator's power node starts at zero;
+    /// each tick it consumes fuel heat from its input inventory (fuel_heat
+    /// table, like the boiler) and produces EU proportional to the heat
+    /// actually consumed. Unfueled -> zero production and zero EU counted:
+    /// no free-power bypass, and the ProducePower milestone only advances on
+    /// actual generation.
+    fn update_coal_generators(&mut self) {
+        if self.coal_generators.is_empty() {
+            return;
+        }
+        let positions: Vec<BlockPos> = self.coal_generators.iter().copied().collect();
+        for pos in positions {
+            let mut production = 0u32;
+            if let Some(machine) = self.machines.get_mut(&pos) {
+                // Consume up to one boil-equivalent of fuel heat this tick.
+                let heat = consume_fuel(machine, GEN_FUEL_HEAT_PER_TICK);
+                production = heat * EU_PER_FUEL_HEAT;
+            }
+            self.total_eu_produced += production as u64;
+            if let Some(node) = self.power_grid.get_node_mut(pos) {
+                node.production = production;
+            }
+        }
+    }
+
     /// Time of day (0.0-1.0) — FFI factory_set_time_of_day (called by the
     /// C++ every step, from Environment::getTimeOfDayF).
     pub fn set_time_of_day(&mut self, time_of_day: f32) {
@@ -708,6 +775,15 @@ impl FactorySim {
             .get_node(pos)
             .map(|n| n.production)
             .unwrap_or(0)
+    }
+
+    /// Total EU produced so far — the ProducePower milestone counter (F05).
+    /// The milestone check reads the field directly; this accessor exists for
+    /// the tests and the C++ generator UI, so it is not called within the lib
+    /// build (hence the targeted allow).
+    #[allow(dead_code)]
+    pub fn total_eu_produced(&self) -> u64 {
+        self.total_eu_produced
     }
 
     /// State of a fluid node: (type, volume, capacity) — phase 5 UI.
@@ -790,20 +866,14 @@ impl FactorySim {
         // Phase 6: dynamic generators (solar x day/night cycle).
         self.update_dynamic_generators();
 
+        // F05/6.4: fuel-driven coal generators — production starts at zero
+        // and EU is counted only when actually produced (no free-power
+        // bypass). Runs before the power tick so the grid sees the output.
+        self.update_coal_generators();
+
         // Phase 4: power grid — batteries + machine powered state (before
         // the snapshot: has_power is frozen into it).
         self.update_machine_power();
-
-        // Phase 6: EU of coal generators (ProducePower milestone) — each
-        // generator produces GENERATOR_PRODUCTION_EU per tick.
-        let generators = self
-            .machines
-            .values()
-            .filter(|m| m.machine_type == MachineType::Generator)
-            .count();
-        if generators > 0 {
-            self.total_eu_produced += (generators as u32 * GENERATOR_PRODUCTION_EU) as u64;
-        }
 
         // Snapshots for the task (the main thread keeps the reference state)
         let snapshot: HashMap<BlockPos, Machine> = self.machines.clone();

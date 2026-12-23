@@ -7,6 +7,7 @@
 #include "serverenvironment.h"
 #ifdef BUILD_FACTUANTI_RUST
 #include "factuanti/formspec_bridge.h"
+#include "factuanti/placement.h"
 #endif
 #include "log.h"
 #include "emerge.h"
@@ -1215,6 +1216,11 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 		const bool had_prediction = !selected_item->getDefinition(m_itemdef).
 			node_placement_prediction.empty();
 
+		// Tracks whether the Lua on_place callback handled this placement.
+		// Factuanti nodes are C++-registered with no Lua callback, so the
+		// native fallback below places them when this stays false.
+		bool lua_handled = false;
+
 		if (pointed.type == POINTEDTHING_OBJECT) {
 			// Right click object
 
@@ -1239,6 +1245,7 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 			pointed_object->rightClick(playersao);
 		} else if (m_script->item_OnPlace(selected_item, playersao, pointed)) {
 			// Placement was handled in lua
+			lua_handled = true;
 
 			// Apply returned ItemStack
 			if (selected_item.has_value() && playersao->setWieldedItem(*selected_item))
@@ -1249,10 +1256,40 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 			return;
 
 		getClient(peer_id)->m_time_from_building = 0;
-		// Since we do not known if the client has predicted the node at
-		// pointed.above or pointed.under,
-		// we assume that a prediction is always wrong.
-		fixupNodePrediction(peer_id, action, pointed, !had_prediction);
+
+		// Prediction honesty: when a node item was wielded the client
+		// predicted a placement. Determine whether it actually happened so
+		// fixupNodePrediction reverts only a wrong prediction. Without a
+		// prediction there is nothing to revert.
+		bool prediction_success = !had_prediction;
+#ifdef BUILD_FACTUANTI_RUST
+		// Native fallback (F01): Factuanti nodes are registered from Rust
+		// and have no Lua on_place, so item_OnPlace above did not handle
+		// them. Place the node natively (engine-equivalent rules), consume
+		// exactly one item, and let addNodeWithEvent fire the simulation
+		// hooks. The wielded item is left untouched on any rejection.
+		if (!lua_handled && selected_item.has_value() &&
+				m_factory_bridge && m_env) {
+			const factuanti::PlacementOutcome outcome =
+					factuanti::tryNativeNodePlacement(m_env->getMap(),
+							*m_nodedef, *m_itemdef, playersao,
+							player->getName(), m_script.get(), pointed,
+							*selected_item);
+			if (outcome.attempted) {
+				if (outcome.success) {
+					if (playersao->setWieldedItem(*selected_item))
+						SendInventory(player, true);
+					prediction_success = had_prediction &&
+							outcome.prediction_matches;
+				} else {
+					// Rejected: revert the client prediction.
+					prediction_success = false;
+				}
+			}
+		}
+#endif
+
+		fixupNodePrediction(peer_id, action, pointed, prediction_success);
 		return;
 	} // action == INTERACT_PLACE
 

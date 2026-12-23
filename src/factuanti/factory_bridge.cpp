@@ -29,27 +29,12 @@ namespace factuanti {
 // compte (electric_furnace AVANT furnace).
 uint8_t machineTypeFromNodeName(const std::string &name)
 {
-	if (name.find("miner") != std::string::npos)
-		return MTP_MINER;
-	if (name.find("electric_furnace") != std::string::npos)
-		return MTP_ELECTRIC_FURNACE;
-	if (name.find("furnace") != std::string::npos)
-		return MTP_FURNACE;
-	if (name.find("assembler") != std::string::npos)
-		return MTP_ASSEMBLER;
-	if (name.find("generator") != std::string::npos)
-		return MTP_GENERATOR;
-	if (name.find("mixer") != std::string::npos)
-		return MTP_MIXER;
-	if (name.find("refinery") != std::string::npos)
-		return MTP_REFINERY;
-	if (name.find("enricher") != std::string::npos)
-		return MTP_ENRICHIER;
-	if (name.find("boiler") != std::string::npos)
-		return MTP_BOILER;
-	if (name.find("purifier") != std::string::npos)
-		return MTP_PURIFIER;
-	return 255; // inconnu
+	// F01: delegate to the Rust NodeRegistry — the single classification
+	// authority. Exact full-name matching replaces the previous
+	// order-dependent substring matching (which had to test
+	// "electric_furnace" before "furnace"). The registry returns the
+	// MachineType value (0-9), or 255 for a non-machine/unknown node.
+	return factory_node_machine_type(name.c_str());
 }
 
 FactoryBridge::FactoryBridge()
@@ -78,16 +63,18 @@ void FactoryBridge::buildItemMaps()
 {
 	m_item_id_to_name.clear();
 	m_item_name_to_id.clear();
-	const u32 count = factory_item_count();
+	// Iterate the full ID space (sparse ids: raw ore 200-259, gangue 260),
+	// skipping empty entries — factory_item_count() would truncate high ids.
+	const u32 count = factory_item_id_space();
 	for (u32 id = 0; id < count; id++) {
 		const char *name = factory_item_name(static_cast<uint16_t>(id));
 		if (!name || !name[0])
-			continue; // id 0 = vide
+			continue; // empty id slot
 		m_item_id_to_name[id] = name;
 		m_item_name_to_id[name] = static_cast<uint16_t>(id);
 	}
-	infostream << "Factuanti: item map built (" << count << " ids)"
-			<< std::endl;
+	infostream << "Factuanti: item map built (" << m_item_id_to_name.size()
+			<< " items over an id space of " << count << ")" << std::endl;
 }
 
 std::string FactoryBridge::getRustVersion() const
@@ -335,17 +322,24 @@ void FactoryBridge::applyCycleComplete(const SimDeltaPod &delta,
 
 	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
 
-	// Phase 6b : jusqu'à 2 entrées et 2 sorties par cycle (purification :
-	// concentré + gangue dans le même cycle, sans consommer une seconde
-	// fois l'entrée). La machine Rust a déjà muté son état — ceci n'est
-	// que le miroir de la vue C++.
+	// Phase 6b / F11: up to 4 inputs and 4 outputs per cycle (purification:
+	// concentrate + gangue; solar: glass + silver + copper). The Rust machine
+	// has already mutated its state — this is only the C++ view mirror.
 	consumeInputStack(*this, inv, cycle.input_item_0, cycle.input_count_0,
 			pos);
 	consumeInputStack(*this, inv, cycle.input_item_1, cycle.input_count_1,
 			pos);
+	consumeInputStack(*this, inv, cycle.input_item_2, cycle.input_count_2,
+			pos);
+	consumeInputStack(*this, inv, cycle.input_item_3, cycle.input_count_3,
+			pos);
 	produceOutputStack(*this, inv, cycle.output_item_0, cycle.output_count_0,
 			pos, itemdef);
 	produceOutputStack(*this, inv, cycle.output_item_1, cycle.output_count_1,
+			pos, itemdef);
+	produceOutputStack(*this, inv, cycle.output_item_2, cycle.output_count_2,
+			pos, itemdef);
+	produceOutputStack(*this, inv, cycle.output_item_3, cycle.output_count_3,
 			pos, itemdef);
 
 	// Persistance (dirty flag) + sync client via la file d'événements.

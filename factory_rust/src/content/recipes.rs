@@ -58,8 +58,18 @@ impl<'a> RecipeBuilder<'a> {
         }
         self.recipes.push(Recipe {
             id: self.next_id,
-            inputs: [input_slot, RecipeSlot::EMPTY],
-            outputs: [output_slot, RecipeSlot::EMPTY],
+            inputs: [
+                input_slot,
+                RecipeSlot::EMPTY,
+                RecipeSlot::EMPTY,
+                RecipeSlot::EMPTY,
+            ],
+            outputs: [
+                output_slot,
+                RecipeSlot::EMPTY,
+                RecipeSlot::EMPTY,
+                RecipeSlot::EMPTY,
+            ],
             time_ticks,
             machine_type: machine,
         });
@@ -90,8 +100,41 @@ impl<'a> RecipeBuilder<'a> {
         }
         self.recipes.push(Recipe {
             id: self.next_id,
-            inputs: [in0, in1],
-            outputs: [out0, out1],
+            inputs: [in0, in1, RecipeSlot::EMPTY, RecipeSlot::EMPTY],
+            outputs: [out0, out1, RecipeSlot::EMPTY, RecipeSlot::EMPTY],
+            time_ticks,
+            machine_type: machine,
+        });
+        self.next_id += 1;
+    }
+
+    /// Add a 3-input recipe (F11: solar = glass + silver + copper). Unused
+    /// slots are ("", 0). Skipped when no valid input or no valid output;
+    /// individually unknown slots are emptied.
+    fn add_multi3(
+        &mut self,
+        inputs: [(&str, u16); 3],
+        outputs: [(&str, u16); 2],
+        time_ticks: u32,
+        machine: MachineType,
+    ) {
+        let in0 = self.slot(inputs[0].0, inputs[0].1);
+        let in1 = self.slot(inputs[1].0, inputs[1].1);
+        let in2 = self.slot(inputs[2].0, inputs[2].1);
+        let out0 = self.slot(outputs[0].0, outputs[0].1);
+        let out1 = self.slot(outputs[1].0, outputs[1].1);
+        if !in0.is_used() && !in1.is_used() && !in2.is_used() {
+            eprintln!("WARNING: multi-recipe with no valid input");
+            return;
+        }
+        if !out0.is_used() && !out1.is_used() {
+            eprintln!("WARNING: multi-recipe with no valid output");
+            return;
+        }
+        self.recipes.push(Recipe {
+            id: self.next_id,
+            inputs: [in0, in1, in2, RecipeSlot::EMPTY],
+            outputs: [out0, out1, RecipeSlot::EMPTY, RecipeSlot::EMPTY],
             time_ticks,
             machine_type: machine,
         });
@@ -142,12 +185,11 @@ pub fn load_all_recipes(items: &ItemRegistry) -> Vec<Recipe> {
         MachineType::Furnace,
     );
 
-    // Iron + coal -> steel
-    b.add(
-        "factuanti:iron_ingot",
-        2,
-        "factuanti:steel_ingot",
-        1,
+    // Iron + coal -> steel (F11: coal is a real separate input, not a
+    // comment-only intention). 2 inputs -> 1 output.
+    b.add_multi(
+        [("factuanti:iron_ingot", 2), ("factuanti:coal", 1)],
+        [("factuanti:steel_ingot", 1), ("", 0)],
         120,
         MachineType::Furnace,
     );
@@ -222,11 +264,9 @@ pub fn load_all_recipes(items: &ItemRegistry) -> Vec<Recipe> {
         40,
         MachineType::ElectricFurnace,
     );
-    b.add(
-        "factuanti:iron_ingot",
-        2,
-        "factuanti:steel_ingot",
-        1,
+    b.add_multi(
+        [("factuanti:iron_ingot", 2), ("factuanti:coal", 1)],
+        [("factuanti:steel_ingot", 1), ("", 0)],
         60,
         MachineType::ElectricFurnace,
     );
@@ -267,11 +307,15 @@ pub fn load_all_recipes(items: &ItemRegistry) -> Vec<Recipe> {
         60,
         MachineType::Mixer,
     );
-    b.add(
-        "factuanti:cement",
-        1,
-        "factuanti:concrete",
-        2,
+    // Concrete, stone aggregate (F11): cement + stone -> concrete. Water is
+    // consumed through the fluid network (F21); the recipe represents the
+    // solid part only. This REPLACES the old aggregate-less cement->concrete
+    // recipe (the guide forbids leaving it as a bypass). The gangue-aggregate
+    // variant is registered below; the two are alternatives selected by their
+    // actual aggregate input.
+    b.add_multi(
+        [("factuanti:cement", 1), ("factuanti:stone", 2)],
+        [("factuanti:concrete", 2), ("", 0)],
         80,
         MachineType::Mixer,
     );
@@ -304,12 +348,11 @@ pub fn load_all_recipes(items: &ItemRegistry) -> Vec<Recipe> {
         100,
         MachineType::Assembler,
     );
-    // Wafer -> circuit board
-    b.add(
-        "factuanti:wafer",
-        1,
-        "factuanti:circuit_board",
-        1,
+    // Wafer + copper plate -> circuit board (F11: copper_plate is a real
+    // separate input).
+    b.add_multi(
+        [("factuanti:wafer", 1), ("factuanti:copper_plate", 2)],
+        [("factuanti:circuit_board", 1), ("", 0)],
         80,
         MachineType::Assembler,
     );
@@ -323,13 +366,15 @@ pub fn load_all_recipes(items: &ItemRegistry) -> Vec<Recipe> {
         MachineType::Assembler,
     );
 
-    // Tier 2: solar panels (simplified 1->1 recipe; the multi-input
-    // glass+silver+copper version would use add_multi)
-    b.add(
-        "factuanti:glass",
-        2,
-        "factuanti:solar_panel",
-        1,
+    // Tier 2: solar panel (F11: glass + silver + copper as real separate
+    // inputs — the 3-input recipe via add_multi3, within the 4-slot FFI).
+    b.add_multi3(
+        [
+            ("factuanti:glass", 2),
+            ("factuanti:silver_ingot", 1),
+            ("factuanti:copper_plate", 2),
+        ],
+        [("factuanti:solar_panel", 1), ("", 0)],
         200,
         MachineType::Assembler,
     );
@@ -343,19 +388,19 @@ pub fn load_all_recipes(items: &ItemRegistry) -> Vec<Recipe> {
         40,
         MachineType::Assembler,
     );
-    b.add(
-        "factuanti:wafer",
-        2,
-        "factuanti:processor",
-        1,
+    // Wafer + circuit board -> processor (F11: circuit_board is a real
+    // separate input).
+    b.add_multi(
+        [("factuanti:wafer", 2), ("factuanti:circuit_board", 1)],
+        [("factuanti:processor", 1), ("", 0)],
         150,
         MachineType::Assembler,
     );
-    b.add(
-        "factuanti:processor",
-        1,
-        "factuanti:advanced_circuit",
-        1,
+    // Processor + gold wire -> advanced circuit (F11: gold_wire is a real
+    // separate input).
+    b.add_multi(
+        [("factuanti:processor", 1), ("factuanti:gold_wire", 2)],
+        [("factuanti:advanced_circuit", 1), ("", 0)],
         180,
         MachineType::Assembler,
     );

@@ -1,7 +1,21 @@
 # Factuanti — Current FFI Reference
 
-Source of truth: `factory_rust/src/ffi.rs` and its C++ mirrors in
+Source of truth for existing APIs: `factory_rust/src/ffi.rs` and its C++ mirrors in
 `src/factuanti/factory_bridge.h`. Line counts are intentionally omitted because they drift.
+
+Approved future internal ABI and transaction designs are specified by
+`factuanti-11-approved-roadmap.md` and guides
+`factuanti-11a-implementation-foundation.md`, `factuanti-11b-implementation-content.md` and
+`factuanti-11c-implementation-world-systems.md`. Those documents are plans, not evidence that
+an API exists. Update this reference during each implementation; do not copy planned functions
+into the current-API tables prematurely. Dirty working-tree additions are marked
+present-to-verify.
+
+The architecture is Rust-first: internal FFI/POD layouts are not external compatibility
+requirements. A Rust replacement must remove the obsolete Factuanti C++ hook, mirror and FFI in
+the same change, with call-site/test updates and a tested world migration only when saved IDs or
+layouts change. Only the stock client/protocol and migrated world data constrain compatibility;
+do not preserve dead ABI for its own sake.
 
 ## Conventions
 
@@ -11,10 +25,12 @@ Source of truth: `factory_rust/src/ffi.rs` and its C++ mirrors in
    C++ must copy them immediately.
 3. Output buffers are allocated and reused by the caller. Rust does not transfer ownership of
    temporary buffers to C++.
-4. Shared structs use `#[repr(C)]` and contain POD data only. Update both language mirrors and
-   the `static_assert` checks in `src/test/test_factuanti.cpp` together.
-5. Many entry points use `catch_unwind`, but release currently uses `panic = "abort"`. See the
-   remaining Phase 7 panic-strategy work before relying on those guards in production.
+4. While an FFI path exists, shared structs use `#[repr(C)]` and contain POD data only. Update
+   both language mirrors and the `static_assert` checks in `src/test/test_factuanti.cpp` together;
+   remove them when the path is replaced.
+5. Many entry points use `catch_unwind`, but release currently uses `panic = "abort"`. Phase 7
+   requires release unwinding and an audited catch at every boundary before relying on these
+   guards in production.
 
 ## Lifecycle, registration and ticking
 
@@ -56,6 +72,9 @@ Current `machine_type` values:
 | 8 | Boiler |
 | 9 | Purifier |
 
+The roadmap reserves future internal values `Inserter = 10` (F12) and `Reactor = 11` (F18);
+they are not current entries until implemented and mirrored.
+
 ## Belts and logistics
 
 | Function | Purpose |
@@ -89,14 +108,17 @@ Logistics types are `0 = Sorter`, `1 = Merger`, `2 = Splitter`. Sorter modes are
 
 Power types are `0 = Pole`, `1 = Generator`, `2 = Consumer`, `3 = Storage`,
 `4 = DynamicGenerator`. Fluid types are `0 = Pipe`, `1 = Pump`, `2 = Tank`,
-`3 = Boiler`, `4 = Turbine`, `5 = Refinery`.
+`3 = Boiler`, `4 = Turbine`, `5 = Refinery`. The roadmap reserves future internal values
+`PowerNodeType::Wind = 5` (F25), `FluidNodeType::Valve = 6` (F14) and
+`FluidNodeType::FuelFiller = 7` (F21); these are not current until implemented.
 
 ## Items and content events
 
 | Function | Purpose |
 |---|---|
 | `factory_item_name(item_id)` | Return an item name or null for an unknown ID |
-| `factory_item_count()` | **Currently returns registry entry count, not maximum ID + 1; see the Phase 6 sparse-ID blocker** |
+| `factory_item_count()` | Return the registry **entry count**; never use it as the sparse ID iteration bound |
+| `factory_item_id_space()` | Return highest ID + 1; `buildItemMaps()` iterates this space and skips gaps. Verified by the executed C++ high/sparse-ID round-trip checks |
 | `factory_set_time_of_day(handle, time)` | Drive dynamic solar generators with normalized time |
 | `factory_note_ore_mined(handle, base_item_id)` | Record resource discovery for milestones |
 | `factory_note_node_built(handle, node_name)` | Record a placed factory node for milestones |
@@ -105,6 +127,18 @@ Power types are `0 = Pole`, `1 = Generator`, `2 = Consumer`, `3 = Storage`,
 Raw purity is encoded in distinct item IDs (`raw_<resource>_<grade>`), so `ItemStack` and belt
 entries continue to carry only item ID and count. Use `factory_note_ore_mined` for discovery;
 the older planned name `factory_notify_ore_discovered` is not the current API.
+
+## Node classification — dirty WIP, not wired into C++
+
+| Function | Purpose |
+|---|---|
+| `factory_node_placeable(name)` | Return exact-name player placeability from `content::node_registry()`; false for unknown names |
+| `factory_node_machine_type(name)` | Return the exact-name Rust machine type, or 255 for a non-machine/unknown name |
+
+`factory_rust/src/content/node_defs.rs` covers all 37 current engine nodes and its three registry
+tests pass in the 71/71 Rust suite. These two Rust entry points exist, but there is no C++ mirror,
+caller or FFI-level test yet; `machineTypeFromNodeName` and the C++ map-event branches remain the
+active path. Do not treat this table as completed F01 integration.
 
 ## Formspecs
 
@@ -143,15 +177,25 @@ Current `DeltaType` values are:
 | 8 | `TurbinePowerOutput` |
 | 9 | `MilestoneReached` |
 
+The roadmap reserves future internal delta values `MinerExtractRequest = 10` (F07) and
+`TransferIntent = 11` (F12/F24), with 12 as the next unassigned value. They become current only
+when both mirrors, the union and compiler-confirmed size assertions are updated.
+
 `CyclePayload` and `CyclePayloadPod` currently carry two input slots and two output slots.
-Unused slots have item ID and count zero.
+Unused slots have item ID and count zero. F11 plans a four-input/four-output internal boundary
+with fluid requirements separate; this is not the current layout and does not change the
+network protocol.
 
-## Planned functions not yet implemented
+## Approved future work — not current API
 
-| Function | Phase | Purpose |
+Do not implement the older per-machine save or direct rocket-submit placeholders from previous
+revisions. The approved designs are:
+
+| Feature | Guide | Scope |
 |---|---|---|
-| `factory_serialize_machine(...)` | 7 | Save machine state |
-| `factory_restore_machine(...)` | 7 | Restore machine state |
-| `factory_get_stats(...)` | 7 | Return simulation statistics |
-| `factory_rocket_submit_part(...)` | 6c | Submit a rocket assembly part |
-| `factory_rocket_get_stage(...)` | 6c | Read rocket assembly state |
+| F04/F07/F08 | `factuanti-11a-implementation-foundation.md` | Write transactions, generation boundaries, miner permit/grant and the versioned snapshot plus bounded journal |
+| F11/F12/F17/F18/F19 | `factuanti-11b-implementation-content.md` | Recipe capacity, shared transfer intents, stats, reactor and rocket/victory interfaces |
+| F20–F25 | `factuanti-11c-implementation-world-systems.md` | Oil, terrain, scanner, abstract logistics and global weather interfaces |
+
+Add each new function to the current-API tables only when its Rust entry point, C++ mirror,
+POD assertions and tests land together.

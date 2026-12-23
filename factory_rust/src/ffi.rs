@@ -80,13 +80,13 @@ pub unsafe extern "C" fn factory_destroy(handle: *mut FactoryHandle) {
 /// Returns a version string. For FFI round-trip tests.
 #[no_mangle]
 pub extern "C" fn factory_version_string() -> *const c_char {
-    b"factory_core 0.2.0\0".as_ptr() as *const c_char
+    c"factory_core 0.2.0".as_ptr()
 }
 
 // Phase 1 — Node/item registration from Rust
 
 use crate::nodes;
-use crate::types::{ItemDefPod, NodeDefPod};
+use crate::types::{CraftDefPod, ItemDefPod, NodeDefPod};
 
 /// Callback called by Rust for each node to register.
 /// The C++ must copy all the data during this call.
@@ -132,6 +132,53 @@ pub unsafe extern "C" fn factory_register_items(callback: Option<ItemRegisterCal
         let count = defs.len() as u32;
         for def in &defs {
             callback(def);
+        }
+        count
+    }))
+    .unwrap_or(0)
+}
+
+/// Callback called by Rust for each player craft to register (F06).
+/// The C++ must copy the data during this call.
+pub type CraftRegisterCallback = extern "C" fn(*const CraftDefPod);
+
+/// Calls the C++ callback for each validated player craft (F06). Returns the
+/// number of crafts emitted. Validation failure emits nothing (returns 0) so
+/// invalid content never reaches the engine.
+///
+/// # Safety
+/// `callback` must be a valid C++ function that copies the POD data before
+/// returning.
+#[no_mangle]
+pub unsafe extern "C" fn factory_register_crafts(callback: Option<CraftRegisterCallback>) -> u32 {
+    let callback = match callback {
+        Some(c) => c,
+        None => return 0,
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let crafts = content::crafts::load_all_crafts();
+        if let Err(e) = content::crafts::validate_crafts(&crafts) {
+            eprintln!("WARNING: player craft validation failed: {}", e);
+            return 0;
+        }
+        let mut count = 0u32;
+        for craft in &crafts {
+            // The CStrings outlive the synchronous callback call (built and
+            // dropped within each iteration).
+            let (Ok(output), Ok(input)) = (
+                std::ffi::CString::new(craft.output.as_str()),
+                std::ffi::CString::new(craft.input.as_str()),
+            ) else {
+                continue;
+            };
+            let pod = CraftDefPod {
+                output: output.as_ptr(),
+                input: input.as_ptr(),
+                output_count: craft.output_count,
+                input_count: craft.input_count,
+            };
+            callback(&pod);
+            count += 1;
         }
         count
     }))
@@ -802,6 +849,62 @@ pub extern "C" fn factory_item_name(item_id: u16) -> *const c_char {
 pub extern "C" fn factory_item_count() -> u32 {
     content::item_registry().len() as u32
 }
+
+/// Size of the item ID space (highest id + 1). C++ iterates 0..this to
+/// build the id<->name maps, skipping empty entries, because item ids are
+/// sparse (raw ore variants at 200-259, gangue at 260) and the entry count
+/// would truncate those high ids.
+#[no_mangle]
+pub extern "C" fn factory_item_id_space() -> u32 {
+    content::item_registry().id_space()
+}
+
+/// Stack limit for an item id — the single derived source for adapter
+/// caches (F03). Returns 0 for an unknown/gap id: 0 is never a valid limit
+/// (valid limits are 1..=65535), so a derived C++ cache can reject it
+/// instead of fabricating one.
+#[no_mangle]
+pub extern "C" fn factory_item_stack_max(id: u16) -> u32 {
+    content::item_registry().stack_max_of(id).unwrap_or(0)
+}
+
+// --- F01: node classification registry (Rust is the classification authority) ---
+
+/// Placeability of a node by exact name (F01 `NodeRegistry`). False for
+/// unknown nodes. This is the bridge the native placement adapter consumes
+/// (F01 next increment); it replaces ad-hoc C++ placement guessing.
+///
+/// # Safety
+/// `name` must be a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_node_placeable(name: *const c_char) -> bool {
+    if name.is_null() {
+        return false;
+    }
+    let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+        return false;
+    };
+    content::node_registry().is_placeable(name)
+}
+
+/// Machine type by exact name (F01 `NodeRegistry`) — the replacement for the
+/// C++ substring `machineTypeFromNodeName`. Returns 255 for a non-machine or
+/// unknown node (matching that function's "unknown" sentinel).
+///
+/// # Safety
+/// `name` must be a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_node_machine_type(name: *const c_char) -> u8 {
+    if name.is_null() {
+        return 255;
+    }
+    let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+        return 255;
+    };
+    content::node_registry()
+        .machine_type(name)
+        .map_or(255, |m| m as u8)
+}
 // Phase 5 — Formspecs UI
 
 use std::cell::RefCell;
@@ -869,8 +972,9 @@ pub unsafe extern "C" fn factory_get_node_formspec(
 /// Logistics node (phase 5b) — dropdowns in index mode (value =
 /// 1-based selection):
 /// - Sorter: "sorter_mode=<n>" (1=PassAll, 2=BlockList, 3=AllowList,
-///   4=SortByType), "filter0..3=<n>" (1=None, k>=2 -> item_id k-1),
-///   "sort_out0..2=<n>" (1=None, k>=2 -> item_id k-1 mapped to output k).
+///   4=SortByType), "filter0..3=<n>" (1=None, k>=2 -> the k-2nd entry of
+///   the registry sorted by id, i.e. sorted_entries()[k-2].id — F03 §4),
+///   "sort_out0..2=<n>" (same id mapping, paired with output k).
 /// - Splitter: "splitter_mode=<n>" (1=RoundRobin, 2=Priority),
 ///   "prio0..2=<n>" (1->0, 2->64, 3->128, 4->192, 5->255 — 0 = high).
 ///
@@ -950,6 +1054,18 @@ fn apply_logistics_config(
     let mut splitter_mode: Option<u8> = None;
     let mut priorities: [u8; 4] = [128, 128, 128, 128];
 
+    // F03 §4: dropdown selections map to real item ids through the registry
+    // sorted order (selection 1 = None, k>1 = sorted_entries()[k-2]). This
+    // replaces the former dense-index assumption (id = n-1), which was wrong
+    // for sparse ids and is kept consistent with item_dropdown_items().
+    let sorted = content::item_registry().sorted_entries();
+    let selection_to_id = |n: u32| -> Option<u16> {
+        if n < 2 {
+            return None;
+        }
+        sorted.get(n as usize - 2).map(|e| e.id)
+    };
+
     for line in fields_str.split('\n') {
         let Some(eq) = line.find('=') else { continue };
         let key = &line[..eq];
@@ -959,9 +1075,11 @@ fn apply_logistics_config(
         };
 
         match key {
-            "sorter_mode" if n >= 1 && n <= 4 => sorter_mode = Some((n - 1) as u8),
+            "sorter_mode" if (1..=4).contains(&n) => sorter_mode = Some((n - 1) as u8),
             "filter0" | "filter1" | "filter2" | "filter3" if n >= 2 => {
-                filter_items.push(n as u16 - 1); // n=1 -> None
+                if let Some(id) = selection_to_id(n) {
+                    filter_items.push(id);
+                }
             }
             "sort_out0" | "sort_out1" | "sort_out2" if n >= 2 => {
                 let out_idx: u8 = if key.ends_with('0') {
@@ -971,10 +1089,12 @@ fn apply_logistics_config(
                 } else {
                     2
                 };
-                sort_mappings.push((n as u16 - 1, out_idx));
+                if let Some(id) = selection_to_id(n) {
+                    sort_mappings.push((id, out_idx));
+                }
             }
-            "splitter_mode" if n >= 1 && n <= 2 => splitter_mode = Some((n - 1) as u8),
-            "prio0" | "prio1" | "prio2" if n >= 1 && n <= 5 => {
+            "splitter_mode" if (1..=2).contains(&n) => splitter_mode = Some((n - 1) as u8),
+            "prio0" | "prio1" | "prio2" if (1..=5).contains(&n) => {
                 let idx: usize = if key.ends_with('0') {
                     0
                 } else if key.ends_with('1') {

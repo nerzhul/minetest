@@ -63,18 +63,27 @@ pub struct ProgressPayload {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CyclePayload {
-    // Phase 6b: extended to bounded 2 inputs and 2 outputs (purification:
-    // concentrate + gangue in the same cycle). item 0 / count 0 = unused
-    // slot. C++ mirror: CyclePayloadPod (factory_bridge.h) — size
-    // static_assert in test_factuanti.cpp.
+    // Phase 6b: bounded inputs/outputs (purification: concentrate + gangue
+    // in the same cycle). F11: expanded to 4 inputs / 4 outputs so multi-input
+    // chains (solar: glass + silver + copper) fit the fixed FFI boundary.
+    // item 0 / count 0 = unused slot. C++ mirror: CyclePayloadPod
+    // (factory_bridge.h) — size static_assert in test_factuanti.cpp.
     pub input_item_0: u16,
     pub input_count_0: u16,
     pub input_item_1: u16,
     pub input_count_1: u16,
+    pub input_item_2: u16,
+    pub input_count_2: u16,
+    pub input_item_3: u16,
+    pub input_count_3: u16,
     pub output_item_0: u16,
     pub output_count_0: u16,
     pub output_item_1: u16,
     pub output_count_1: u16,
+    pub output_item_2: u16,
+    pub output_count_2: u16,
+    pub output_item_3: u16,
+    pub output_count_3: u16,
 }
 
 #[repr(C)]
@@ -213,28 +222,30 @@ impl SimDelta {
 
     pub fn cycle_complete(
         pos: BlockPos,
-        input_item_0: u16,
-        input_count_0: u16,
-        input_item_1: u16,
-        input_count_1: u16,
-        output_item_0: u16,
-        output_count_0: u16,
-        output_item_1: u16,
-        output_count_1: u16,
+        inputs: [(u16, u16); 4],
+        outputs: [(u16, u16); 4],
     ) -> Self {
         Self {
             delta_type: DeltaType::CycleComplete,
             pos,
             payload: DeltaPayload {
                 cycle: CyclePayload {
-                    input_item_0,
-                    input_count_0,
-                    input_item_1,
-                    input_count_1,
-                    output_item_0,
-                    output_count_0,
-                    output_item_1,
-                    output_count_1,
+                    input_item_0: inputs[0].0,
+                    input_count_0: inputs[0].1,
+                    input_item_1: inputs[1].0,
+                    input_count_1: inputs[1].1,
+                    input_item_2: inputs[2].0,
+                    input_count_2: inputs[2].1,
+                    input_item_3: inputs[3].0,
+                    input_count_3: inputs[3].1,
+                    output_item_0: outputs[0].0,
+                    output_count_0: outputs[0].1,
+                    output_item_1: outputs[1].0,
+                    output_count_1: outputs[1].1,
+                    output_item_2: outputs[2].0,
+                    output_count_2: outputs[2].1,
+                    output_item_3: outputs[3].0,
+                    output_count_3: outputs[3].1,
                 },
             },
         }

@@ -5,6 +5,7 @@
 #include "server.h"
 
 #ifdef BUILD_FACTUANTI_RUST
+#include "factuanti/craft_registration.h"
 #include "factuanti/formspec_bridge.h"
 #include "factuanti/machine_inventory.h"
 #include "factuanti/node_registration.h"
@@ -576,6 +577,14 @@ void Server::init()
 				m_emerge->getWritableOreManager());
 		infostream << "Server: Factuanti registered " << ore_count
 			<< " ore deposits" << std::endl;
+
+		// F06: register the player crafts from Rust. Must run after the
+		// node/item registration (so the craft output names resolve) and
+		// before CraftDefManager::initHashes() (so the recipes are hashed).
+		u32 craft_count =
+				factuanti::registerCraftsFromRust(m_craftdef, this);
+		infostream << "Server: Factuanti registered " << craft_count
+			<< " player crafts" << std::endl;
 	}
 #else
 	m_modmgr->loadMods(*m_script);

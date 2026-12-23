@@ -3,17 +3,27 @@
 **Status:** TO DO  
 **Prerequisites:** playable Phase 6 survival path and early Phase 7 persistence.
 
+**Implementation authority:** roadmap F18/F19 and the detailed F18/F19 sections in
+`factuanti-11b-implementation-content.md` own the implementation. F08 in
+`factuanti-11a-implementation-foundation.md` owns the single persistence/recovery format.
+This phase file retains the target content and acceptance criteria; it does not define a
+second rocket or reactor transaction path.
+
 Rocket part items and their initial recipes already exist in `content/items.rs` and
 `content/recipes.rs`; their simplified costs are tracked in Phase 6 and are not repeated here.
 No multiblock, reactor, launch pad, rocket state machine or victory flow is implemented.
 
 ## 6c.1 Multiblock framework
 
-Create `src/factuanti/multiblock.cpp` and the required Rust node definitions.
+Create the multiblock rules and validation in Rust (for example
+`factory_rust/src/sim/multiblock.rs`) plus the required Rust node definitions. C++ is limited to
+forwarding map-edit events and applying approved native node/inventory changes; do not add a
+second C++ multiblock rules engine.
 
 Required behavior:
 
-- A controller node owns logic, inventory and formspec; component nodes provide structure.
+- A Rust controller state owns logic, inventory rules and formspec view model; component nodes
+  provide structure and the engine stores their native state.
 - Detect structures after relevant node placement and removal.
 - Activate only when the complete pattern is valid; deactivate when any component is removed.
 - Persist controller state and revalidate it after chunk reload.
@@ -36,11 +46,14 @@ Complete the current uranium chain instead of only registering an enricher and f
 - Produce `depleted_uranium` as the spent-fuel output.
 - Expose fuel input, spent-fuel output, EU production, temperature/status and warnings in a
   formspec.
-- Add overheating or invalid-structure behavior and tests for fuel exhaustion and full outputs.
+- An invalid structure causes immediate shutdown and zero EU. Fuel exhaustion also shuts down;
+  a full output holds without consuming fuel. Temperature is display/warning state only in v1;
+  reaching its cap does not shut down or damage the reactor.
 - Trigger the nuclear milestone from the real functional reactor, not from a placeholder node
   name that cannot currently be placed.
 
 Particles and sound may use the existing stock packets, but they are secondary to the simulation.
+Detailed rules and tests: F18 in guide 11b.
 
 ## 6c.3 Launch pad and rocket assembly
 
@@ -62,27 +75,28 @@ Required behavior:
 
 - Accept only the correct next part and reject duplicate or out-of-order submissions.
 - Show current stage, missing input and fuel level in the launch-pad formspec.
-- Add `factory_rocket_submit_part` and `factory_rocket_get_stage` FFI functions.
-- Represent visual stages with ordinary nodes; do not require a custom client entity.
-- Save and restore stage, fuel and countdown state.
+- Submit parts and fuel through the shared F12 `TransferIntent = 11` path; do not add a
+  direct inventory-mutation shortcut. Expose read-only rocket state to the formspec through
+  the F19 interface.
+- Do not require a custom client entity or an ordinary-node ascent animation in v1.
+- Save and restore stage, fuel and countdown state through the F08 snapshot/journal save.
+  Corruption restores a baseline-matched backup or enters quarantine/read-only recovery; it never
+  resets committed assembly to stage zero.
 
 ## 6c.4 Countdown, launch and victory
 
-Use existing stock-client mechanisms:
+Use only existing stock-client mechanisms:
 
 - Chat messages for T-10 through T-0.
-- Existing particle and sound packets for ignition and liftoff feedback.
-- Ordinary node changes for a simple rocket-ascent animation, or a explicitly limited
-  message/particle launch if node animation is deferred.
-- A Rust-generated victory formspec with playtime, items produced, EU produced and player count.
+- Bounded existing particle and sound packets for ignition and liftoff feedback, within F16's
+  per-step caps.
+- A Rust-generated victory formspec with real F17 statistics, including playtime, items
+  produced, EU produced and player count.
 
-The victory screen must not offer “new game” unless that action is actually implemented.
-Trigger the Moon milestone from the real launch/arrival event.
-
-A true separate dimension is outside the current stock-client constraint. For the first version,
-either end with the victory formspec or implement a remote Moon region in the same map using
-existing teleport, map and per-player sky mechanisms. Do not use the proposed
-`TOCLIENT_SET_DIMENSION` design without a separate protocol/client decision.
+The victory screen has no “new game” button. Trigger the Moon milestone exactly once from the
+real launch event. The v1 ending is the victory formspec: no remote Moon region, custom entity,
+node-ascent animation or `TOCLIENT_SET_DIMENSION` protocol work is required. See F19 in guide
+11b for the exact state machine and tests.
 
 ## Exit criteria
 
@@ -93,5 +107,5 @@ existing teleport, map and per-player sky mechanisms. Do not use the proposed
 - [ ] Countdown messages, particles and sounds use existing stock packets.
 - [ ] The victory formspec shows real server-side statistics.
 - [ ] Nuclear and Moon milestones fire only from their functional in-game events.
-- [ ] A stock-client player can complete the documented path from coal discovery to the chosen
-      Moon ending without admin items.
+- [ ] A stock-client player can complete the documented path from coal discovery to the v1
+      launch/victory ending without admin items.
