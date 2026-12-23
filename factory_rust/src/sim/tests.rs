@@ -134,6 +134,23 @@ fn solar_recipe_uses_glass_silver_copper() {
 }
 
 #[test]
+fn tick_guard_resets_flag_on_panic() {
+    // F04 step 1: the worker RAII guard resets tick_in_progress when the
+    // closure unwinds (panic), so a panicked worker never wedges the flag
+    // and blocks every later tick.
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = super::TickGuard::new(flag.clone());
+        panic!("simulated worker panic");
+    }));
+    assert!(result.is_err(), "panic must propagate to catch_unwind");
+    assert!(
+        !flag.load(std::sync::atomic::Ordering::Acquire),
+        "TickGuard must reset the flag on unwind"
+    );
+}
+
+#[test]
 fn put_input_merge_semantics() {
     let mut sim = sim_with_threads();
     let p = BlockPos { x: 0, y: 0, z: 0 };

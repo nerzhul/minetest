@@ -40,6 +40,24 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// F04 step 1: RAII guard that resets `tick_in_progress` when the worker
+/// closure leaves scope — including on a panic (under `panic = "unwind"`).
+/// Without it a panicked worker leaves the flag set, and every later tick is
+/// blocked by the `request_tick` entry check and the poll wait loop.
+struct TickGuard(Arc<AtomicBool>);
+
+impl TickGuard {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        TickGuard(flag)
+    }
+}
+
+impl Drop for TickGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Solar brightness factor (0.0-1.0) from the Luanti time of day
 /// (0.0-1.0: 0=midnight, 0.25=dawn, 0.5=noon, 0.75=sunset) — phase 6.
 /// Night = 0, zenith = 1, smooth sinusoidal curve.
@@ -893,6 +911,9 @@ impl FactorySim {
         in_progress.store(true, Ordering::Release);
 
         self.thread_pool.spawn(move || {
+            // F04 step 1: reset tick_in_progress on every exit path, panic
+            // included — a panicked worker must not wedge the flag forever.
+            let _tick_guard = TickGuard::new(in_progress.clone());
             // 1. Tick the machines in parallel per chunk
             let updated: Vec<(BlockPos, Machine)> = chunk_positions
                 .par_iter()
