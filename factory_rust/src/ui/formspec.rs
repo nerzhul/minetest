@@ -1,0 +1,696 @@
+// Formspec generation for factory nodes (phase 5).
+//
+// Luanti formspecs are strings in the format:
+//   size[W,H] label[X,Y;text] list[<source>;<listname>;X,Y;W,H;] ...
+//
+// NOTE (difference from the plan): node lists use the `nodemeta:<pos>`
+// source (upstream chests.lua style) and not `context` — `context` only
+// resolves via the client's showNodeFormspec path, not via
+// TOCLIENT_SHOW_FORMSPEC (SendShowFormspecMessage) which we use. With
+// `nodemeta:`, player<->machine drag & drop is applied NATIVELY by the
+// engine (TOSERVER_INVENTORY_ACTION -> node metadata), without Lua or an
+// extra hook.
+
+use crate::content;
+use crate::nodes::{node_info, NodeFactuantiInfo};
+use crate::sim::{BlockPos, FactorySim, FluidType, Machine, MachineState, MachineType};
+
+/// Escapes a string for inclusion in a formspec.
+/// The characters \, [, ], ; and , must be escaped.
+fn escape(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+}
+
+fn state_text(state: MachineState) -> &'static str {
+    match state {
+        MachineState::Idle => "Idle",
+        MachineState::Running => "Running",
+        MachineState::NoInput => "No Input",
+        MachineState::OutputFull => "Output Full",
+        MachineState::NoPower => "No Power!",
+    }
+}
+
+fn fluid_type_text(t: FluidType) -> &'static str {
+    match t {
+        FluidType::None => "—",
+        FluidType::Water => "Water",
+        FluidType::Steam => "Steam",
+        FluidType::CrudeOil => "Crude Oil",
+        FluidType::Fuel => "Fuel",
+    }
+}
+
+/// Grid dimensions (columns, rows) for `size` slots.
+fn grid_dims(size: u32) -> (u32, u32) {
+    if size == 0 {
+        return (1, 1);
+    }
+    let w = size.min(4);
+    let h = size.div_ceil(w);
+    (w, h)
+}
+
+fn pos_str(pos: BlockPos) -> String {
+    format!("{},{},{}", pos.x, pos.y, pos.z)
+}
+
+/// Entry point: formspec of the node at `pos` (name known via the C++).
+/// Returns None if the node has no formspec (or is unknown).
+pub fn build_node_formspec(sim: &FactorySim, pos: BlockPos, node_name: &str) -> Option<String> {
+    let info: &NodeFactuantiInfo = node_info(node_name)?;
+    if !info.has_formspec {
+        return None;
+    }
+
+    // Machine of the simulation?
+    if let Some(machine) = sim.get_machine(pos) {
+        return Some(build_machine_formspec(sim, machine, pos, info));
+    }
+
+    // Logistics node (phase 5b): configuration formspec. (The merger has
+    // no formspec — has_formspec=false, filtered above.)
+    if let Some(node) = sim.get_logistics(pos) {
+        return match node.logistics_type {
+            crate::sim::LogisticsType::Sorter => Some(build_sorter_formspec(node, pos, info)),
+            crate::sim::LogisticsType::Splitter => Some(build_splitter_formspec(node, pos, info)),
+            crate::sim::LogisticsType::Merger => None,
+        };
+    }
+
+    // Fluid node?
+    if let Some((fluid, volume, capacity)) = sim.fluid_state_at(pos) {
+        return Some(build_fluid_formspec(info, pos, fluid, volume, capacity));
+    }
+
+    // Simple container (chest, ...) — the node metadata is the only storage
+    // (no associated Rust simulation).
+    Some(build_container_formspec(info, pos))
+}
+
+/// Formspec of a machine (furnace, miner, assembler) or a generator.
+fn build_machine_formspec(
+    sim: &FactorySim,
+    machine: &Machine,
+    pos: BlockPos,
+    info: &NodeFactuantiInfo,
+) -> String {
+    if machine.machine_type == MachineType::Generator {
+        return build_generator_formspec(sim, info, pos);
+    }
+
+    let p = pos_str(pos);
+    let recipe = if machine.recipe_id != u16::MAX {
+        sim.recipes().get(machine.recipe_id)
+    } else {
+        None
+    };
+
+    let mut fs = String::new();
+    fs.push_str("size[9,12]");
+    fs.push_str(&format!("label[0,0;{} ({})", escape(&info.description), p));
+    fs.push_str(&format!(
+        "label[0,0.4;State: {}]",
+        state_text(machine.state)
+    ));
+
+    // Barre de progression
+    if let Some(r) = recipe {
+        let pct = if r.time_ticks > 0 {
+            ((machine.progress as u32 * 100) / r.time_ticks).min(100)
+        } else {
+            0
+        };
+        fs.push_str(&format!(
+            "label[0,0.8;Progress: {}% ({}/{})]",
+            pct, machine.progress, r.time_ticks
+        ));
+        fs.push_str("box[0,1.1;8,0.3;#334455]");
+        let bar_width = (pct * 8) / 100;
+        if bar_width > 0 {
+            fs.push_str(&format!("box[0,1.1;{},0.3;#44ff44]", bar_width));
+        }
+    }
+
+    // Machine inventories — nodemeta lists (native drag & drop: the engine
+    // applies the changes to the server node metadata).
+    let (iw, ih) = grid_dims(info.inventory_input_size);
+    let (ow, oh) = grid_dims(info.inventory_output_size);
+    if info.has_inventory {
+        fs.push_str("label[0,1.6;Input:]");
+        fs.push_str(&format!("list[nodemeta:{};input;0,1.9;{},{};]", p, iw, ih));
+        fs.push_str("label[4.5,1.6;Output:]");
+        fs.push_str(&format!(
+            "list[nodemeta:{};output;4.5,1.9;{},{};]",
+            p, ow, oh
+        ));
+    }
+
+    // Recipe selection (textlist: the "CHG:<idx>" field is sent on a row
+    // click — applied immediately server-side).
+    let available: Vec<_> = sim
+        .recipes()
+        .all()
+        .iter()
+        .filter(|r| r.machine_type == machine.machine_type)
+        .collect();
+    if !available.is_empty() {
+        fs.push_str("label[0,3.4;Recipe:]");
+        let mut items = Vec::new();
+        for r in &available {
+            // Phase 6b: up to 2 inputs and 2 outputs per recipe
+            // (purification: concentrate + gangue).
+            let fmt_slot = |item: u16, count: u16| -> String {
+                let name = content::item_registry().id_to_name(item);
+                if count > 1 {
+                    format!("{}x {}", count, name)
+                } else {
+                    name.to_string()
+                }
+            };
+            let mut in_parts = Vec::new();
+            for inp in r.inputs.iter() {
+                if inp.is_used() {
+                    in_parts.push(fmt_slot(inp.item, inp.count));
+                }
+            }
+            let mut out_parts = Vec::new();
+            for out in r.outputs.iter() {
+                if out.is_used() {
+                    out_parts.push(fmt_slot(out.item, out.count));
+                }
+            }
+            items.push(escape(&format!(
+                "{} -> {} ({} ticks)",
+                in_parts.join(" + "),
+                out_parts.join(" + "),
+                r.time_ticks
+            )));
+        }
+        fs.push_str(&format!(
+            "textlist[0,3.7;8,2;recipe_list;{}]",
+            items.join(",")
+        ));
+        // The button is decorative: the selection already applies on the
+        // row click (recipe_list field). Kept for the plan's UX.
+        fs.push_str("button[0,6.0;8,0.8;set_recipe;Set Recipe]");
+    }
+
+    // Player inventory
+    fs.push_str("label[0,7.2;Inventory:]");
+    fs.push_str("list[current_player;main;0,7.5;8,4;]");
+
+    fs
+}
+
+/// Formspec of a generator: production + fuel slot.
+fn build_generator_formspec(sim: &FactorySim, info: &NodeFactuantiInfo, pos: BlockPos) -> String {
+    let p = pos_str(pos);
+    let production = sim.power_production_at(pos);
+
+    let mut fs = String::new();
+    fs.push_str("size[9,8]");
+    fs.push_str(&format!("label[0,0;{} ({})]", escape(&info.description), p));
+    fs.push_str(&format!("label[0,0.5;Production: {} EU/tick]", production));
+    if info.inventory_input_size > 0 {
+        let (fw, fh) = grid_dims(info.inventory_input_size);
+        fs.push_str("label[0,1.4;Fuel:]");
+        fs.push_str(&format!("list[nodemeta:{};input;0,1.7;{},{};]", p, fw, fh));
+        fs.push_str("label[0,3.0;Inventory:]");
+        fs.push_str("list[current_player;main;0,3.3;8,4;]");
+    } else {
+        fs.push_str("label[0,1.4;Inventory:]");
+        fs.push_str("list[current_player;main;0,1.7;8,4;]");
+    }
+
+    fs
+}
+
+/// Formspec of a fluid node: level gauge (+ fuel slot for the boiler).
+fn build_fluid_formspec(
+    info: &NodeFactuantiInfo,
+    pos: BlockPos,
+    fluid: FluidType,
+    volume: u32,
+    capacity: u32,
+) -> String {
+    let p = pos_str(pos);
+    let pct = if capacity > 0 {
+        ((volume * 100) / capacity).min(100)
+    } else {
+        0
+    };
+
+    let mut fs = String::new();
+    let is_boiler = info.description.contains("Boiler");
+    fs.push_str(if is_boiler { "size[9,9]" } else { "size[9,8]" });
+    fs.push_str(&format!("label[0,0;{} ({})]", escape(&info.description), p));
+    fs.push_str(&format!("label[0,0.5;Fluid: {}]", fluid_type_text(fluid)));
+    fs.push_str(&format!(
+        "label[0,0.9;Level: {}% ({}/{})]",
+        pct, volume, capacity
+    ));
+    // Gauge
+    fs.push_str("box[0,1.2;8,0.3;#334455]");
+    let bar_width = (pct * 8) / 100;
+    if bar_width > 0 {
+        fs.push_str(&format!("box[0,1.2;{},0.3;#44ccff]", bar_width));
+    }
+
+    if is_boiler && info.inventory_input_size > 0 {
+        // Boiler: fuel slot (coal — consumption wired in phase 6, see the
+        // known pitfalls of the 4b plan).
+        let (fw, fh) = grid_dims(info.inventory_input_size);
+        fs.push_str("label[0,1.8;Fuel:]");
+        fs.push_str(&format!("list[nodemeta:{};input;0,2.1;{},{};]", p, fw, fh));
+        fs.push_str("label[0,3.4;Inventory:]");
+        fs.push_str("list[current_player;main;0,3.7;8,4;]");
+    } else {
+        fs.push_str("label[0,1.8;Inventory:]");
+        fs.push_str("list[current_player;main;0,2.1;8,4;]");
+    }
+
+    fs
+}
+
+/// Formspec of a simple container (chest): input/output lists of the node
+/// metadata + player inventory. No Rust simulation.
+fn build_container_formspec(info: &NodeFactuantiInfo, pos: BlockPos) -> String {
+    let p = pos_str(pos);
+
+    let mut fs = String::new();
+    fs.push_str("size[9,9]");
+    fs.push_str(&format!("label[0,0;{} ({})]", escape(&info.description), p));
+
+    let mut y = 0.5f32;
+    if info.inventory_input_size > 0 {
+        let (w, h) = grid_dims(info.inventory_input_size);
+        fs.push_str("label[0,");
+        fs.push_str(&y.to_string());
+        fs.push_str(";Input:]");
+        fs.push_str(&format!(
+            "list[nodemeta:{};input;0,{};{},{};]",
+            p,
+            y + 0.3,
+            w,
+            h
+        ));
+        y += 0.3 + h as f32 + 0.6;
+    }
+    if info.inventory_output_size > 0 {
+        let (w, h) = grid_dims(info.inventory_output_size);
+        fs.push_str("label[0,");
+        fs.push_str(&y.to_string());
+        fs.push_str(";Output:]");
+        fs.push_str(&format!(
+            "list[nodemeta:{};output;0,{};{},{};]",
+            p,
+            y + 0.3,
+            w,
+            h
+        ));
+        y += 0.3 + h as f32 + 0.6;
+    }
+    fs.push_str("label[0,");
+    fs.push_str(&y.to_string());
+    fs.push_str(";Inventory:]");
+    fs.push_str(&format!("list[current_player;main;0,{};8,4;]", y + 0.3));
+
+    fs
+}
+
+// Logistics configuration formspecs (phase 5b)
+
+/// Item list for the configuration dropdowns: "None" then the registry
+/// names (pretty: prefix removed, _ -> space). The dropdowns use index mode
+/// (sent value = 1-based selection): 1 = None, k >= 2 -> item_id k-1.
+fn item_dropdown_items() -> String {
+    let registry = content::item_registry();
+    let mut items = String::from("None");
+    for id in 1..registry.len() as u16 {
+        let name = registry.id_to_name(id);
+        let pretty = name
+            .strip_prefix("factuanti:")
+            .unwrap_or(name)
+            .replace('_', " ");
+        items.push(',');
+        items.push_str(&escape(&pretty));
+    }
+    items
+}
+
+/// Sorter configuration formspec: filtering mode, filter items (Block/Allow
+/// List) and sort mapping (Sort By Type).
+fn build_sorter_formspec(
+    node: &crate::sim::LogisticsNode,
+    pos: BlockPos,
+    info: &NodeFactuantiInfo,
+) -> String {
+    use crate::sim::{LogisticsType, SorterMode};
+
+    let _ = LogisticsType::Sorter;
+    let p = pos_str(pos);
+    let items = item_dropdown_items();
+
+    let (mode, allowed, mapping) = match &node.sorter_config {
+        Some(c) => (c.mode, c.allowed_items.clone(), c.output_mapping.clone()),
+        None => (
+            SorterMode::PassAll,
+            Vec::new(),
+            std::collections::HashMap::new(),
+        ),
+    };
+
+    // Initial dropdown selection (1-based index)
+    let mode_init = mode as u8 + 1;
+    let filter_init = |k: usize| -> u8 { allowed.get(k).map(|id| (id + 1) as u8).unwrap_or(1) };
+    let out_init = |k: u8| -> u8 {
+        mapping
+            .iter()
+            .find(|(_, out)| **out == k)
+            .map(|(item, _)| (*item + 1) as u8)
+            .unwrap_or(1)
+    };
+
+    let mut fs = String::new();
+    fs.push_str("size[9,9]");
+    fs.push_str(&format!("label[0,0;{} ({})]", escape(&info.description), p));
+    fs.push_str("label[0,0.5;Mode:]");
+    fs.push_str(&format!(
+        "dropdown[0,0.8;4,0.5;sorter_mode;Pass All,Block List,Allow List,Sort By Type;{};true]",
+        mode_init
+    ));
+    fs.push_str("label[0,1.6;Filter items (Block/Allow List):]");
+    fs.push_str(&format!(
+        "dropdown[0,1.9;4,0.5;filter0;{};{};true]",
+        items,
+        filter_init(0)
+    ));
+    fs.push_str(&format!(
+        "dropdown[4.4,1.9;4,0.5;filter1;{};{};true]",
+        items,
+        filter_init(1)
+    ));
+    fs.push_str(&format!(
+        "dropdown[0,2.5;4,0.5;filter2;{};{};true]",
+        items,
+        filter_init(2)
+    ));
+    fs.push_str(&format!(
+        "dropdown[4.4,2.5;4,0.5;filter3;{};{};true]",
+        items,
+        filter_init(3)
+    ));
+    fs.push_str("label[0,3.4;Sort by type: out0=front out1=left out2=right]");
+    fs.push_str(&format!(
+        "dropdown[0,3.9;8,0.5;sort_out0;{};{};true]",
+        items,
+        out_init(0)
+    ));
+    fs.push_str(&format!(
+        "dropdown[0,4.5;8,0.5;sort_out1;{};{};true]",
+        items,
+        out_init(1)
+    ));
+    fs.push_str(&format!(
+        "dropdown[0,5.1;8,0.5;sort_out2;{};{};true]",
+        items,
+        out_init(2)
+    ));
+    fs.push_str("button[0,6.0;8,0.8;apply_config;Apply]");
+
+    fs
+}
+
+/// Splitter configuration formspec: mode (round-robin / priority) and
+/// output priorities (0 = high).
+fn build_splitter_formspec(
+    node: &crate::sim::LogisticsNode,
+    pos: BlockPos,
+    info: &NodeFactuantiInfo,
+) -> String {
+    use crate::sim::SplitterMode;
+
+    let p = pos_str(pos);
+    const PRIO_STEPS: [u8; 5] = [0, 64, 128, 192, 255];
+
+    let (mode, priorities) = match &node.splitter_config {
+        Some(c) => (c.mode, c.priorities),
+        None => (SplitterMode::RoundRobin, [128u8; 4]),
+    };
+
+    let mode_init = mode as u8 + 1;
+    let prio_init = |k: usize| -> u8 {
+        PRIO_STEPS
+            .iter()
+            .position(|&s| s == priorities[k])
+            .map(|i| i as u8 + 1)
+            .unwrap_or(3)
+    };
+
+    let mut fs = String::new();
+    fs.push_str("size[9,8]");
+    fs.push_str(&format!("label[0,0;{} ({})]", escape(&info.description), p));
+    fs.push_str("label[0,0.5;Mode:]");
+    fs.push_str(&format!(
+        "dropdown[0,0.8;4,0.5;splitter_mode;Round Robin,Priority;{};true]",
+        mode_init
+    ));
+    fs.push_str("label[0,1.6;Output priorities (0 = high, 255 = low):]");
+    for (k, y) in [(0usize, 1.9f32), (1, 2.5), (2, 3.1)] {
+        fs.push_str(&format!(
+            "dropdown[0,{};8,0.5;prio{};0,64,128,192,255;{};true]",
+            y,
+            k,
+            prio_init(k)
+        ));
+    }
+    fs.push_str("button[0,4.2;8,0.8;apply_config;Apply]");
+
+    fs
+}
+// Tests (phase 5)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::fluid::FluidNodeType;
+    use crate::sim::power::PowerNodeType;
+    use crate::sim::FactorySim;
+    use crate::sim::ItemStack;
+
+    fn bp(x: i16, y: i16, z: i16) -> BlockPos {
+        BlockPos { x, y, z }
+    }
+
+    #[test]
+    fn formspec_requires_formspec_node() {
+        let sim = FactorySim::new(2);
+        // Unknown node
+        assert!(build_node_formspec(&sim, bp(0, 0, 0), "factuanti:unknown").is_none());
+        // Node without formspec (ores, belts)
+        assert!(build_node_formspec(&sim, bp(0, 0, 0), "factuanti:ore_iron").is_none());
+        assert!(build_node_formspec(&sim, bp(0, 0, 0), "factuanti:belt_mk1").is_none());
+        assert!(build_node_formspec(&sim, bp(0, 0, 0), "factuanti:pipe").is_none());
+    }
+
+    #[test]
+    fn formspec_machine_content() {
+        let mut sim = FactorySim::new(2);
+        let pos = bp(10, 5, -20);
+        sim.add_machine(pos, MachineType::Furnace);
+        // Power (generator at the machine position)
+        sim.add_power_node(pos, PowerNodeType::Generator, 100, 0, 128, 0);
+        sim.set_machine_recipe(pos, 0);
+        sim.machine_put_input(
+            pos,
+            ItemStack {
+                item_id: 10,
+                count: 99,
+            },
+            0,
+        );
+
+        // 30 ticks -> 50% progress (60 cycle)
+        for _ in 0..30 {
+            sim.tick_blocking();
+        }
+
+        let fs = build_node_formspec(&sim, pos, "factuanti:furnace_mk1").unwrap();
+        assert!(fs.contains("size["), "size: {}", fs);
+        assert!(fs.contains("Furnace MK1 (10,5,-20)"), "title: {}", fs);
+        assert!(fs.contains("State: Running"), "state: {}", fs);
+        assert!(fs.contains("Progress: 50% (30/60)"), "progress: {}", fs);
+        assert!(fs.contains("box[0,1.1;4,0.3;#44ff44]"), "50% bar: {}", fs);
+        // nodemeta lists (native engine drag & drop)
+        assert!(
+            fs.contains("list[nodemeta:10,5,-20;input;0,1.9;2,1;]"),
+            "input: {}",
+            fs
+        );
+        assert!(
+            fs.contains("list[nodemeta:10,5,-20;output;4.5,1.9;2,1;]"),
+            "output: {}",
+            fs
+        );
+        // Recipe textlist (names from the item registry)
+        assert!(
+            fs.contains("textlist[0,3.7;8,2;recipe_list;"),
+            "textlist: {}",
+            fs
+        );
+        assert!(
+            fs.contains("factuanti:iron_ore -> factuanti:iron_ingot (60 ticks)"),
+            "recipe: {}",
+            fs
+        );
+        assert!(
+            fs.contains("button[0,6.0;8,0.8;set_recipe;Set Recipe]"),
+            "button: {}",
+            fs
+        );
+        // Player inventory
+        assert!(
+            fs.contains("list[current_player;main;0,7.5;8,4;]"),
+            "player: {}",
+            fs
+        );
+    }
+
+    #[test]
+    fn formspec_machine_nopower_state() {
+        let mut sim = FactorySim::new(2);
+        let pos = bp(0, 0, 0);
+        sim.add_machine(pos, MachineType::Furnace);
+        // No power -> NoPower
+        sim.tick_blocking();
+        let fs = build_node_formspec(&sim, pos, "factuanti:furnace_mk1").unwrap();
+        assert!(fs.contains("State: No Power!"), "state: {}", fs);
+    }
+
+    #[test]
+    fn formspec_generator() {
+        let mut sim = FactorySim::new(2);
+        let pos = bp(0, 0, 0);
+        sim.add_machine(pos, MachineType::Generator);
+        let fs = build_node_formspec(&sim, pos, "factuanti:generator_coal").unwrap();
+        assert!(fs.contains("Coal Generator (0,0,0)"), "title: {}", fs);
+        assert!(fs.contains("Production: 100 EU/tick"), "production: {}", fs);
+        assert!(fs.contains("Fuel:"), "fuel: {}", fs);
+        assert!(
+            fs.contains("list[nodemeta:0,0,0;input;0,1.7;1,1;]"),
+            "slot: {}",
+            fs
+        );
+        // No recipe or progress for a generator
+        assert!(!fs.contains("textlist"), "recipe: {}", fs);
+    }
+
+    #[test]
+    fn formspec_chest_container() {
+        let sim = FactorySim::new(2);
+        let pos = bp(3, 0, 3);
+        let fs = build_node_formspec(&sim, pos, "factuanti:chest").unwrap();
+        assert!(fs.contains("Factory Chest (3,0,3)"), "title: {}", fs);
+        // Chest: 8+8 slots -> 4x2 grids
+        assert!(
+            fs.contains("list[nodemeta:3,0,3;input;0,0.8;4,2;]"),
+            "input: {}",
+            fs
+        );
+        assert!(fs.contains("list[nodemeta:3,0,3;output;"), "output: {}", fs);
+        assert!(fs.contains("list[current_player;main;"), "player: {}", fs);
+    }
+
+    #[test]
+    fn formspec_fluid_tank() {
+        let mut sim = FactorySim::new(2);
+        // Pump + tank: water spreads by equalisation
+        sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Pump);
+        sim.add_fluid_node(bp(1, 0, 0), FluidNodeType::Tank);
+        for _ in 0..10 {
+            sim.tick_blocking();
+        }
+        let fs = build_node_formspec(&sim, bp(1, 0, 0), "factuanti:tank").unwrap();
+        assert!(fs.contains("Fluid Tank (1,0,0)"), "title: {}", fs);
+        assert!(fs.contains("Fluid: Water"), "fluid: {}", fs);
+        assert!(fs.contains("Level:"), "level: {}", fs);
+        // No fuel slot for a tank
+        assert!(!fs.contains("Fuel:"), "fuel: {}", fs);
+    }
+
+    #[test]
+    fn formspec_boiler_has_fuel_slot() {
+        let mut sim = FactorySim::new(2);
+        sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Boiler);
+        let fs = build_node_formspec(&sim, bp(0, 0, 0), "factuanti:boiler").unwrap();
+        assert!(fs.contains("Steam Boiler (0,0,0)"), "title: {}", fs);
+        assert!(fs.contains("Fuel:"), "fuel: {}", fs);
+        assert!(fs.contains("list[nodemeta:0,0,0;input;"), "slot: {}", fs);
+    }
+
+    #[test]
+    fn apply_recipe_index_mapping() {
+        let mut sim = FactorySim::new(2);
+        let pos = bp(0, 0, 0);
+        sim.add_machine(pos, MachineType::Furnace);
+
+        // Recipes available for a furnace: 0 (ore->ingot), 1 (ingot->plate)
+        // Phase 6: the furnace has many recipes (0-6, 16, 19)
+        assert!(sim.apply_recipe_index(pos, 0));
+        assert_eq!(sim.get_machine(pos).unwrap().recipe_id, 0);
+        assert!(sim.apply_recipe_index(pos, 1));
+        assert_eq!(sim.get_machine(pos).unwrap().recipe_id, 1);
+        assert!(sim.apply_recipe_index(pos, 2));
+        assert_eq!(sim.get_machine(pos).unwrap().recipe_id, 2);
+        // Index out of list
+        assert!(!sim.apply_recipe_index(pos, 999));
+        assert_eq!(sim.get_machine(pos).unwrap().recipe_id, 2);
+        // Unknown machine
+        assert!(!sim.apply_recipe_index(bp(9, 9, 9), 0));
+    }
+
+    #[test]
+    fn sync_machine_inventories_replaces_state() {
+        let mut sim = FactorySim::new(2);
+        let pos = bp(0, 0, 0);
+        sim.add_machine(pos, MachineType::Furnace);
+
+        // Sync from the C++ view (node metadata)
+        let input = [ItemStack {
+            item_id: 1,
+            count: 10,
+        }];
+        let output = [ItemStack {
+            item_id: 2,
+            count: 3,
+        }];
+        assert!(sim.sync_machine_inventories(pos, &input, &output));
+        let m = sim.get_machine(pos).unwrap();
+        assert_eq!(m.input[0].item_id, 1);
+        assert_eq!(m.input[0].count, 10);
+        assert_eq!(m.output[0].item_id, 2);
+        assert_eq!(m.output[0].count, 3);
+        // Slots beyond the provided slice: emptied
+        assert!(m.input[1].is_empty());
+
+        // Empty sync -> everything emptied
+        assert!(sim.sync_machine_inventories(pos, &[], &[]));
+        let m = sim.get_machine(pos).unwrap();
+        assert!(m.input.iter().all(|s| s.is_empty()));
+        assert!(m.output.iter().all(|s| s.is_empty()));
+
+        // Unknown machine -> false
+        assert!(!sim.sync_machine_inventories(bp(9, 9, 9), &input, &output));
+    }
+
+    #[test]
+    fn formspec_escapes_special_chars() {
+        // The title/description go through escape() — direct test
+        assert_eq!(escape("a[b]c;d,e\\f"), "a\\[b\\]c\\;d\\,e\\\\f");
+    }
+}

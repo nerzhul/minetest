@@ -1,0 +1,988 @@
+// Factory simulation core.
+//
+// Architecture (plan, principle #1): an asynchronous tick via rayon.
+//   - request_tick(): snapshot of the machines, task launched on the pool.
+//   - The task ticks the machines in parallel per chunk, pushes deltas into
+//     the queue and drops the mutated machines into a "result box" (with a
+//     generation number).
+//   - poll_deltas() (main thread): drains the delta queue AND applies the
+//     completed tick results — with a generation guard: if a machine was
+//     added/removed/modified during the async tick, the results are dropped
+//     (no overwrite of newer state).
+//
+// DEVIATION FROM THE PLAN: the plan ticked snapshots without mutation
+// (progress never persisted -> no cycle ever completed). Here
+// `Machine::tick(&mut self)` actually mutates, and the result box returns
+// the mutated state to the main thread. This is required by the phase 2 and
+// 3 exit criteria.
+
+pub mod belt;
+pub mod delta;
+pub mod fluid;
+pub mod logistics;
+mod machine;
+pub mod power;
+mod recipe;
+
+pub use belt::*;
+pub use delta::*;
+pub use fluid::*;
+pub use logistics::*;
+pub use machine::*;
+pub use power::*;
+pub use recipe::*;
+
+use crate::content;
+use crossbeam::queue::SegQueue;
+use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Solar brightness factor (0.0-1.0) from the Luanti time of day
+/// (0.0-1.0: 0=midnight, 0.25=dawn, 0.5=noon, 0.75=sunset) — phase 6.
+/// Night = 0, zenith = 1, smooth sinusoidal curve.
+pub fn daylight_factor(time_of_day: f32) -> f32 {
+    let angle = (time_of_day - 0.25) * 2.0 * std::f32::consts::PI;
+    angle.sin().max(0.0)
+}
+
+/// Phase 6b: consumes `heat_needed` units of fuel heat from a machine's
+/// input slots (fuel_heat table). Items are consumed in slot order; a
+/// non-fuel stack is skipped. Returns the heat actually consumed
+/// (<= heat_needed).
+fn consume_fuel(machine: &mut Machine, heat_needed: u32) -> u32 {
+    let mut need = heat_needed;
+    for slot in machine.input.iter_mut() {
+        if need == 0 {
+            break;
+        }
+        let per_item = fuel_heat(slot.item_id);
+        if per_item == 0 {
+            continue;
+        }
+        while slot.count > 0 && need > 0 {
+            slot.count -= 1;
+            need -= per_item;
+        }
+        if slot.count == 0 {
+            *slot = ItemStack::EMPTY;
+        }
+    }
+    heat_needed - need
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BlockPos {
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ChunkPos {
+    pub cx: i16,
+    pub cz: i16,
+}
+
+impl BlockPos {
+    pub fn chunk_pos(&self) -> ChunkPos {
+        ChunkPos {
+            cx: self.x.div_euclid(16) as i16,
+            cz: self.z.div_euclid(16) as i16,
+        }
+    }
+}
+
+/// Results of a completed tick, waiting to be applied by the main thread
+/// (poll_deltas).
+struct TickResults {
+    /// Generation of the tick: if the current generation moved since
+    /// (add/remove/put_input/...), the results are stale.
+    generation: u64,
+    machines: Vec<(BlockPos, Machine)>,
+    belts: Vec<(BlockPos, Belt)>,
+    logistics: Vec<(BlockPos, LogisticsNode)>,
+}
+
+pub struct FactorySim {
+    machines: HashMap<BlockPos, Machine>,
+    machines_by_chunk: HashMap<ChunkPos, Vec<BlockPos>>,
+    belts: HashMap<BlockPos, Belt>,
+    belts_by_chunk: HashMap<ChunkPos, Vec<BlockPos>>,
+    /// Power grid manager (phase 4).
+    power_grid: PowerGridManager,
+    /// Fluid network manager (phase 4b).
+    fluid_grid: FluidGridManager,
+    /// Logistics node manager (phase 5b: sorters, mergers, splitters).
+    logistics: LogisticsManager,
+    recipes: RecipeRegistry,
+    #[allow(dead_code)]
+    content: content::ItemRegistry,
+
+    delta_queue: Arc<SegQueue<SimDelta>>,
+    results: Arc<Mutex<Option<TickResults>>>,
+    tick_in_progress: Arc<AtomicBool>,
+
+    thread_pool: ThreadPool,
+
+    /// Incremented on every external mutation (add/remove/put/take/recipe).
+    /// Acts as a staleness guard for async tick results.
+    current_generation: u64,
+
+    // Phase 6: dynamic energy + progression
+    /// Time of day (0.0-1.0, FFI factory_set_time_of_day) — solar cycle.
+    time_of_day: f32,
+
+    /// Positions of dynamic generators (solar) — production recomputed
+    /// every tick from the day/night cycle.
+    dynamic_generators: HashSet<BlockPos>,
+
+    /// Positions of boilers (coal burning — tick_boilers).
+    boiler_positions: HashSet<BlockPos>,
+
+    // Progression milestones (phase 6)
+    completed_milestones: HashSet<u8>,
+    total_produced: HashMap<u16, u64>,
+    total_eu_produced: u64,
+    discovered_ores: HashSet<u16>,
+    built_machines: HashSet<String>,
+}
+
+impl FactorySim {
+    pub fn new(num_threads: usize) -> Self {
+        let thread_pool = ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build()
+            .expect("Failed to create Rayon thread pool");
+
+        FactorySim {
+            machines: HashMap::new(),
+            machines_by_chunk: HashMap::new(),
+            belts: HashMap::new(),
+            belts_by_chunk: HashMap::new(),
+            power_grid: PowerGridManager::new(),
+            fluid_grid: FluidGridManager::new(),
+            logistics: LogisticsManager::new(),
+            recipes: RecipeRegistry::new(),
+            content: content::ItemRegistry::load(),
+            delta_queue: Arc::new(SegQueue::new()),
+            results: Arc::new(Mutex::new(None)),
+            tick_in_progress: Arc::new(AtomicBool::new(false)),
+            thread_pool,
+            current_generation: 0,
+            time_of_day: 0.5, // noon by default (sun at zenith)
+            dynamic_generators: HashSet::new(),
+            boiler_positions: HashSet::new(),
+            completed_milestones: HashSet::new(),
+            total_produced: HashMap::new(),
+            total_eu_produced: 0,
+            discovered_ores: HashSet::new(),
+            built_machines: HashSet::new(),
+        }
+    }
+
+    // Machine management (main thread only)
+
+    pub fn add_machine(&mut self, pos: BlockPos, machine_type: MachineType) {
+        let machine = Machine::new(pos, machine_type);
+
+        // Power grid coupling (phase 4): each machine is a power node at
+        // its position — generator (production) or consumer (demand =
+        // power_draw). Without this node, the machine belongs to no network
+        // and would be unpowered.
+        let power_node = if machine_type == MachineType::Generator {
+            PowerNode::new_generator(pos, GENERATOR_PRODUCTION_EU)
+        } else {
+            PowerNode::new_consumer(pos, machine.power_draw)
+        };
+        self.power_grid.add_node(power_node);
+
+        self.machines.insert(pos, machine);
+        self.machines_by_chunk
+            .entry(pos.chunk_pos())
+            .or_default()
+            .push(pos);
+        self.current_generation = self.current_generation.wrapping_add(1);
+    }
+
+    pub fn remove_machine(&mut self, pos: BlockPos) {
+        if self.machines.remove(&pos).is_some() {
+            self.power_grid.remove_node(pos);
+            if let Some(chunk) = self.machines_by_chunk.get_mut(&pos.chunk_pos()) {
+                chunk.retain(|&p| p != pos);
+                if chunk.is_empty() {
+                    self.machines_by_chunk.remove(&pos.chunk_pos());
+                }
+            }
+            self.current_generation = self.current_generation.wrapping_add(1);
+        }
+    }
+
+    pub fn set_machine_recipe(&mut self, pos: BlockPos, recipe_id: u16) -> bool {
+        let Some(machine) = self.machines.get_mut(&pos) else {
+            return false;
+        };
+        let valid = self
+            .recipes
+            .get(recipe_id)
+            .map(|r| r.machine_type == machine.machine_type)
+            .unwrap_or(false);
+        if valid {
+            machine.recipe_id = recipe_id;
+            machine.progress = 0;
+            self.current_generation = self.current_generation.wrapping_add(1);
+        }
+        valid
+    }
+
+    /// Adds an item to a machine's input inventory.
+    /// Merge semantics: same item -> added (capped); slot occupied by a
+    /// different item -> refused.
+    pub fn machine_put_input(&mut self, pos: BlockPos, item: ItemStack, slot: u8) -> bool {
+        let Some(machine) = self.machines.get_mut(&pos) else {
+            return false;
+        };
+        let idx = slot as usize;
+        if idx >= machine.input.len() || item.is_empty() {
+            return false;
+        }
+        let existing = machine.input[idx];
+        if existing.is_empty() {
+            machine.input[idx] = item;
+        } else if existing.item_id == item.item_id {
+            let total = existing.count as u32 + item.count as u32;
+            machine.input[idx].count = total.min(MAX_STACK_SIZE as u32) as u16;
+        } else {
+            return false;
+        }
+        self.current_generation = self.current_generation.wrapping_add(1);
+        true
+    }
+
+    /// Removes up to `count` items from the first non-empty output slot.
+    /// Returns the stack actually removed (EMPTY if nothing).
+    pub fn machine_take_output(&mut self, pos: BlockPos, count: u16) -> ItemStack {
+        let Some(machine) = self.machines.get_mut(&pos) else {
+            return ItemStack::EMPTY;
+        };
+        let mut taken = ItemStack::EMPTY;
+        let mut remaining = count;
+        for slot in machine.output.iter_mut() {
+            if remaining == 0 {
+                break;
+            }
+            if slot.is_empty() {
+                continue;
+            }
+            let take = slot.count.min(remaining);
+            if taken.is_empty() {
+                taken.item_id = slot.item_id;
+            }
+            taken.count += take;
+            slot.count -= take;
+            remaining -= take;
+            if slot.count == 0 {
+                *slot = ItemStack::EMPTY;
+            }
+        }
+        if !taken.is_empty() {
+            self.current_generation = self.current_generation.wrapping_add(1);
+        }
+        taken
+    }
+
+    pub fn machine_count(&self) -> usize {
+        self.machines.len()
+    }
+
+    /// Phase 6b: sets a drill's target (deposit under the machine).
+    /// Called by the C++ when a drill is placed (the node below is a
+    /// factuanti:ore_*): the raw item variant matching the deposit purity,
+    /// the remaining units, the purity. `ore_item_id` 0 = no deposit
+    /// (drill stopped). Returns false if the machine does not exist or is
+    /// not a miner.
+    pub fn set_miner_target(
+        &mut self,
+        pos: BlockPos,
+        ore_item_id: u16,
+        ore_remaining: u32,
+        ore_purity: u8,
+    ) -> bool {
+        let Some(machine) = self.machines.get_mut(&pos) else {
+            return false;
+        };
+        if machine.machine_type != MachineType::Miner {
+            return false;
+        }
+        machine.miner_target_item = ore_item_id;
+        machine.miner_ore_remaining = ore_remaining;
+        machine.miner_ore_purity = ore_purity;
+        self.current_generation = self.current_generation.wrapping_add(1);
+        true
+    }
+
+    // Belt management (main thread only)
+
+    /// Adds a belt to the simulation (node placed).
+    pub fn add_belt(&mut self, pos: BlockPos, direction: BeltDirection, speed: u8) {
+        self.belts.insert(pos, Belt::new(pos, direction, speed));
+        self.belts_by_chunk
+            .entry(pos.chunk_pos())
+            .or_default()
+            .push(pos);
+        self.current_generation = self.current_generation.wrapping_add(1);
+    }
+
+    /// Removes a belt from the simulation. Returns the removed belt.
+    pub fn remove_belt(&mut self, pos: BlockPos) -> Option<Belt> {
+        let belt = self.belts.remove(&pos);
+        if belt.is_some() {
+            if let Some(chunk) = self.belts_by_chunk.get_mut(&pos.chunk_pos()) {
+                chunk.retain(|&p| p != pos);
+                if chunk.is_empty() {
+                    self.belts_by_chunk.remove(&pos.chunk_pos());
+                }
+            }
+            self.current_generation = self.current_generation.wrapping_add(1);
+        }
+        belt
+    }
+
+    pub fn belt_count(&self) -> usize {
+        self.belts.len()
+    }
+
+    /// Places an item directly on a belt (tests/benchmarks — deliberately
+    /// bypasses the try_insert rules).
+    pub fn belt_push_item(&mut self, pos: BlockPos, item: BeltItem) -> bool {
+        match self.belts.get_mut(&pos) {
+            Some(belt) => {
+                belt.items.push(item);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Total items across all belts (tests).
+    #[cfg(test)]
+    pub fn belt_item_total(&self) -> usize {
+        self.belts.values().map(|b| b.items.len()).sum()
+    }
+
+    // Power grid management (phase 4)
+
+    /// Adds a power node (pole, battery, dynamic generator). Machines and
+    /// coal generators are coupled automatically by add/remove_machine —
+    /// this method serves conductors, batteries and player-placed
+    /// generators (phase 6).
+    ///
+    /// DEVIATION FROM THE PLAN: a `capacity` parameter was added — the plan
+    /// did not expose capacity, making Storage unusable.
+    pub fn add_power_node(
+        &mut self,
+        pos: BlockPos,
+        node_type: PowerNodeType,
+        production: u32,
+        demand: u32,
+        priority: u8,
+        capacity: u32,
+    ) {
+        let node = match node_type {
+            PowerNodeType::Pole => PowerNode::new_pole(pos),
+            PowerNodeType::Generator => PowerNode::new_generator(pos, production),
+            PowerNodeType::Consumer => PowerNode::new_consumer(pos, demand),
+            PowerNodeType::Storage => PowerNode::new_storage(pos, capacity),
+            PowerNodeType::DynamicGenerator => {
+                // Solar (phase 6): production recomputed every tick from
+                // the day/night cycle.
+                self.dynamic_generators.insert(pos);
+                PowerNode::new_dynamic_generator(pos, production)
+            }
+        };
+        let _ = priority; // default priority (128) — UI phase 5+
+        self.power_grid.add_node(node);
+    }
+
+    /// Removes a power node. Returns true if it existed.
+    pub fn remove_power_node(&mut self, pos: BlockPos) -> bool {
+        self.dynamic_generators.remove(&pos);
+        self.power_grid.remove_node(pos).is_some()
+    }
+
+    pub fn power_node_count(&self) -> usize {
+        self.power_grid.node_count()
+    }
+
+    pub fn power_network_count(&self) -> usize {
+        self.power_grid.network_count()
+    }
+
+    /// Power grid: ticks the batteries + updates each machine's powered
+    /// state. Called in request_tick() BEFORE the snapshot (has_power is
+    /// frozen into it).
+    fn update_machine_power(&mut self) {
+        self.power_grid.tick();
+        for (pos, machine) in self.machines.iter_mut() {
+            machine.has_power = self.power_grid.is_machine_powered(*pos, DEFAULT_PRIORITY);
+        }
+    }
+
+    // Fluid management (phase 4b)
+
+    /// Adds a fluid node (pipe, pump, tank, boiler, turbine). Per-type
+    /// parameters follow the phase 4b plan.
+    ///
+    /// Phase 6: the boiler is also tracked in boiler_positions (coal
+    /// burning); the turbine gets a power grid generator node at its
+    /// position (its EU are injected every tick).
+    pub fn add_fluid_node(&mut self, pos: BlockPos, node_type: FluidNodeType) {
+        let node = match node_type {
+            FluidNodeType::Pipe => FluidNode::new_pipe(pos),
+            FluidNodeType::Pump => FluidNode::new_pump(pos, PUMP_RATE),
+            FluidNodeType::Tank => FluidNode::new_tank(pos, TANK_CAPACITY),
+            FluidNodeType::Boiler => {
+                self.boiler_positions.insert(pos);
+                FluidNode::new_boiler(pos)
+            }
+            FluidNodeType::Turbine => {
+                // Power grid generator node at the turbine position —
+                // production updated every tick (EU).
+                self.power_grid.add_node(PowerNode::new_generator(pos, 0));
+                FluidNode::new_turbine(pos)
+            }
+            // Refinery: pipe placeholder — TODO phase 6b+ (content)
+            FluidNodeType::Refinery => FluidNode::new_pipe(pos),
+        };
+        self.fluid_grid.add_node(node);
+    }
+
+    /// Removes a fluid node. Returns true if it existed.
+    pub fn remove_fluid_node(&mut self, pos: BlockPos) -> bool {
+        self.boiler_positions.remove(&pos);
+        let removed = self.fluid_grid.remove_node(pos);
+        if let Some(node) = &removed {
+            if node.node_type == FluidNodeType::Turbine {
+                // Also remove the power grid generator node
+                self.power_grid.remove_node(pos);
+            }
+        }
+        removed.is_some()
+    }
+
+    /// Adds several fluid nodes at once (a single network rebuild — usage:
+    /// benchmarks).
+    pub fn add_fluid_nodes(&mut self, nodes: impl IntoIterator<Item = FluidNode>) {
+        self.fluid_grid.add_nodes(nodes);
+    }
+
+    pub fn fluid_node_count(&self) -> usize {
+        self.fluid_grid.node_count()
+    }
+
+    pub fn fluid_network_count(&self) -> usize {
+        self.fluid_grid.network_count()
+    }
+
+    // Logistics node management (phase 5b)
+
+    /// Adds a logistics node (sorter, merger or splitter).
+    /// `param2`: the node facedir — the FRONT face (main output).
+    pub fn add_logistics(&mut self, pos: BlockPos, logistics_type: LogisticsType, param2: u8) {
+        let front = BeltDirection::from_param2(param2);
+        let node = match logistics_type {
+            LogisticsType::Sorter => LogisticsNode::new_sorter(pos, front),
+            LogisticsType::Merger => LogisticsNode::new_merger(pos, front),
+            LogisticsType::Splitter => LogisticsNode::new_splitter(pos, front),
+        };
+        self.logistics.add_node(node);
+        self.current_generation = self.current_generation.wrapping_add(1);
+    }
+
+    /// Removes a logistics node. Returns true if it existed.
+    pub fn remove_logistics(&mut self, pos: BlockPos) -> bool {
+        let removed = self.logistics.remove_node(pos).is_some();
+        if removed {
+            self.current_generation = self.current_generation.wrapping_add(1);
+        }
+        removed
+    }
+
+    pub fn logistics_count(&self) -> usize {
+        self.logistics.node_count()
+    }
+
+    /// Logistics node at a position (UI/config — phase 5b).
+    pub fn get_logistics(&self, pos: BlockPos) -> Option<&LogisticsNode> {
+        self.logistics.get_node(pos)
+    }
+
+    pub fn get_logistics_mut(&mut self, pos: BlockPos) -> Option<&mut LogisticsNode> {
+        self.logistics.get_node_mut(pos)
+    }
+
+    /// Phase 4b: ticks the fluids — SYNCHRONOUS (main thread, before the
+    /// machine snapshot): light O(n), no snapshot / result box needed for
+    /// fluids in phase 4b. Deltas are pushed directly into the shared queue.
+    ///
+    /// Turbine EU are NOT yet injected into the power grid (TODO phase 6) —
+    /// a global TurbinePowerOutput delta is emitted so the C++ can log them.
+    fn tick_fluids(&mut self) {
+        // Phase 6: boiler coal burning — needs the machines (the boiler's
+        // coal inventory, also registered as a machine).
+        self.tick_boilers();
+
+        // Fluid tick (pumps, turbines, equalisation) — EU PER turbine.
+        let turbine_eu = self.fluid_grid.tick(&self.delta_queue);
+
+        // Phase 6: inject turbine EU into the power grid (generator node at
+        // each turbine position — registered by add_fluid_node). Network
+        // recomputation happens at the next power tick (update_machine_power,
+        // called after).
+        let mut total_eu = 0u32;
+        for (pos, eu) in &turbine_eu {
+            self.power_grid.set_node_production(*pos, *eu);
+            total_eu += *eu;
+        }
+        if total_eu > 0 {
+            // ProducePower milestone (phase 6)
+            self.total_eu_produced += total_eu as u64;
+            self.delta_queue.push(SimDelta::turbine_power_output(
+                BlockPos { x: 0, y: 0, z: 0 }, // global position, not specific
+                total_eu,
+            ));
+        }
+    }
+
+    /// Phase 6: boiler combustion. Phase 6b: fuel table (fuel_heat) —
+    /// purified coal AND raw variants are accepted, with a yield
+    /// proportional to purity (1 purified coal = 4 heat units = 1 boil;
+    /// 4 impure raw coal = the same boil).
+    ///
+    /// The boiler is also registered as a MACHINE (groups factory_machine +
+    /// factory_fluid) — its input inventory holds the fuel (sync
+    /// metadata->Rust via the submit/refresh forms, phase 5). Boil: +1
+    /// temperature/tick with fuel, conversion min(volume, 100) at 100,
+    /// BOIL_FUEL_HEAT heat units consumed per boil.
+    fn tick_boilers(&mut self) {
+        if self.boiler_positions.is_empty() {
+            return;
+        }
+        let positions: Vec<BlockPos> = self.boiler_positions.iter().copied().collect();
+
+        for pos in positions {
+            // Heat available in the boiler machine (phase 6b fuel table).
+            let heat: u32 = self
+                .machines
+                .get(&pos)
+                .map(|m| {
+                    m.input
+                        .iter()
+                        .map(|s| fuel_heat(s.item_id) * s.count as u32)
+                        .sum()
+                })
+                .unwrap_or(0);
+
+            let Some(node) = self.fluid_grid.get_node_mut(pos) else {
+                continue;
+            };
+            if node.node_type != FluidNodeType::Boiler {
+                continue;
+            }
+
+            if node.fluid_type == FluidType::Water && node.volume > 0 && heat > 0 {
+                node.temperature = node.temperature.saturating_add(1);
+                if node.temperature >= BOIL_TEMPERATURE {
+                    // Boil: min(volume, 100) converted to steam,
+                    // BOIL_FUEL_HEAT heat units consumed.
+                    let steam = node.volume.min(100);
+                    node.volume -= steam;
+                    node.fluid_type = FluidType::Steam;
+                    node.temperature = 0;
+                    node.volume += steam; // simplification: steam stays at the node
+
+                    // Consume the fuel (machine inventory)
+                    if let Some(machine) = self.machines.get_mut(&pos) {
+                        consume_fuel(machine, BOIL_FUEL_HEAT);
+                    }
+
+                    self.delta_queue.push(SimDelta::fluid_state_change(
+                        pos,
+                        FluidType::Steam as u8,
+                        node.fill_percent(),
+                    ));
+                }
+            } else if heat == 0 && node.temperature > 0 {
+                // Without fuel: cool down
+                node.temperature = 0;
+            }
+
+            // Boiler emptied of its steam: ready for the next water
+            if node.volume == 0 && node.fluid_type != FluidType::None {
+                node.fluid_type = FluidType::Water;
+            }
+        }
+    }
+
+    /// Phase 6: dynamic generator (solar) production from the day/night
+    /// cycle. Called in request_tick BEFORE the power tick.
+    fn update_dynamic_generators(&mut self) {
+        if self.dynamic_generators.is_empty() {
+            return;
+        }
+        let factor = daylight_factor(self.time_of_day);
+        let positions: Vec<BlockPos> = self.dynamic_generators.iter().copied().collect();
+        for pos in positions {
+            if let Some(node) = self.power_grid.get_node_mut(pos) {
+                if node.is_dynamic {
+                    node.production = (node.base_production as f32 * factor) as u32;
+                }
+            }
+        }
+    }
+
+    /// Time of day (0.0-1.0) — FFI factory_set_time_of_day (called by the
+    /// C++ every step, from Environment::getTimeOfDayF).
+    pub fn set_time_of_day(&mut self, time_of_day: f32) {
+        self.time_of_day = time_of_day;
+    }
+
+    /// DiscoverOre milestone: an ore was mined (drop collected — phase 6,
+    /// engine-side mining).
+    pub fn note_ore_mined(&mut self, ore_item_id: u16) {
+        self.discovered_ores.insert(ore_item_id);
+    }
+
+    /// BuildMachine milestone: a factory node was placed.
+    pub fn note_node_built(&mut self, node_name: &str) {
+        self.built_machines.insert(node_name.to_owned());
+    }
+
+    /// Phase 6: checks reached milestones and pushes MilestoneReached
+    /// deltas (broadcast in chat by the C++). Called in poll_deltas after
+    /// production counting.
+    fn check_milestones(&mut self) {
+        use crate::content::progression::{load_milestones, MilestoneCondition};
+
+        for milestone in load_milestones() {
+            if self.completed_milestones.contains(&milestone.id) {
+                continue;
+            }
+
+            let reached = match milestone.condition {
+                MilestoneCondition::DiscoverOre(ore_id) => self.discovered_ores.contains(&ore_id),
+                MilestoneCondition::ProduceItem(item_id, count) => {
+                    self.total_produced.get(&item_id).copied().unwrap_or(0) >= count as u64
+                }
+                MilestoneCondition::ProducePower(eu) => self.total_eu_produced >= eu,
+                MilestoneCondition::BuildMachine(name) => self.built_machines.contains(name),
+            };
+
+            if reached {
+                self.completed_milestones.insert(milestone.id);
+                self.delta_queue.push(SimDelta::milestone_reached(
+                    milestone.id,
+                    milestone.unlock.message.as_ptr(),
+                ));
+            }
+        }
+    }
+
+    // UI accessors (phase 5: formspecs)
+
+    /// Machine at a position.
+    pub fn get_machine(&self, pos: BlockPos) -> Option<&Machine> {
+        self.machines.get(&pos)
+    }
+
+    /// Recipe registry (to list the available recipes).
+    pub fn recipes(&self) -> &RecipeRegistry {
+        &self.recipes
+    }
+
+    /// Production of the power node at this position (generator UI).
+    pub fn power_production_at(&self, pos: BlockPos) -> u32 {
+        self.power_grid
+            .get_node(pos)
+            .map(|n| n.production)
+            .unwrap_or(0)
+    }
+
+    /// State of a fluid node: (type, volume, capacity) — phase 5 UI.
+    pub fn fluid_state_at(&self, pos: BlockPos) -> Option<(FluidType, u32, u32)> {
+        self.fluid_grid
+            .get_node(pos)
+            .map(|n| (n.fluid_type, n.volume, n.capacity))
+    }
+
+    /// Synchronises a machine's inventories from the C++ view (node
+    /// metadata -> Rust, phase 5). Replaces the input/output arrays with the
+    /// provided stacks (slots beyond the provided slice are emptied).
+    /// Returns false if the machine does not exist.
+    ///
+    /// NOTE: the C++ only calls this on nodes whose deltas have already been
+    /// applied (pollAndApplyDeltas before the refresh) — the metadata view
+    /// is therefore up to date, no item-resurrection window.
+    pub fn sync_machine_inventories(
+        &mut self,
+        pos: BlockPos,
+        input: &[ItemStack],
+        output: &[ItemStack],
+    ) -> bool {
+        let Some(machine) = self.machines.get_mut(&pos) else {
+            return false;
+        };
+        for (i, slot) in machine.input.iter_mut().enumerate() {
+            *slot = input.get(i).copied().unwrap_or(ItemStack::EMPTY);
+        }
+        for (i, slot) in machine.output.iter_mut().enumerate() {
+            *slot = output.get(i).copied().unwrap_or(ItemStack::EMPTY);
+        }
+        self.current_generation = self.current_generation.wrapping_add(1);
+        true
+    }
+
+    /// Applies a recipe selection by index (0-based) in the list of recipes
+    /// compatible with the machine type (textlist UI).
+    /// Returns false if the machine/index is invalid.
+    pub fn apply_recipe_index(&mut self, pos: BlockPos, index: usize) -> bool {
+        let machine_type = match self.machines.get(&pos) {
+            Some(machine) => machine.machine_type,
+            None => return false,
+        };
+        let available: Vec<u16> = self
+            .recipes
+            .all()
+            .iter()
+            .filter(|r| r.machine_type == machine_type)
+            .map(|r| r.id)
+            .collect();
+        match available.get(index) {
+            Some(&recipe_id) => self.set_machine_recipe(pos, recipe_id),
+            None => false,
+        }
+    }
+
+    // Asynchronous tick
+
+    /// Requests an asynchronous tick. Returns false if a tick is already in
+    /// progress (the server skips this step) or there is nothing to simulate.
+    pub fn request_tick(&mut self, _dtime: f32) -> bool {
+        if self.tick_in_progress.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.machines.is_empty()
+            && self.belts.is_empty()
+            && self.power_grid.node_count() == 0
+            && self.fluid_grid.node_count() == 0
+            && self.logistics.node_count() == 0
+        {
+            return false; // nothing to simulate
+        }
+
+        // Phase 6: fluids first — boiler coal burning + turbine EU injected
+        // into the power grid BEFORE the power tick (the networks recompute
+        // with these productions).
+        self.tick_fluids();
+
+        // Phase 6: dynamic generators (solar x day/night cycle).
+        self.update_dynamic_generators();
+
+        // Phase 4: power grid — batteries + machine powered state (before
+        // the snapshot: has_power is frozen into it).
+        self.update_machine_power();
+
+        // Phase 6: EU of coal generators (ProducePower milestone) — each
+        // generator produces GENERATOR_PRODUCTION_EU per tick.
+        let generators = self
+            .machines
+            .values()
+            .filter(|m| m.machine_type == MachineType::Generator)
+            .count();
+        if generators > 0 {
+            self.total_eu_produced += (generators as u32 * GENERATOR_PRODUCTION_EU) as u64;
+        }
+
+        // Snapshots for the task (the main thread keeps the reference state)
+        let snapshot: HashMap<BlockPos, Machine> = self.machines.clone();
+        let mut belt_snapshot: HashMap<BlockPos, Belt> = self.belts.clone();
+        let mut logi_snapshot: HashMap<BlockPos, LogisticsNode> = self.logistics.snapshot();
+        let chunk_positions: Vec<(ChunkPos, Vec<BlockPos>)> = self
+            .machines_by_chunk
+            .iter()
+            .map(|(chunk, positions)| (*chunk, positions.clone()))
+            .collect();
+        let recipes = self.recipes.clone();
+        let delta_queue = self.delta_queue.clone();
+        let results = self.results.clone();
+        let in_progress = self.tick_in_progress.clone();
+        let generation = self.current_generation;
+
+        in_progress.store(true, Ordering::Release);
+
+        self.thread_pool.spawn(move || {
+            // 1. Tick the machines in parallel per chunk
+            let updated: Vec<(BlockPos, Machine)> = chunk_positions
+                .par_iter()
+                .flat_map(|(_chunk, positions)| {
+                    let mut out = Vec::with_capacity(positions.len());
+                    for &pos in positions {
+                        if let Some(machine) = snapshot.get(&pos) {
+                            let mut machine = machine.clone();
+                            let deltas = machine.tick(&recipes);
+                            for d in deltas {
+                                delta_queue.push(d);
+                            }
+                            out.push((pos, machine));
+                        }
+                    }
+                    out
+                })
+                .collect();
+
+            // 2. Rebuild mutable machine state (for ejection and
+            // belt->machine transfers).
+            let mut machine_state: HashMap<BlockPos, Machine> =
+                HashMap::with_capacity(updated.len());
+            for (pos, machine) in updated {
+                machine_state.insert(pos, machine);
+            }
+
+            // 3. Eject machine outputs to neighbouring belts/machines
+            belt::eject_machine_outputs(&mut machine_state, &mut belt_snapshot, &delta_queue);
+
+            // 4. Tick the belts (sequential, two passes: progression then
+            // transfer resolution — arrivals may target logistics nodes,
+            // phase 5b).
+            belt::tick_belts(
+                &mut belt_snapshot,
+                &mut machine_state,
+                &mut logi_snapshot,
+                &delta_queue,
+            );
+
+            // 5. (Phase 5b) Tick the logistics nodes (sequential, two
+            // passes: buffer processing then transfer resolution).
+            logistics::tick_logistics(
+                &mut logi_snapshot,
+                &mut belt_snapshot,
+                &mut machine_state,
+                &delta_queue,
+            );
+
+            // 6. Drop the results for the main thread
+            if let Ok(mut box_) = results.lock() {
+                *box_ = Some(TickResults {
+                    generation,
+                    machines: machine_state.into_iter().collect(),
+                    belts: belt_snapshot.into_iter().collect(),
+                    logistics: logi_snapshot.into_iter().collect(),
+                });
+            }
+            in_progress.store(false, Ordering::Release);
+        });
+
+        true
+    }
+
+    /// Drains the delta queue into the provided buffer (fills the first
+    /// entries) and applies the completed tick results (generation guard).
+    /// Returns the number of deltas drained.
+    pub fn poll_deltas(&mut self, buffer: &mut [SimDelta]) -> usize {
+        let mut count = 0;
+        while count < buffer.len() {
+            match self.delta_queue.pop() {
+                Some(delta) => {
+                    // Phase 6: production counting (ProduceItem milestones)
+                    // — delta drained, we read its payload. Phase 6b: up to
+                    // 2 outputs per cycle (concentrate + gangue).
+                    if delta.delta_type == DeltaType::CycleComplete {
+                        let payload = unsafe { delta.payload.cycle };
+                        for (item, count) in [
+                            (payload.output_item_0, payload.output_count_0),
+                            (payload.output_item_1, payload.output_count_1),
+                        ] {
+                            if item != 0 {
+                                *self.total_produced.entry(item).or_insert(0) += count as u64;
+                            }
+                        }
+                    }
+                    buffer[count] = delta;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        self.apply_results();
+        // Phase 6: progression milestones — the MilestoneReached deltas
+        // pushed are drained immediately if buffer space remains (otherwise
+        // at the next poll).
+        self.check_milestones();
+        while count < buffer.len() {
+            match self.delta_queue.pop() {
+                Some(delta) => {
+                    buffer[count] = delta;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        count
+    }
+
+    /// Applies the mutated machine state from the last completed tick.
+    fn apply_results(&mut self) {
+        let completed = {
+            let mut box_ = match self.results.lock() {
+                Ok(b) => b,
+                Err(_) => return, // poison: ignore the results
+            };
+            box_.take()
+        };
+
+        if let Some(results) = completed {
+            if results.generation == self.current_generation {
+                for (pos, machine) in results.machines {
+                    // Only re-apply to machines still present (a remove
+                    // during the tick increments the generation, but this
+                    // safety net costs nothing).
+                    if self.machines.contains_key(&pos) {
+                        self.machines.insert(pos, machine);
+                    }
+                }
+                for (pos, belt) in results.belts {
+                    if self.belts.contains_key(&pos) {
+                        self.belts.insert(pos, belt);
+                    }
+                }
+                for (pos, node) in results.logistics {
+                    if self.logistics.get_node(pos).is_some() {
+                        self.logistics.add_node(node);
+                    }
+                }
+            }
+            // Else: stale results (mutation during the tick) — dropped.
+        }
+    }
+
+    /// Synchronous tick (tests and benchmarks): requests a tick, waits for
+    /// it to finish, then applies the results. The produced deltas are
+    /// drained via poll_deltas by the caller if interested.
+    pub fn tick_blocking(&mut self) {
+        let _ = self.request_tick(0.05);
+        let mut spins = 0u32;
+        while self.tick_in_progress.load(Ordering::Acquire) {
+            std::thread::yield_now();
+            spins += 1;
+            if spins > 10_000_000 {
+                break; // anti-hang safety net
+            }
+        }
+        self.apply_results();
+    }
+}
+
+#[cfg(test)]
+mod tests;

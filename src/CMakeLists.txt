@@ -1,4 +1,4 @@
-project(luanti)
+project(factuanti)
 
 INCLUDE(CheckTypeSize)
 INCLUDE(CheckIncludeFiles)
@@ -139,7 +139,9 @@ if(BUILD_CLIENT)
 	find_package(Libzip 1.7.2 REQUIRED)
 endif()
 
-option(ENABLE_CURSES "Enable ncurses console" ${BUILD_SERVER})
+# Factuanti: the ncurses console is dropped from this fork — the factory
+# server runs headless. (It also breaks linking where libform is unavailable.)
+option(ENABLE_CURSES "Enable ncurses console" FALSE)
 set(USE_CURSES FALSE)
 
 if(ENABLE_CURSES)
@@ -488,6 +490,11 @@ set(independent_SRCS
 
 file(GLOB common_HDRS "${CMAKE_CURRENT_SOURCE_DIR}/*.h")
 
+# === Factuanti: C++ bridge ===
+if(BUILD_FACTUANTI_RUST)
+	add_subdirectory(factuanti)
+endif()
+
 # /!\ Consider carefully before adding files here /!\
 set(common_SRCS
 	${common_HDRS}
@@ -528,9 +535,13 @@ set(common_SRCS
 	${common_server_SRCS}
 	${mapgen_SRCS}
 	${server_network_SRCS}
-	${test_SRCS}
-	${unittest_SRCS}
-)
+ 	${test_SRCS}
+ 	${unittest_SRCS}
+ )
+
+if(BUILD_FACTUANTI_RUST)
+	list(APPEND common_SRCS ${factuanti_SRCS})
+endif()
 
 if(ANDROID)
 	list(APPEND common_SRCS porting_android.cpp)
@@ -597,6 +608,11 @@ include_directories(
 	${PROJECT_SOURCE_DIR}
 	${PROJECT_SOURCE_DIR}/script
 )
+# Lua headers must take precedence over the other system includes: some
+# installations drop Lua headers directly into /usr/include (next to e.g.
+# sqlite3.h), which would otherwise shadow the LuaJIT — or bundled Lua —
+# headers selected by FindLua and break the build.
+include_directories(BEFORE SYSTEM ${LUA_INCLUDE_DIR})
 include_directories(SYSTEM
 	${ZLIB_INCLUDE_DIR}
 	${ZSTD_INCLUDE_DIR}
@@ -737,6 +753,17 @@ if(BUILD_CLIENT)
 		"$<$<PLATFORM_ID:Android>:${SDL2_LIBRARIES}>"
 	)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE "MT_BUILDTARGET=1")
+	# === Factuanti: lier le crate Rust au client (serveur intégré) ===
+	# Les dépendances système du runtime Rust (pthread, dl, m) sont déjà
+	# fournies par ${PLATFORM_LIBS}.
+	if(BUILD_FACTUANTI_RUST)
+		target_link_libraries(${PROJECT_NAME} factory_core)
+		target_compile_definitions(${PROJECT_NAME} PRIVATE BUILD_FACTUANTI_RUST)
+	endif()
+	# Factuanti: on some environments (e.g. Nix-based ones) the dynamic
+	# loader does not search /usr/lib by default; bake the path into the
+	# build-tree binary so system libraries (zlib, LuaJIT, ...) are found.
+	set_target_properties(${PROJECT_NAME} PROPERTIES BUILD_RPATH "/usr/lib")
 	if(NOT USE_LUAJIT)
 		set_target_properties(${PROJECT_NAME} PROPERTIES
 			# This is necessary for dynamic Lua modules
@@ -825,6 +852,15 @@ if(BUILD_SERVER)
 		${PLATFORM_LIBS}
 	)
 	target_compile_definitions(${PROJECT_NAME}server PRIVATE "MT_BUILDTARGET=2")
+	# === Factuanti: lier le crate Rust au serveur ===
+	# Les dépendances système du runtime Rust (pthread, dl, m) sont déjà
+	# fournies par ${PLATFORM_LIBS}.
+	if(BUILD_FACTUANTI_RUST)
+		target_link_libraries(${PROJECT_NAME}server factory_core)
+		target_compile_definitions(${PROJECT_NAME}server PRIVATE BUILD_FACTUANTI_RUST)
+	endif()
+	# Factuanti: see the client target above — bake /usr/lib into the RPATH.
+	set_target_properties(${PROJECT_NAME}server PROPERTIES BUILD_RPATH "/usr/lib")
 	if(NOT USE_LUAJIT)
 		set_target_properties(${PROJECT_NAME}server PROPERTIES
 			# This is necessary for dynamic Lua modules
@@ -1148,7 +1184,7 @@ elseif (USE_GETTEXT)
 	set(MO_FILES)
 
 	foreach(LOCALE ${GETTEXT_USED_LOCALES})
-		set(PO_FILE_PATH "${GETTEXT_PO_PATH}/${LOCALE}/${PROJECT_NAME}.po")
+		set(PO_FILE_PATH "${GETTEXT_PO_PATH}/${LOCALE}/${TRANSLATION_SOURCE_BASENAME}.po")
 		set_mo_paths(MO_BUILD_PATH MO_DEST_PATH ${LOCALE})
 		set(MO_FILE_PATH "${MO_BUILD_PATH}/${PROJECT_NAME}.mo")
 

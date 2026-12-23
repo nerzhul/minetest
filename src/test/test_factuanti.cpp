@@ -1,0 +1,937 @@
+// Factuanti — tests du bridge C++ vers le core de simulation Rust.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+#include "catch.h"
+
+#ifdef BUILD_FACTUANTI_RUST
+
+#include "factuanti/factory_bridge.h"
+#include "factuanti/formspec_bridge.h"
+#include "factuanti/node_registration.h"
+#include "factuanti/ore_registration.h"
+#include "itemdef.h"
+#include "mapgen/mg_ore.h"
+#include "nodedef.h"
+
+#include <cstddef>
+#include <memory>
+#include <string>
+
+// === Vérifications d'ABI (POD Rust ↔ C++) =================================
+// Les tailles/offsets ci-dessous ont été mesurés côté Rust
+// (#[repr(C)]) — voir factory_rust/src/sim/*.rs. Un changement d'ABI
+// casse ces assertions : c'est voulu (détection immédiate).
+// Les types POD sont au scope global (bloc extern "C" du header).
+
+static_assert(sizeof(StateChangePayloadPod) == 4,
+		"ABI: StateChangePayloadPod");
+static_assert(sizeof(ProgressPayloadPod) == 4,
+		"ABI: ProgressPayloadPod");
+static_assert(sizeof(CyclePayloadPod) == 16,
+		"ABI: CyclePayloadPod (phase 6b: 2 inputs + 2 outputs)");
+static_assert(sizeof(NodeChangePayloadPod) == 8,
+		"ABI: NodeChangePayloadPod");
+static_assert(sizeof(InventoryPayloadPod) == 6,
+		"ABI: InventoryPayloadPod (avec padding)");
+static_assert(sizeof(BeltVisualPayloadPod) == 4,
+		"ABI: BeltVisualPayloadPod");
+static_assert(sizeof(FluidStatePayloadPod) == 2,
+		"ABI: FluidStatePayloadPod");
+static_assert(sizeof(TurbinePowerPayloadPod) == 4,
+		"ABI: TurbinePowerPayloadPod");
+static_assert(sizeof(MilestonePayloadPod) == 16,
+		"ABI: MilestonePayloadPod (u8 + padding + pointeur, align 8)");
+static_assert(sizeof(DeltaPayloadPod) == 16,
+		"ABI: DeltaPayloadPod (union, align 8 — élargie par MilestonePayload)");
+static_assert(sizeof(BlockPosPod) == 6, "ABI: BlockPosPod");
+static_assert(sizeof(SimDeltaPod) == 32, "ABI: SimDeltaPod");
+static_assert(offsetof(SimDeltaPod, payload) == 16,
+		"ABI: SimDeltaPod::payload offset");
+static_assert(sizeof(SimItemStackPod) == 4, "ABI: SimItemStackPod");
+
+// NodeDefPod (phase 1 + groupes factory_fluid/logistics phases 4b/5b) :
+// 152 octets (les champs i16 absorbent le padding), group_factory_fluid à
+// l'offset 134, group_factory_logistics à l'offset 136 (mesuré côté Rust
+// #[repr(C)]).
+static_assert(sizeof(NodeDefPod) == 152, "ABI: NodeDefPod");
+static_assert(offsetof(NodeDefPod, group_factory_fluid) == 134,
+		"ABI: NodeDefPod::group_factory_fluid offset");
+static_assert(offsetof(NodeDefPod, group_factory_logistics) == 136,
+		"ABI: NodeDefPod::group_factory_logistics offset");
+static_assert(offsetof(NodeDefPod, drop_item_id) == 150,
+		"ABI: NodeDefPod::drop_item_id offset (phase 6)");
+
+// === Bridge : cycle de vie et mapping ======================================
+
+TEST_CASE("Factuanti: le bridge initialise le core Rust", "[factuanti]")
+{
+	factuanti::FactoryBridge bridge;
+
+	REQUIRE(bridge.isInitialized());
+	CHECK(bridge.getRustVersion() == "factory_core 0.2.0");
+}
+
+TEST_CASE("Factuanti: le bridge se détruit proprement", "[factuanti]")
+{
+	// Le destructeur doit appeler factory_destroy() sans crasher :
+	// simple sortie de portée.
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+}
+
+TEST_CASE("Factuanti: lifecycle des machines via le bridge", "[factuanti]")
+{
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+
+	CHECK(bridge.getMachineCount() == 0);
+
+	const v3s16 pos(10, 5, -20);
+	bridge.onMachinePlaced(pos, MTP_FURNACE);
+	CHECK(bridge.getMachineCount() == 1);
+
+	bridge.onMachinePlaced(v3s16(0, 0, 0), MTP_MINER);
+	CHECK(bridge.getMachineCount() == 2);
+
+	bridge.onMachineRemoved(pos);
+	CHECK(bridge.getMachineCount() == 1);
+
+	// Remove inconnu : no-op côté Rust
+	bridge.onMachineRemoved(v3s16(999, 999, 999));
+	CHECK(bridge.getMachineCount() == 1);
+}
+
+TEST_CASE("Factuanti: mapping item_id <-> nom", "[factuanti]")
+{
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+
+	// Registre complet phase 6 : coal=2, iron_ore=10, iron_ingot=20,
+	// iron_plate=22, gear=24 (ids épars, le 1 est inutilisé).
+	CHECK(bridge.itemIdToName(2) == "factuanti:coal");
+	CHECK(bridge.itemIdToName(10) == "factuanti:iron_ore");
+	CHECK(bridge.itemIdToName(20) == "factuanti:iron_ingot");
+	CHECK(bridge.itemIdToName(22) == "factuanti:iron_plate");
+	CHECK(bridge.itemIdToName(24) == "factuanti:gear");
+	CHECK(bridge.itemIdToName(0).empty());
+	CHECK(bridge.itemIdToName(1).empty()); // id inutilisé
+	CHECK(bridge.itemIdToName(999).empty());
+
+	CHECK(bridge.itemNameToId("factuanti:iron_ore") == 10);
+	CHECK(bridge.itemNameToId("factuanti:gear") == 24);
+	CHECK(bridge.itemNameToId("factuanti:coal") == 2);
+	CHECK(bridge.itemNameToId("inconnu:item") == 0);
+}
+
+TEST_CASE("Factuanti: machineTypeFromNodeName", "[factuanti]")
+{
+	CHECK(factuanti::machineTypeFromNodeName("factuanti:miner_mk1") == MTP_MINER);
+	CHECK(factuanti::machineTypeFromNodeName("factuanti:furnace_mk1") == MTP_FURNACE);
+	CHECK(factuanti::machineTypeFromNodeName("factuanti:assembler_mk1") == MTP_ASSEMBLER);
+	CHECK(factuanti::machineTypeFromNodeName("factuanti:generator_coal") == MTP_GENERATOR);
+	CHECK(factuanti::machineTypeFromNodeName("factuanti:purifier_mk1") == MTP_PURIFIER);
+	CHECK(factuanti::machineTypeFromNodeName("factuanti:chest") == 255);
+}
+
+// === FFI simulation : cycle complet sans environnement ======================
+
+TEST_CASE("Factuanti: FFI — cycle furnace complet via FFI brute", "[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	const int16_t x = 0, y = 0, z = 0;
+	CHECK(factory_add_machine(handle, x, y, z, MTP_FURNACE));
+	CHECK(factory_machine_count(handle) == 1);
+	// Phase 4 : la machine a besoin d'énergie — générateur à sa position
+	// (remplace le node Consumer自动 créé par add_machine).
+	CHECK(factory_add_power_node(handle, x, y, z, 1 /*Generator*/,
+			100, 0, 128, 0));
+	CHECK(factory_set_recipe(handle, x, y, z, 0)); // iron_ore → iron_ingot
+	CHECK(factory_machine_put_input(handle, x, y, z, 10, 99, 0));
+
+	// Recette invalide pour ce type de machine (recette 7 = gear,
+	// Assembler — la phase 6 a renuméroté les recettes)
+	CHECK(!factory_set_recipe(handle, x, y, z, 7));
+
+	// 60 ticks synchrones → exactement 1 cycle
+	std::unique_ptr<SimDeltaPod[]> buffer =
+			std::make_unique<SimDeltaPod[]>(256);
+	int cycles = 0;
+	bool saw_running_state = false;
+	for (int i = 0; i < 60; i++) {
+		factory_tick_blocking(handle);
+		const uint32_t n = factory_poll_deltas(handle, buffer.get(), 256);
+		for (uint32_t j = 0; j < n; j++) {
+			if (buffer[j].delta_type == DTP_MACHINE_STATE_CHANGE &&
+					buffer[j].payload.state_change.new_state == MSP_RUNNING)
+				saw_running_state = true;
+			if (buffer[j].delta_type == DTP_CYCLE_COMPLETE) {
+				cycles++;
+				const auto &c = buffer[j].payload.cycle;
+				// Phase 6b: 2 inputs / 2 outputs — recipe 0 uses slot 0.
+				CHECK(c.input_item_0 == 10); // iron_ore (registre phase 6)
+				CHECK(c.input_count_0 == 1);
+				CHECK(c.input_item_1 == 0);
+				CHECK(c.output_item_0 == 20); // iron_ingot
+				CHECK(c.output_count_0 == 1);
+				CHECK(c.output_item_1 == 0);
+				CHECK(buffer[j].pos.x == x);
+				CHECK(buffer[j].pos.y == y);
+				CHECK(buffer[j].pos.z == z);
+			}
+		}
+	}
+	CHECK(cycles == 1);
+	CHECK(saw_running_state);
+
+	// La sortie de la machine Rust contient 1 lingot
+	const SimItemStackPod taken =
+			factory_machine_take_output(handle, x, y, z, 10);
+	CHECK(taken.item_id == 20);
+	CHECK(taken.count == 1);
+
+	// Put/take sémantiques
+	CHECK(!factory_machine_put_input(handle, x, y, z, 9, 1, 0)); // slot hors limites
+	CHECK(!factory_machine_put_input(handle, 99, 99, 99, 1, 1, 0)); // machine inconnue
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — miner sur gisement", "[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	const int16_t x = 5, y = 0, z = 5;
+	CHECK(factory_add_machine(handle, x, y, z, MTP_MINER));
+	// Phase 4 : alimentation (générateur à la position du miner)
+	CHECK(factory_add_power_node(handle, x, y, z, 1 /*Generator*/,
+			100, 0, 128, 0));
+	// Phase 6b : la foreuse cible un gisement (item brut + unités +
+	// pureté). Sans cible, la foreuse ne produit rien.
+	CHECK(factory_set_miner_target(handle, x, y, z, 10, 1000, 50));
+
+	// 3 cycles de minage (60 ticks chacun)
+	std::unique_ptr<SimDeltaPod[]> buffer =
+			std::make_unique<SimDeltaPod[]>(512);
+	int cycles = 0;
+	for (int i = 0; i < 180; i++) {
+		factory_tick_blocking(handle);
+		const uint32_t n = factory_poll_deltas(handle, buffer.get(), 512);
+		for (uint32_t j = 0; j < n; j++) {
+			if (buffer[j].delta_type == DTP_CYCLE_COMPLETE) {
+				cycles++;
+				const auto &c = buffer[j].payload.cycle;
+				CHECK(c.input_item_0 == 0); // pas d'entrée
+				CHECK(c.output_item_0 == 10); // item brut de la cible
+				CHECK(c.output_count_0 == 1);
+				CHECK(c.output_item_1 == 0);
+			}
+		}
+	}
+	CHECK(cycles == 3);
+
+	const SimItemStackPod taken =
+			factory_machine_take_output(handle, x, y, z, 10);
+	CHECK(taken.item_id == 10);
+	CHECK(taken.count == 3);
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — foreuse sans gisement et épuisement",
+		"[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	const int16_t x = 0, y = 0, z = 0;
+	CHECK(factory_add_machine(handle, x, y, z, MTP_MINER));
+	CHECK(factory_add_power_node(handle, x, y, z, 1 /*Generator*/,
+			100, 0, 128, 0));
+
+	// Sans gisement (cible 0) : aucun produit.
+	std::unique_ptr<SimDeltaPod[]> buffer =
+			std::make_unique<SimDeltaPod[]>(512);
+	for (int i = 0; i < 120; i++) {
+		factory_tick_blocking(handle);
+		factory_poll_deltas(handle, buffer.get(), 512);
+	}
+	CHECK(factory_machine_take_output(handle, x, y, z, 10).count == 0);
+
+	// Cible épuisée (0 unité restante) : la foreuse s'arrête aussi.
+	CHECK(factory_set_miner_target(handle, x, y, z, 10, 0, 50));
+	for (int i = 0; i < 120; i++) {
+		factory_tick_blocking(handle);
+		factory_poll_deltas(handle, buffer.get(), 512);
+	}
+	CHECK(factory_machine_take_output(handle, x, y, z, 10).count == 0);
+
+	// factory_set_miner_target refuse une machine qui n'est pas un miner.
+	CHECK(factory_add_machine(handle, 50, 0, 50, MTP_FURNACE));
+	CHECK(!factory_set_miner_target(handle, 50, 0, 50, 10, 100, 50));
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — purificateur (concentré + gangue)",
+		"[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	const int16_t x = 0, y = 0, z = 0;
+	CHECK(factory_add_machine(handle, x, y, z, MTP_PURIFIER));
+	CHECK(factory_add_power_node(handle, x, y, z, 1 /*Generator*/,
+			100, 0, 128, 0));
+	// Recette 36 : 4 charbon brut impur → 1 charbon + 3 gangue.
+	CHECK(factory_set_recipe(handle, x, y, z, 36));
+	CHECK(factory_machine_put_input(handle, x, y, z, 200, 4, 0));
+
+	std::unique_ptr<SimDeltaPod[]> buffer =
+			std::make_unique<SimDeltaPod[]>(256);
+	int cycles = 0;
+	for (int i = 0; i < 60; i++) {
+		factory_tick_blocking(handle);
+		const uint32_t n = factory_poll_deltas(handle, buffer.get(), 256);
+		for (uint32_t j = 0; j < n; j++) {
+			if (buffer[j].delta_type == DTP_CYCLE_COMPLETE) {
+				cycles++;
+				const auto &c = buffer[j].payload.cycle;
+				CHECK(c.input_item_0 == 200); // raw coal impure
+				CHECK(c.input_count_0 == 4);
+				CHECK(c.output_item_0 == 2);  // coal (concentré)
+				CHECK(c.output_count_0 == 1);
+				CHECK(c.output_item_1 == 260); // gangue
+				CHECK(c.output_count_1 == 3);
+			}
+		}
+	}
+	CHECK(cycles == 1);
+
+	// Les deux sorties coexistent dans la machine Rust.
+	const SimItemStackPod coal =
+			factory_machine_take_output(handle, x, y, z, 1);
+	CHECK(coal.count >= 1);
+
+	factory_destroy(handle);
+}
+
+// === Registration (phase 1) =================================================
+
+TEST_CASE("Factuanti: registration nodes/items depuis Rust", "[factuanti]")
+{
+	IWritableItemDefManager *itemdef = createItemDefManager();
+	NodeDefManager *nodedef = createNodeDefManager();
+	REQUIRE(itemdef);
+	REQUIRE(nodedef);
+
+	const u32 nodes = factuanti::registerNodesFromRust(nodedef, itemdef);
+	const u32 items = factuanti::registerItemsFromRust(itemdef);
+	const u32 aliases = factuanti::registerContentAliases(itemdef);
+
+	CHECK(nodes == 37); // 8 machines/belts + 6 terrain + 5 fluides + 3 logistiques
+	// + 7 gisements + 4 machines phase 6 + 3 énergie (solaire/éolienne/batterie)
+	// + 1 purificateur (phase 6b)
+	// Items : 73 du registre (40 phase 6 + 32 bruts par grade + 1 gangue,
+	// phase 6b) − 2 adossés à des nodes (solar_panel, battery —
+	// auto-enregistrés ITEM_NODE par les nodes).
+	CHECK(items == 71);
+	CHECK(aliases == 6);
+
+	// Les nodes Rust sont identifiables par nom
+	CHECK(nodedef->getId("factuanti:miner_mk1") != CONTENT_IGNORE);
+	CHECK(nodedef->getId("factuanti:belt_mk1") != CONTENT_IGNORE);
+	CHECK(nodedef->getId("factuanti:stone") != CONTENT_IGNORE);
+
+	// Les items Rust sont enregistrés
+	CHECK(itemdef->isKnown("factuanti:iron_ore"));
+	CHECK(itemdef->isKnown("factuanti:gear"));
+	// Chaque node est aussi un item de type ITEM_NODE
+	CHECK(itemdef->isKnown("factuanti:stone"));
+	CHECK(itemdef->get("factuanti:stone").type == ITEM_NODE);
+
+	// Les aliases mapgen résolvent après updateAliases
+	nodedef->updateAliases(itemdef);
+	CHECK(nodedef->getId("mapgen_stone") == nodedef->getId("factuanti:stone"));
+	CHECK(nodedef->getId("mapgen_water_source") ==
+			nodedef->getId("factuanti:water_source"));
+	CHECK(nodedef->getId("mapgen_dirt_with_grass") ==
+			nodedef->getId("factuanti:dirt_with_grass"));
+
+	delete itemdef;
+	delete nodedef;
+}
+
+TEST_CASE("Factuanti: les groupes factory sont présents sur les nodes",
+		"[factuanti]")
+{
+	IWritableItemDefManager *itemdef = createItemDefManager();
+	NodeDefManager *nodedef = createNodeDefManager();
+	REQUIRE(nodedef);
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+
+	const ContentFeatures &miner =
+			nodedef->get(nodedef->getId("factuanti:miner_mk1"));
+	CHECK(itemgroup_get(miner.groups, "factory_machine") == 1);
+	CHECK(itemgroup_get(miner.groups, "cracky") == 3);
+	CHECK(miner.param_type_2 == CPT2_NONE);
+
+	const ContentFeatures &belt =
+			nodedef->get(nodedef->getId("factuanti:belt_mk1"));
+	CHECK(itemgroup_get(belt.groups, "factory_belt") == 1);
+	CHECK(belt.param_type_2 == CPT2_FACEDIR);
+	CHECK(belt.drawtype == NDT_NODEBOX);
+	// Le belt doit avoir une nodebox plate visible (dalle 16x3x16)
+	CHECK(belt.node_box.type == NODEBOX_FIXED);
+	REQUIRE(belt.node_box.fixed.size() == 1);
+	CHECK(belt.node_box.fixed[0].MaxEdge.Y <= 16.0f);
+
+	// Phase 4b : les nodes de fluides portent le groupe factory_fluid
+	const ContentFeatures &pipe =
+			nodedef->get(nodedef->getId("factuanti:pipe"));
+	CHECK(itemgroup_get(pipe.groups, "factory_fluid") == 1);
+	const ContentFeatures &boiler =
+			nodedef->get(nodedef->getId("factuanti:boiler"));
+	CHECK(itemgroup_get(boiler.groups, "factory_fluid") == 1);
+	CHECK(nodedef->getId("factuanti:steam_turbine") != CONTENT_IGNORE);
+
+	// Phase 5b : les nodes logistiques portent le groupe factory_logistics
+	for (const char *name : {"factuanti:sorter", "factuanti:merger",
+			"factuanti:splitter"}) {
+		const content_t id = nodedef->getId(name);
+		REQUIRE(id != CONTENT_IGNORE);
+		const ContentFeatures &f = nodedef->get(id);
+		CHECK(itemgroup_get(f.groups, "factory_logistics") == 1);
+	}
+
+	// Phase 6 : gisements (is_ground_content), machines étendues, énergie
+	for (const char *name : {"factuanti:ore_coal", "factuanti:ore_copper",
+			"factuanti:ore_limestone", "factuanti:ore_silica",
+			"factuanti:ore_silver", "factuanti:ore_gold",
+			"factuanti:ore_uranium"}) {
+		const content_t id = nodedef->getId(name);
+		REQUIRE(id != CONTENT_IGNORE);
+		CHECK(nodedef->get(id).is_ground_content);
+	}
+	for (const char *name : {"factuanti:electric_furnace",
+			"factuanti:mixer", "factuanti:refinery", "factuanti:enricher"}) {
+		const content_t id = nodedef->getId(name);
+		REQUIRE(id != CONTENT_IGNORE);
+		CHECK(itemgroup_get(nodedef->get(id).groups, "factory_machine") == 1);
+	}
+	for (const char *name : {"factuanti:solar_panel",
+			"factuanti:wind_turbine", "factuanti:battery"}) {
+		const content_t id = nodedef->getId(name);
+		REQUIRE(id != CONTENT_IGNORE);
+		CHECK(itemgroup_get(nodedef->get(id).groups, "factory_power") == 1);
+	}
+
+	delete itemdef;
+	delete nodedef;
+}
+
+TEST_CASE("Factuanti: lifecycle des belts via le bridge", "[factuanti]")
+{
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+
+	CHECK(bridge.getBeltCount() == 0);
+
+	const v3s16 pos(3, 7, -11);
+	bridge.onBeltPlaced(pos, 1, 8); // direction East, speed belt_mk1
+	CHECK(bridge.getBeltCount() == 1);
+
+	bridge.onBeltRemoved(pos);
+	CHECK(bridge.getBeltCount() == 0);
+
+	// Remove inconnu : no-op côté Rust
+	bridge.onBeltRemoved(v3s16(999, 999, 999));
+	CHECK(bridge.getBeltCount() == 0);
+}
+
+TEST_CASE("Factuanti: lifecycle du power grid via le bridge", "[factuanti]")
+{
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+
+	CHECK(bridge.getPowerNodeCount() == 0);
+	CHECK(bridge.getPowerNetworkCount() == 0);
+
+	// 3 poteaux adjacents → un réseau
+	const v3s16 p0(0, 0, 0), p1(1, 0, 0), p2(2, 0, 0);
+	bridge.onPowerNodePlaced(p0, 0, 0, 0, 128, 0);
+	bridge.onPowerNodePlaced(p1, 0, 0, 0, 128, 0);
+	bridge.onPowerNodePlaced(p2, 0, 0, 0, 128, 0);
+	CHECK(bridge.getPowerNodeCount() == 3);
+	CHECK(bridge.getPowerNetworkCount() == 1);
+
+	// Suppression du poteau du milieu → le réseau se scinde
+	bridge.onPowerNodeRemoved(p1);
+	CHECK(bridge.getPowerNodeCount() == 2);
+	CHECK(bridge.getPowerNetworkCount() == 2);
+
+	// Machine : add_machine couple automatiquement un node électrique
+	const v3s16 machine_pos(50, 0, 0);
+	bridge.onMachinePlaced(machine_pos, MTP_FURNACE);
+	CHECK(bridge.getPowerNodeCount() == 3); // 2 poteaux + machine
+	CHECK(bridge.getPowerNetworkCount() == 3);
+	bridge.onMachineRemoved(machine_pos);
+	CHECK(bridge.getPowerNodeCount() == 2);
+}
+
+TEST_CASE("Factuanti: lifecycle des fluides via le bridge", "[factuanti]")
+{
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+
+	CHECK(bridge.getFluidNodeCount() == 0);
+	CHECK(bridge.getFluidNetworkCount() == 0);
+
+	// Pompe + tuyaux adjacents → un réseau
+	const v3s16 pump(0, 0, 0), pipe1(1, 0, 0), pipe2(2, 0, 0);
+	bridge.onFluidNodePlaced(pump, 1);  // Pump
+	bridge.onFluidNodePlaced(pipe1, 0); // Pipe
+	bridge.onFluidNodePlaced(pipe2, 0); // Pipe
+	CHECK(bridge.getFluidNodeCount() == 3);
+	CHECK(bridge.getFluidNetworkCount() == 1);
+
+	bridge.onFluidNodeRemoved(pipe2);
+	CHECK(bridge.getFluidNodeCount() == 2);
+	CHECK(bridge.getFluidNetworkCount() == 1);
+
+	// Remove inconnu : no-op côté Rust
+	bridge.onFluidNodeRemoved(v3s16(999, 999, 999));
+	CHECK(bridge.getFluidNodeCount() == 2);
+}
+
+TEST_CASE("Factuanti: formname factory (build/parse)", "[factuanti]")
+{
+	const v3s16 pos(10, -5, 32000);
+	const std::string name = factuanti::buildFormspecFormname(pos);
+	CHECK(name == "factuanti 10 -5 32000");
+
+	v3s16 parsed;
+	CHECK(factuanti::parseFormspecFormname(name, &parsed));
+	CHECK(parsed == pos);
+
+	// Formnames invalides
+	CHECK(!factuanti::parseFormspecFormname("autrechose 1 2 3", &parsed));
+	CHECK(!factuanti::parseFormspecFormname("factuanti 1 2", &parsed));
+	CHECK(!factuanti::parseFormspecFormname("factuanti 1 2 3 4", &parsed));
+	CHECK(!factuanti::parseFormspecFormname("", &parsed));
+	CHECK(!factuanti::parseFormspecFormname("factuanti a b c", &parsed));
+}
+
+TEST_CASE("Factuanti: FFI — power et fluides via FFI brute", "[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	// Power : add/remove/network count
+	CHECK(factory_add_power_node(handle, 0, 0, 0, 0, 0, 0, 128, 0));
+	CHECK(factory_power_node_count(handle) == 1);
+	CHECK(factory_power_network_count(handle) == 1);
+	CHECK(!factory_add_power_node(handle, 0, 0, 0, 9, 0, 0, 128, 0)); // type invalide
+	CHECK(factory_remove_power_node(handle, 0, 0, 0));
+	CHECK(factory_power_node_count(handle) == 0);
+	CHECK(!factory_remove_power_node(handle, 0, 0, 0));
+
+	// Fluides : add/remove/network count
+	CHECK(factory_add_fluid_node(handle, 0, 0, 0, 1)); // Pump
+	CHECK(factory_add_fluid_node(handle, 1, 0, 0, 0)); // Pipe
+	CHECK(factory_fluid_node_count(handle) == 2);
+	CHECK(factory_fluid_network_count(handle) == 1);
+	CHECK(!factory_add_fluid_node(handle, 0, 0, 0, 9)); // type invalide
+	CHECK(factory_remove_fluid_node(handle, 1, 0, 0));
+	CHECK(factory_fluid_node_count(handle) == 1);
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — formspecs via FFI brute", "[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	// Node sans formspec → null ; node inconnu → null
+	CHECK(factory_get_node_formspec(handle, 0, 0, 0, "factuanti:stone") == nullptr);
+	CHECK(factory_get_node_formspec(handle, 0, 0, 0, "factuanti:inconnu") == nullptr);
+	CHECK(factory_get_node_formspec(handle, 0, 0, 0, "factuanti:belt_mk1") == nullptr);
+
+	// Machine furnace alimentée avec recette → formspec complet
+	const int16_t x = 5, y = 2, z = -7;
+	CHECK(factory_add_machine(handle, x, y, z, MTP_FURNACE));
+	CHECK(factory_add_power_node(handle, x, y, z, 1, 100, 0, 128, 0));
+	CHECK(factory_set_recipe(handle, x, y, z, 0));
+
+	const char *fs_raw = factory_get_node_formspec(handle, x, y, z,
+			"factuanti:furnace_mk1");
+	REQUIRE(fs_raw != nullptr);
+	const std::string formspec(fs_raw); // copie immédiate (buffer thread-local)
+	CHECK(formspec.find("Furnace MK1 (5,2,-7)") != std::string::npos);
+	CHECK(formspec.find("State:") != std::string::npos);
+	CHECK(formspec.find("Progress:") != std::string::npos);
+	CHECK(formspec.find("list[nodemeta:5,2,-7;input;") != std::string::npos);
+	CHECK(formspec.find("list[nodemeta:5,2,-7;output;") != std::string::npos);
+	CHECK(formspec.find("textlist[") != std::string::npos);
+	CHECK(formspec.find("button[0,6.0;8,0.8;set_recipe;") != std::string::npos);
+	CHECK(formspec.find("list[current_player;main;") != std::string::npos);
+	// Noms d'items depuis le registre Rust
+	CHECK(formspec.find("factuanti:iron_ore -> factuanti:iron_ingot") !=
+			std::string::npos);
+
+	// Chest → formspec conteneur (pas de machine ni de fluide)
+	const char *chest_raw = factory_get_node_formspec(handle, 9, 0, 9,
+			"factuanti:chest");
+	REQUIRE(chest_raw != nullptr);
+	const std::string chest_fs(chest_raw);
+	CHECK(chest_fs.find("Factory Chest") != std::string::npos);
+	CHECK(chest_fs.find("list[nodemeta:9,0,9;input;") != std::string::npos);
+	CHECK(chest_fs.find("list[nodemeta:9,0,9;output;") != std::string::npos);
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — nodes logistiques via FFI brute", "[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	// Lifecycle : add/remove/count
+	CHECK(factory_add_logistics(handle, 0, 0, 0, 0, 1)); // Sorter, face Est
+	CHECK(factory_logistics_count(handle) == 1);
+	CHECK(!factory_add_logistics(handle, 0, 0, 0, 9, 0)); // type invalide
+	CHECK(factory_remove_logistics(handle, 0, 0, 0));
+	CHECK(factory_logistics_count(handle) == 0);
+	CHECK(!factory_remove_logistics(handle, 0, 0, 0)); // déjà retiré
+
+	// Configuration trieur : filtre AllowList + mapping
+	CHECK(factory_add_logistics(handle, 5, 0, 5, 0, 0)); // Sorter
+	const uint16_t filter_ids[2] = {10, 2}; // minerai, charbon
+	CHECK(factory_set_sorter_filter(handle, 5, 0, 5, 2 /*AllowList*/,
+			filter_ids, 2));
+	CHECK(factory_set_sorter_mapping(handle, 5, 0, 5, 1, 0));
+	CHECK(!factory_set_sorter_filter(handle, 99, 99, 99, 2, filter_ids, 2));
+
+	// Configuration répartiteur : mode + priorités
+	CHECK(factory_add_logistics(handle, 9, 0, 9, 2, 1)); // Splitter
+	const uint8_t prios[4] = {0, 64, 128, 128};
+	CHECK(factory_set_splitter_config(handle, 9, 0, 9, 1 /*Priority*/, prios));
+	CHECK(!factory_set_splitter_config(handle, 9, 0, 9, 9, prios));
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — formspecs de configuration logistique",
+		"[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	// Trieur : formspec de configuration (mode + filtres + mapping)
+	CHECK(factory_add_logistics(handle, 0, 0, 0, 0, 1)); // Sorter
+	const char *raw = factory_get_node_formspec(handle, 0, 0, 0,
+			"factuanti:sorter");
+	REQUIRE(raw != nullptr);
+	const std::string fs(raw);
+	CHECK(fs.find("Item Sorter") != std::string::npos);
+	CHECK(fs.find("dropdown[0,0.8;4,0.5;sorter_mode;") != std::string::npos);
+	CHECK(fs.find("filter0") != std::string::npos);
+	CHECK(fs.find("sort_out2") != std::string::npos);
+	CHECK(fs.find("button[0,6.0;8,0.8;apply_config;") != std::string::npos);
+
+	// Soumission : AllowList avec minerai (index 2 = item_id 1)
+	CHECK(factory_handle_formspec_submit(handle, 0, 0, 0,
+			"sorter_mode=3\nfilter0=2\nfilter1=6\n"));
+
+	// Répartiteur : formspec de configuration (mode + priorités)
+	CHECK(factory_add_logistics(handle, 7, 0, 7, 2, 0)); // Splitter
+	const char *raw2 = factory_get_node_formspec(handle, 7, 0, 7,
+			"factuanti:splitter");
+	REQUIRE(raw2 != nullptr);
+	const std::string fs2(raw2);
+	CHECK(fs2.find("Belt Splitter") != std::string::npos);
+	CHECK(fs2.find("splitter_mode") != std::string::npos);
+	CHECK(fs2.find("prio2") != std::string::npos);
+
+	// Merger : pas de formspec (has_formspec=false)
+	CHECK(factory_add_logistics(handle, 3, 0, 3, 1, 0));
+	CHECK(factory_get_node_formspec(handle, 3, 0, 3, "factuanti:merger") ==
+			nullptr);
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — soumission config trieur appliquée",
+		"[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	const int16_t x = 0, y = 0, z = 0;
+	CHECK(factory_add_logistics(handle, x, y, z, 0, 0)); // Sorter, avant Nord
+
+	// Configuration via soumission formspec : SortByType (mode 4),
+	// minerai (filter/sort index 2 → item 1) → sortie 0,
+	// charbon (index 6 → item 5) → sortie 2.
+	CHECK(factory_handle_formspec_submit(handle, x, y, z,
+			"sorter_mode=4\nsort_out0=2\nsort_out2=6\n"));
+
+	// Le tri doit router : minerai → Nord (0,0,-1), charbon → Est (1,0,0)
+	// (avant=Nord → out0=Nord, out2=Est). On injecte les items via le
+	// chemin belt : belt amont pointant vers le trieur.
+	// (Pas de FFI belt_push — on teste le routage via le benchmark-style :
+	// add un belt n'existe pas en FFI pure sans position d'item ; on
+	// vérifie plutôt que la config a été appliquée sans erreur — le
+	// routage est couvert par les tests Rust.)
+	CHECK(factory_remove_logistics(handle, x, y, z));
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — jalons de progression (phase 6)", "[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	std::unique_ptr<SimDeltaPod[]> buffer =
+			std::make_unique<SimDeltaPod[]>(64);
+
+	// Jalon BuildMachine : node construit → MilestoneReached (id 1,
+	// Steam Power — condition BuildMachine("factuanti:steam_turbine"))
+	factory_note_node_built(handle, "factuanti:steam_turbine");
+	uint32_t n = factory_poll_deltas(handle, buffer.get(), 64);
+	bool milestone_1 = false;
+	std::string milestone_msg;
+	for (uint32_t i = 0; i < n; i++) {
+		if (buffer[i].delta_type == DTP_MILESTONE_REACHED) {
+			const auto &mp = buffer[i].payload.milestone;
+			if (mp.milestone_id == 1 && mp.message) {
+				milestone_1 = true;
+				milestone_msg = mp.message;
+			}
+		}
+	}
+	CHECK(milestone_1);
+	CHECK(milestone_msg.find("Steam power online") != std::string::npos);
+
+	// Pas de spam : un second poll ne redéclenche pas le jalon
+	n = factory_poll_deltas(handle, buffer.get(), 64);
+	for (uint32_t i = 0; i < n; i++)
+		CHECK(buffer[i].delta_type != DTP_MILESTONE_REACHED);
+
+	// Jalon DiscoverOre : minerai miné (charbon = id 2)
+	factory_note_ore_mined(handle, 2);
+	n = factory_poll_deltas(handle, buffer.get(), 64);
+	bool milestone_0 = false;
+	for (uint32_t i = 0; i < n; i++) {
+		if (buffer[i].delta_type == DTP_MILESTONE_REACHED &&
+				buffer[i].payload.milestone.milestone_id == 0)
+			milestone_0 = true;
+	}
+	CHECK(milestone_0);
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — soumission formspec + sync inventoires", "[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	const int16_t x = 0, y = 0, z = 0;
+	CHECK(factory_add_machine(handle, x, y, z, MTP_FURNACE));
+	CHECK(factory_add_power_node(handle, x, y, z, 1, 100, 0, 128, 0));
+
+	// Sync des inventoires depuis la "vue C++" : 10 minerai dans l'input
+	SimItemStackPod input[2] = {{10, 10}, {0, 0}}; // 10 minerai (item_id 10)
+	SimItemStackPod output[2] = {{0, 0}, {0, 0}};
+	CHECK(factory_sync_machine_inventories(handle, x, y, z, input, 2, output, 2));
+
+	// Soumission textlist : "CHG:1" (idx 1-based) → recette index 0
+	// (ore → ingot) pour la furnace.
+	CHECK(factory_handle_formspec_submit(handle, x, y, z, "recipe_list=CHG:1\n"));
+	// Index hors liste des recettes furnace (seulement 0 et 1) → refus
+	CHECK(!factory_handle_formspec_submit(handle, x, y, z, "recipe_list=CHG:99\n"));
+	// Champ sans rapport → pas d'application (false), pas de crash
+	CHECK(!factory_handle_formspec_submit(handle, x, y, z, "quit=true\n"));
+
+	// 60 ticks → le cycle consomme le minerai sync et produit un lingot
+	for (int i = 0; i < 60; i++)
+		factory_tick_blocking(handle);
+
+	const SimItemStackPod taken = factory_machine_take_output(handle, x, y, z, 10);
+	CHECK(taken.item_id == 20); // iron_ingot
+	CHECK(taken.count == 1);
+
+	// Sync vide → inventoires vidés côté Rust
+	SimItemStackPod empty[1] = {{0, 0}};
+	CHECK(factory_sync_machine_inventories(handle, x, y, z, empty, 1, empty, 1));
+	const SimItemStackPod taken2 = factory_machine_take_output(handle, x, y, z, 10);
+	CHECK(taken2.count == 0);
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — belts via FFI brute", "[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	CHECK(factory_add_belt(handle, 0, 0, 0, 1, 8));
+	CHECK(factory_belt_count(handle) == 1);
+	CHECK(factory_remove_belt(handle, 0, 0, 0));
+	CHECK(factory_belt_count(handle) == 0);
+	CHECK(!factory_remove_belt(handle, 0, 0, 0)); // déjà retiré
+
+	factory_destroy(handle);
+}
+
+// === Benchmark (critère de sortie phase 2) =================================
+// Tagué [benchmark] : exclu des runs "[factuanti]" par défaut.
+// Lancer explicitement : ./factuantiserver --run-tests "[benchmark]"
+
+TEST_CASE("Factuanti: benchmark 1000 machines < 50ms par tick", "[benchmark]")
+{
+	// 1000 furnaces alimentées, 100 ticks synchrones.
+	// Critère du plan : moins de 50ms par tick.
+	const double seconds_per_tick =
+			factory_benchmark_machines(1000, 100);
+	INFO("benchmark: " + std::to_string(seconds_per_tick * 1000.0) +
+			" ms/tick pour 1000 machines");
+	CHECK(seconds_per_tick > 0.0);
+	CHECK(seconds_per_tick < 0.05);
+}
+
+TEST_CASE("Factuanti: benchmark 10000 belts actifs < 50ms par tick",
+		"[benchmark]")
+{
+	// 10000 belts en anneau avec des items qui circulent, 100 ticks.
+	// Critère du plan : TPS stable (budget 50ms/tick à 20 TPS).
+	const double seconds_per_tick =
+			factory_benchmark_belts(10000, 100);
+	INFO("benchmark: " + std::to_string(seconds_per_tick * 1000.0) +
+			" ms/tick pour 10000 belts actifs");
+	CHECK(seconds_per_tick > 0.0);
+	CHECK(seconds_per_tick < 0.05);
+}
+
+TEST_CASE("Factuanti: benchmark 1000 nodes électriques, reconstruction < 10ms",
+		"[benchmark]")
+{
+	// Critère de sortie phase 4 : reconstruction BFS < 10ms pour 1000 nodes.
+	const double ms = factory_benchmark_power(1000);
+	INFO("benchmark: " + std::to_string(ms) + " ms pour reconstruire 1000 reseaux");
+	CHECK(ms > 0.0);
+	CHECK(ms < 10.0);
+}
+
+TEST_CASE("Factuanti: benchmark 1000 nodes de fluides < 10ms par tick",
+		"[benchmark]")
+{
+	// Critère de sortie phase 4b : tick < 10ms pour 1000 nodes de fluides.
+	const double seconds_per_tick = factory_benchmark_fluids(1000, 100);
+	INFO("benchmark: " + std::to_string(seconds_per_tick * 1000.0) +
+			" ms/tick pour 1000 nodes de fluides");
+	CHECK(seconds_per_tick > 0.0);
+	CHECK(seconds_per_tick < 0.01);
+}
+
+TEST_CASE("Factuanti: benchmark 1000 nodes logistiques < 5ms par tick",
+		"[benchmark]")
+{
+	// Critère de sortie phase 5b : tick < 5ms pour 1000 nodes logistiques
+	// actifs (buffers remplis).
+	const double seconds_per_tick = factory_benchmark_logistics(1000, 100);
+	INFO("benchmark: " + std::to_string(seconds_per_tick * 1000.0) +
+			" ms/tick pour 1000 nodes logistiques actifs");
+	CHECK(seconds_per_tick > 0.0);
+	CHECK(seconds_per_tick < 0.005);
+}
+
+// === Phase 6b : gisements de ressources =====================================
+
+TEST_CASE("Factuanti: pureté déterministe des gisements", "[factuanti]")
+{
+	const v3s16 pos(100, -50, 200);
+	// Same seed/position/ore -> same purity (deterministic generation).
+	const u8 p1 = factuanti::computeOrePurity(12345, pos, "factuanti:ore_iron");
+	const u8 p2 = factuanti::computeOrePurity(12345, pos, "factuanti:ore_iron");
+	CHECK(p1 == p2);
+	const bool valid_grade = p1 == 25 || p1 == 50 || p1 == 75 || p1 == 100;
+	CHECK(valid_grade);
+
+	// The hash must not be constant: at least one neighbouring position
+	// draws a different grade.
+	bool any_different = false;
+	for (int x = 0; x < 64 && !any_different; x++) {
+		if (factuanti::computeOrePurity(12345, v3s16(x, -50, 200),
+				"factuanti:ore_iron") != p1)
+			any_different = true;
+	}
+	CHECK(any_different);
+
+	// Unknown ore falls back to the normal grade.
+	CHECK(factuanti::computeOrePurity(1, pos, "factuanti:ore_unknown") == 50);
+}
+
+TEST_CASE("Factuanti: item brut selon la pureté du gisement", "[factuanti]")
+{
+	CHECK(factuanti::oreNameToRawItemName("factuanti:ore_iron", 50) ==
+			"factuanti:raw_iron_ore_normal");
+	CHECK(factuanti::oreNameToRawItemName("factuanti:ore_iron", 100) ==
+			"factuanti:raw_iron_ore_pure");
+	CHECK(factuanti::oreNameToRawItemName("factuanti:ore_iron", 75) ==
+			"factuanti:raw_iron_ore_rich");
+	CHECK(factuanti::oreNameToRawItemName("factuanti:ore_coal", 25) ==
+			"factuanti:raw_coal_impure");
+	CHECK(factuanti::oreNameToRawItemName("factuanti:ore_uranium", 75) ==
+			"factuanti:raw_uranium_ore_rich");
+	CHECK(factuanti::oreNameToRawItemName("factuanti:ore_unknown", 50).empty());
+
+	CHECK(factuanti::isOreNodeName("factuanti:ore_iron"));
+	CHECK(!factuanti::isOreNodeName("factuanti:stone"));
+	CHECK(!factuanti::isOreNodeName("factuanti:ore_"));
+}
+
+TEST_CASE("Factuanti: registerOreDeposits (mapgen C++)", "[factuanti]")
+{
+	IWritableItemDefManager *itemdef = createItemDefManager();
+	NodeDefManager *nodedef = createNodeDefManager();
+	REQUIRE(itemdef);
+	REQUIRE(nodedef);
+
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+	nodedef->updateAliases(itemdef);
+	nodedef->setNodeRegistrationStatus(true);
+
+	// OreManager(nullptr) is enough: registerOreDeposits resolves node
+	// names through the passed nodedef, not through the manager's ndef.
+	OreManager oremgr(nullptr);
+	const u32 count = factuanti::registerOreDeposits(nodedef, &oremgr);
+	CHECK(count == 8);
+	CHECK(oremgr.getNumObjects() == 8);
+
+	// The coal deposit resolves to its node and is placed inside stone.
+	Ore *ore = static_cast<Ore *>(oremgr.getRaw(0));
+	REQUIRE(ore != nullptr);
+	CHECK(ore->c_ore == nodedef->getId("factuanti:ore_coal"));
+	REQUIRE(ore->c_wherein.size() == 1);
+	CHECK(ore->c_wherein[0] == nodedef->getId("factuanti:stone"));
+	CHECK(ore->y_min == -200);
+	CHECK(ore->y_max == -5);
+
+	// The uranium deposit is the deepest and rarest.
+	Ore *uranium = static_cast<Ore *>(oremgr.getRaw(7));
+	REQUIRE(uranium != nullptr);
+	CHECK(uranium->c_ore == nodedef->getId("factuanti:ore_uranium"));
+	CHECK(uranium->y_min == -1500);
+	CHECK(uranium->clust_scarcity > ore->clust_scarcity);
+
+	delete itemdef;
+	delete nodedef;
+}
+
+#endif // BUILD_FACTUANTI_RUST

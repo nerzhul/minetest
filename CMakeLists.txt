@@ -4,8 +4,12 @@ if(POLICY CMP0177)
 endif()
 
 # This can be read from ${PROJECT_NAME} after project() is called
-project(luanti)
-set(PROJECT_NAME_CAPITALIZED "Luanti")
+project(factuanti)
+set(PROJECT_NAME_CAPITALIZED "Factuanti")
+
+# Translation source files keep the upstream basename (po/<locale>/luanti.po);
+# the compiled catalog is named after the project (factuanti.mo).
+set(TRANSLATION_SOURCE_BASENAME "luanti")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED TRUE)
@@ -39,6 +43,26 @@ set(BUILD_SERVER FALSE CACHE BOOL "Build server")
 set(BUILD_UNITTESTS TRUE CACHE BOOL "Build unittests")
 set(BUILD_BENCHMARKS FALSE CACHE BOOL "Build benchmarks")
 set(BUILD_DOCUMENTATION TRUE CACHE BOOL "Build documentation")
+
+# === Factuanti: Rust factory simulation core ===
+set(BUILD_FACTUANTI_RUST ON CACHE BOOL "Build the Rust factory simulation core")
+
+if(BUILD_FACTUANTI_RUST)
+	# NOTE: cross-language LTO (Cargo `lto = true` + CMake ENABLE_LTO) can
+	# conflict at link time. If linking fails, disable one of the two.
+	include(FetchContent)
+	FetchContent_Declare(
+		Corrosion
+		GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
+		GIT_TAG v0.5.1
+	)
+	FetchContent_MakeAvailable(Corrosion)
+
+	corrosion_import_crate(
+		MANIFEST_PATH ${CMAKE_SOURCE_DIR}/factory_rust/Cargo.toml
+		CRATES factory_core
+	)
+endif()
 
 set(DEFAULT_ENABLE_LTO TRUE)
 # by default don't enable on Debug builds to get faster builds

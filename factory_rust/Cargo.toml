@@ -1,0 +1,22 @@
+[package]
+name = "factory_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+rayon = "1.10"
+crossbeam = "0.8"
+
+[profile.release]
+panic = "abort"
+lto = true
+
+# NOTE: the dev profile must keep unwinding so that `cargo test` works.
+# FFI entry points are wrapped in catch_unwind() regardless (see plan
+# principle #5); with panic=abort in release a panic aborts the process,
+# which is still safer than letting a panic cross the FFI boundary.
+[profile.dev]
+panic = "unwind"

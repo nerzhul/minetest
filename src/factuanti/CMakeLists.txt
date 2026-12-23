@@ -1,0 +1,17 @@
+# Factuanti C++ bridge sources.
+# Compiled into EngineCommon (shared by the client and the server targets).
+set(factuanti_SRCS
+	${CMAKE_CURRENT_SOURCE_DIR}/factory_bridge.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/formspec_bridge.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/machine_inventory.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/node_registration.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/ore_registration.cpp
+	PARENT_SCOPE)
+
+set(factuanti_HDRS
+	${CMAKE_CURRENT_SOURCE_DIR}/factory_bridge.h
+	${CMAKE_CURRENT_SOURCE_DIR}/formspec_bridge.h
+	${CMAKE_CURRENT_SOURCE_DIR}/machine_inventory.h
+	${CMAKE_CURRENT_SOURCE_DIR}/node_registration.h
+	${CMAKE_CURRENT_SOURCE_DIR}/ore_registration.h
+	PARENT_SCOPE)

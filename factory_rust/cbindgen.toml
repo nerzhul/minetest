@@ -1,0 +1,11 @@
+language = "C++"
+cpp_compat = true
+header = "#pragma once"
+include_guard = "FACTUANTI_FFI_TYPES_H"
+pragma_once = true
+
+[export]
+include = ["FactoryHandle", "FactoryInitResult"]
+
+[enum]
+rename_variants = "QualifiedScreamingSnakeCase"

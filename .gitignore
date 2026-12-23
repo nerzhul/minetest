@@ -63,6 +63,9 @@ AppDir
 !/games/devtest/
 /games/devtest/mods/soundstuff/sounds/gitignored_sounds/*
 !/games/devtest/mods/soundstuff/sounds/gitignored_sounds/custom_sounds_here.txt
+# Factuanti: le jeu du fork vit dans l'arborescence (contrairement aux
+# jeux upstream distribués séparément).
+!/games/factuanti/
 /cache
 /textures/*
 !/textures/base/
@@ -142,3 +145,5 @@ lib/irrlichtmt
 
 # Generated mod storage database
 client/mod_storage.sqlite
+
+factory_rust/target/

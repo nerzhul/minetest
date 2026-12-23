@@ -5,6 +5,9 @@
 #include "chatmessage.h"
 #include "server.h"
 #include "serverenvironment.h"
+#ifdef BUILD_FACTUANTI_RUST
+#include "factuanti/formspec_bridge.h"
+#endif
 #include "log.h"
 #include "emerge.h"
 #include "itemdef.h"
@@ -1179,8 +1182,20 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 
 		/* Actually dig node */
 
-		if (is_valid_dig && n.getContent() != CONTENT_IGNORE)
-			m_script->node_on_dig(p_under, n, playersao);
+		if (is_valid_dig && n.getContent() != CONTENT_IGNORE) {
+			const bool dig_handled =
+					m_script->node_on_dig(p_under, n, playersao);
+#ifdef BUILD_FACTUANTI_RUST
+			// Factuanti (phase 6) : minage défaut côté moteur pour les
+			// nodes factory — enregistrés depuis Rust, ils n'ont aucun
+			// callback Lua on_dig : sans ceci, les miner ne retirait
+			// rien. Retire le node + donne le drop + jalon découverte.
+			if (!dig_handled && m_factory_bridge && m_env) {
+				factuanti::digFactuantiNode(m_env, playersao, p_under,
+						m_factory_bridge.get());
+			}
+#endif
+		}
 
 		// For whatever reason we assume that the client always predicts that a
 		// dug node is air irrespective of the node's node_dig_prediction
@@ -1242,6 +1257,26 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 	} // action == INTERACT_PLACE
 
 	case INTERACT_USE: {
+#ifdef BUILD_FACTUANTI_RUST
+		// Factuanti (phase 5) : clic droit sur un node factory avec
+		// formspec — généré par la FFI Rust et envoyé via le mécanisme
+		// standard (TOCLIENT_SHOW_FORMSPEC). Le drag & drop des inventoires
+		// (listes nodemeta) est appliqué nativement par le moteur via
+		// TOSERVER_INVENTORY_ACTION — aucun hook supplémentaire.
+		if (pointed.type == POINTEDTHING_NODE && m_factory_bridge && m_env) {
+			const v3s16 p = pointed.node_undersurface;
+			std::string formspec = factuanti::getFormspecForNode(
+					m_factory_bridge.get(), m_env, p);
+			if (!formspec.empty()) {
+				const std::string formname =
+						factuanti::buildFormspecFormname(p);
+				SendShowFormspecMessage(peer_id, formspec, formname);
+				factuanti::trackFormspec(m_factory_bridge.get(), peer_id,
+						p, formspec);
+				return;
+			}
+		}
+#endif
 		std::optional<ItemStack> selected_item;
 		getWieldedItem(playersao, selected_item);
 
@@ -1421,6 +1456,30 @@ void Server::handleCommand_InventoryFields(NetworkPacket* pkt)
 			if (it2 != fields.end() && it2->second == "true")
 				m_formspec_state_data.erase(it);
 
+#ifdef BUILD_FACTUANTI_RUST
+			// Factuanti (phase 5) : soumission d'un formspec factory
+			// (formname déjà validé anti-abus par le moteur). Les champs
+			// portent la sélection de recette (textlist) ; les changements
+			// d'inventaires sont déjà appliqués par le moteur via
+			// TOSERVER_INVENTORY_ACTION — on synchronise la vue metadata
+			// vers le core Rust.
+			if (m_factory_bridge &&
+					client_formspec_name.compare(0, 10, "factuanti ") == 0) {
+				v3s16 pos;
+				if (factuanti::parseFormspecFormname(client_formspec_name,
+						&pos)) {
+					const auto quit_it = fields.find("quit");
+					const bool quit = quit_it != fields.end() &&
+							quit_it->second == "true";
+					if (quit)
+						factuanti::untrackFormspec(
+								m_factory_bridge.get(), peer_id, pos);
+					factuanti::handleFormspecSubmit(
+							m_factory_bridge.get(), m_env, pos, fields);
+					return; // traité par le factory (Lua idle)
+				}
+			}
+#endif
 			m_script->on_playerReceiveFields(playersao, client_formspec_name, fields);
 			return;
 		}

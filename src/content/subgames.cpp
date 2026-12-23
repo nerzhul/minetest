@@ -442,6 +442,17 @@ void loadGameConfAndInitWorld(const std::string &path, const std::string &name,
 
 		mgr.setMapSetting("seed", g_settings->get("fixed_map_seed"));
 
+		// Factuanti: the game can pin its mapgen through game.conf
+		// (mapgen params are read from map_meta.txt, not from game.conf).
+		{
+			Settings gameconf;
+			const std::string gameconf_path =
+				gamespec.path + DIR_DELIM "game.conf";
+			gameconf.readConfigFile(gameconf_path.c_str());
+			if (gameconf.exists("mg_name"))
+				mgr.setMapSetting("mg_name", gameconf.get("mg_name"));
+		}
+
 		mgr.makeMapgenParams();
 		mgr.saveMapMeta();
 	}

@@ -4,6 +4,13 @@
 
 #include "server.h"
 
+#ifdef BUILD_FACTUANTI_RUST
+#include "factuanti/formspec_bridge.h"
+#include "factuanti/machine_inventory.h"
+#include "factuanti/node_registration.h"
+#include "factuanti/ore_registration.h"
+#endif
+
 #include "activeobject.h"
 #include "chat_interface.h"
 #include "chatmessage.h"
@@ -427,6 +434,10 @@ Server::~Server()
 
 		// Delete classes that depend on the environment
 		m_inventory_mgr.reset();
+#ifdef BUILD_FACTUANTI_RUST
+		// Factuanti: shuts down the Rust factory core (factory_destroy)
+		m_factory_bridge.reset();
+#endif
 		m_script.reset();
 
 		// Note that this also deletes and saves the map.
@@ -532,10 +543,43 @@ void Server::init()
 	// Must be created before mod loading because we have some inventory creation
 	m_inventory_mgr = std::make_unique<ServerInventoryManager>();
 
+#ifdef BUILD_FACTUANTI_RUST
+	// Initialize Factuanti factory bridge
+	m_factory_bridge = std::make_unique<factuanti::FactoryBridge>();
+	if (!m_factory_bridge->isInitialized()) {
+		throw ServerError("Failed to initialize Factuanti factory core");
+	}
+	infostream << "Server: Factuanti factory core initialized ("
+		<< m_factory_bridge->getRustVersion() << ")" << std::endl;
+#endif
+
 	m_script->loadBuiltin();
 
 	m_gamespec.checkAndLog();
+
+#ifdef BUILD_FACTUANTI_RUST
+	// Factuanti: register nodes and items from Rust instead of Lua mods.
+	// No Lua mods are loaded — all game content is defined natively.
+	{
+		ScopeProfiler sp(g_profiler, "Server: factuanti node registration", SPT_AVG);
+		u32 node_count = factuanti::registerNodesFromRust(m_nodedef, m_itemdef);
+		u32 item_count = factuanti::registerItemsFromRust(m_itemdef);
+		u32 alias_count = factuanti::registerContentAliases(m_itemdef);
+		infostream << "Server: Factuanti registered " << node_count
+			<< " nodes and " << item_count << " items from Rust ("
+			<< alias_count << " mapgen aliases)" << std::endl;
+
+		// Phase 6b: register the resource deposits with the mapgen ore
+		// manager (C++ equivalent of register_ore). Must run before the
+		// pending node-name resolutions and the mapgen init.
+		u32 ore_count = factuanti::registerOreDeposits(m_nodedef,
+				m_emerge->getWritableOreManager());
+		infostream << "Server: Factuanti registered " << ore_count
+			<< " ore deposits" << std::endl;
+	}
+#else
 	m_modmgr->loadMods(*m_script);
+#endif
 
 	m_script->saveGlobals();
 
@@ -754,6 +798,57 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 		// Note: Orphan MapBlock pointers become dangling after this call
 		map.step();
 	}
+
+#ifdef BUILD_FACTUANTI_RUST
+	// Factuanti: heure du jour → cycle solaire (générateurs dynamiques,
+	// phase 6). Avant le tick pour que la production soit à jour.
+	if (m_factory_bridge && m_env) {
+		m_factory_bridge->setTimeOfDay(
+				static_cast<float>(m_env->getTimeOfDayF()));
+	}
+
+	// Factuanti: demande un tick asynchrone à la simulation Rust
+	// (non bloquant — la simulation rattrape à vide si saturée).
+	if (m_factory_bridge) {
+		ScopeProfiler sp(g_profiler, "Server: factory requestTick", SPT_AVG);
+		m_factory_bridge->requestTick(dtime);
+	}
+
+	// Factuanti: applique les deltas produits par la simulation Rust
+	// (modifications de map + inventoires → verrouillage environnement requis).
+	if (m_factory_bridge) {
+		ScopeProfiler sp(g_profiler, "Server: factory applyDeltas", SPT_AVG);
+		EnvAutoLock envlock(this);
+		m_factory_bridge->pollAndApplyDeltas(m_env);
+	}
+
+	// Factuanti: diffuse les messages de jalons atteints (phase 6) —
+	// broadcast à tous les joueurs connectés.
+	if (m_factory_bridge) {
+		for (const auto &msg : m_factory_bridge->drainMilestoneMessages()) {
+			SendChatMessage(PEER_ID_INEXISTENT,
+					ChatMessage(CHATMESSAGE_TYPE_ANNOUNCE,
+							utf8_to_wide("[Factuanti] " + msg)));
+		}
+	}
+
+	// Factuanti: rafraîchit les formspecs factory ouverts (~2 Hz à 20 TPS),
+	// uniquement si leur contenu a changé (progression, état, inventoires).
+	// Après applyDeltas : la vue metadata est à jour pour la sync.
+	if (m_factory_bridge && ++m_factory_formspec_counter >= 10) {
+		m_factory_formspec_counter = 0;
+		EnvAutoLock envlock(this);
+		factuanti::refreshOpenFormspecs(m_factory_bridge.get(), m_env,
+			[this](uint16_t peer_id, const std::string &formname,
+					const std::string &formspec) -> bool {
+				RemotePlayer *player = m_env->getPlayer(peer_id);
+				if (!player)
+					return false; // joueur parti → purge de l'entrée
+				SendShowFormspecMessage(peer_id, formspec, formname);
+				return true;
+			});
+	}
+#endif
 
 	/*
 		Listen to the admin chat, if available
@@ -1409,6 +1504,139 @@ void Server::onMapEditEvent(const MapEditEvent &event)
 {
 	if (m_ignore_map_edit_events_area.contains(event.getArea()))
 		return;
+
+#ifdef BUILD_FACTUANTI_RUST
+	// Factuanti: hooks de lifecycle des machines et belts. Ignoré pendant
+	// l'application de deltas (garde anti-ré-entrance : nos propres deltas
+	// NODE_CHANGE redéclenchent des événements MEET_ADDNODE).
+	if (m_factory_bridge && !m_factory_bridge->isApplyingDeltas()) {
+		if (event.type == MEET_ADDNODE) {
+			const ContentFeatures &features = m_nodedef->get(event.n);
+			const auto machine_it = features.groups.find("factory_machine");
+			const bool is_machine = machine_it != features.groups.end()
+					&& machine_it->second > 0;
+
+			// Jalon BuildMachine (phase 6) : tout node factory posé.
+			const bool is_factory = is_machine
+					|| features.groups.count("factory_belt")
+					|| features.groups.count("factory_power")
+					|| features.groups.count("factory_fluid")
+					|| features.groups.count("factory_logistics");
+			if (is_factory)
+				m_factory_bridge->noteNodeBuilt(features.name);
+
+			if (is_machine) {
+				const uint8_t machine_type =
+						factuanti::machineTypeFromNodeName(features.name);
+				if (machine_type == 255) {
+					warningstream << "Factuanti: unknown machine node '"
+							<< features.name << "' at (" << event.p.X << ","
+							<< event.p.Y << "," << event.p.Z << ")"
+							<< std::endl;
+				} else {
+					m_factory_bridge->onMachinePlaced(event.p, machine_type);
+					factuanti::createMachineMetadata(m_env->getMap(),
+							event.p, features.name, m_itemdef);
+					// Phase 6b: a miner placed over a deposit targets it.
+					if (machine_type == MTP_MINER)
+						m_factory_bridge->updateMinerTarget(m_env, event.p);
+				}
+			}
+			// Belt ? Direction dans param2 (CPT2_FACEDIR), vitesse
+			// belt_mk1 = 8 (lecture depuis meta/groupe : phase ultérieure).
+			const auto belt_it = features.groups.find("factory_belt");
+			if (belt_it != features.groups.end() && belt_it->second > 0) {
+				const uint8_t direction = event.n.getParam2() & 0x07;
+				const uint8_t speed = 8; // belt_mk1
+				m_factory_bridge->onBeltPlaced(event.p, direction, speed);
+				factuanti::createMachineMetadata(m_env->getMap(),
+						event.p, features.name, m_itemdef);
+			}
+			// Node électrique ? (phase 4, étendu phase 6) — type déduit du
+			// nom : solaire = générateur dynamique (production × cycle
+			// jour/nuit), éolienne = générateur statique 40 EU/tick
+			// (pas de système météo), batterie = stockage 10 000 EU.
+			// Machines/générateurs à charbon couplés par Rust via
+			// add_machine (Consumer/Generator à leur position).
+			const auto power_it = features.groups.find("factory_power");
+			if (power_it != features.groups.end() && power_it->second > 0
+					&& !is_machine) {
+				uint8_t node_type = 0; // Pole par défaut
+				uint32_t production = 0;
+				uint32_t capacity = 0;
+				if (features.name.find("solar") != std::string::npos) {
+					node_type = 4; // DynamicGenerator
+					production = 30; // EU/tick au zénith (ratios du plan)
+				} else if (features.name.find("wind") != std::string::npos) {
+					node_type = 1; // Generator statique
+					production = 40; // EU/tick (moyenne de 20-60 du plan)
+				} else if (features.name.find("battery") != std::string::npos) {
+					node_type = 3; // Storage
+					capacity = 10000; // EU (ratios du plan)
+				}
+				m_factory_bridge->onPowerNodePlaced(event.p, node_type,
+						production, 0, 128, capacity);
+			}
+			// Node de fluide ? (phase 4b) Type déduit du nom du node :
+			// pipe/pump/tank/boiler/turbine/refinery.
+			const auto fluid_it = features.groups.find("factory_fluid");
+			if (fluid_it != features.groups.end() && fluid_it->second > 0) {
+				uint8_t fluid_node_type = 0; // Pipe par défaut
+				if (features.name.find("pump") != std::string::npos)
+					fluid_node_type = 1;
+				else if (features.name.find("tank") != std::string::npos)
+					fluid_node_type = 2;
+				else if (features.name.find("boiler") != std::string::npos)
+					fluid_node_type = 3;
+				else if (features.name.find("turbine") != std::string::npos)
+					fluid_node_type = 4;
+				else if (features.name.find("refinery") != std::string::npos)
+					fluid_node_type = 5;
+				m_factory_bridge->onFluidNodePlaced(event.p, fluid_node_type);
+				factuanti::createMachineMetadata(m_env->getMap(),
+						event.p, features.name, m_itemdef);
+			}
+			// Node logistique ? (phase 5b) Type déduit du nom :
+			// sorter/merger/splitter. Direction : param2 (face avant).
+			const auto logi_it = features.groups.find("factory_logistics");
+			if (logi_it != features.groups.end() && logi_it->second > 0) {
+				uint8_t logistics_type = 0; // Sorter par défaut
+				if (features.name.find("merger") != std::string::npos)
+					logistics_type = 1;
+				else if (features.name.find("splitter") != std::string::npos)
+					logistics_type = 2;
+				const uint8_t param2 = event.n.getParam2() & 0x07;
+				m_factory_bridge->onLogisticsPlaced(event.p, logistics_type,
+						param2);
+				factuanti::createMachineMetadata(m_env->getMap(),
+						event.p, features.name, m_itemdef);
+			}
+			// Phase 6b: an ore node placed under a miner re-targets it
+			// (the deposit below changed — re-read its purity/amount).
+			if (factuanti::isOreNodeName(features.name)) {
+				const v3s16 above(event.p.X, event.p.Y + 1, event.p.Z);
+				const std::string above_name = m_nodedef->get(
+						m_env->getMap().getNode(above)).name;
+				if (above_name.find("miner") != std::string::npos &&
+						factuanti::machineTypeFromNodeName(above_name) ==
+								MTP_MINER)
+					m_factory_bridge->updateMinerTarget(m_env, above);
+			}
+		} else if (event.type == MEET_REMOVENODE) {
+			// L'événement ne porte pas le node retiré : le Rust ignore
+			// silencieusement les positions qui ne sont ni des machines,
+			// ni des belts, ni des nodes électriques, ni des nodes de
+			// fluides, ni des nodes logistiques.
+			m_factory_bridge->onMachineRemoved(event.p);
+			m_factory_bridge->onBeltRemoved(event.p);
+			m_factory_bridge->onPowerNodeRemoved(event.p);
+			m_factory_bridge->onFluidNodeRemoved(event.p);
+			m_factory_bridge->onLogisticsRemoved(event.p);
+			// Phase 6b: an ore removed under a miner clears its target.
+			m_factory_bridge->onOreRemoved(m_env, event.p);
+		}
+	}
+#endif
 
 	m_unsent_map_edit_queue.push(new MapEditEvent(event));
 }
@@ -3356,6 +3584,75 @@ std::wstring Server::handleChat(const std::string &name,
 	// Run script hook, exit if script ate the chat message
 	if (m_script->on_chat_message(name, message))
 		return L"";
+
+#ifdef BUILD_FACTUANTI_RUST
+	// Factuanti: dev command "/giveme <item> [count]" — gated on the
+	// "privs" privilege. This fork loads no Lua mods, so the upstream
+	// /giveme dev mod is replaced by this native handler. Bootstrap an
+	// admin by adding "privs" to <world>/auth.txt.
+	if (message.compare(0, 9, "/giveme ") == 0) {
+		if (!player)
+			return L""; // admin chat without player context
+
+		std::string param = message.substr(9);
+		const size_t start = param.find_first_not_of(" \t");
+		if (start == std::string::npos)
+			return L"-!- Usage: /giveme <item> [count]";
+		param = param.substr(start);
+		if (param.empty())
+			return L"-!- Usage: /giveme <item> [count]";
+
+		std::string item;
+		std::string count_str = "1";
+		const size_t sp = param.find_last_of(" \t");
+		if (sp == std::string::npos) {
+			item = param;
+		} else {
+			item = param.substr(0, sp);
+			count_str = param.substr(sp + 1);
+		}
+
+		u16 count = 1;
+		try {
+			const unsigned long parsed = std::stoul(count_str);
+			count = parsed > 0xFFFF ? 0xFFFF : static_cast<u16>(parsed);
+		} catch (const std::exception &) {
+			return L"-!- /giveme: invalid count '" + utf8_to_wide(count_str)
+					+ L"'.";
+		}
+		if (count == 0)
+			count = 1;
+
+		if (!checkPriv(name, "privs"))
+			return L"-!- /giveme: requires the 'privs' privilege.";
+
+		PlayerSAO *playersao = player->getPlayerSAO();
+		if (!playersao)
+			return L"-!- /giveme: player not fully in game.";
+
+		if (!m_itemdef->isKnown(item))
+			return L"-!- /giveme: unknown item '" + utf8_to_wide(item)
+					+ L"'.";
+
+		{
+			EnvAutoLock envlock(this);
+			Inventory *inv = playersao->getInventory();
+			if (!inv)
+				return L"-!- /giveme: player has no inventory.";
+			const ItemStack stack(item, count, 0, m_itemdef);
+			const ItemStack leftover = inv->addItem("main", stack);
+			if (!leftover.empty())
+				return L"-!- /giveme: inventory full, "
+						+ std::to_wstring(leftover.count)
+						+ L" item(s) could not be given.";
+		}
+
+		actionstream << "Factuanti: /giveme " << item << " x" << count
+				<< " to " << name << std::endl;
+		return L"-!- Gave " + std::to_wstring(count) + L"x "
+				+ utf8_to_wide(item) + L" to " + utf8_to_wide(name) + L".";
+	}
+#endif
 
 	// Line to send
 	std::wstring line;

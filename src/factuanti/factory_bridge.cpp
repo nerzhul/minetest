@@ -1,0 +1,867 @@
+#include "factory_bridge.h"
+
+#include "environment.h"
+#include "factuanti/node_registration.h"
+#include "factuanti/ore_registration.h"
+#include "gamedef.h"
+#include "inventory.h"
+#include "itemdef.h"
+#include "log.h"
+#include "map.h"
+#include "mapblock.h"
+#include "mapnode.h"
+#include "modifiedstate.h"
+#include "nodedef.h"
+#include "nodemetadata.h"
+#include "server/player_sao.h"
+#include "serverenvironment.h"
+#include "servermap.h"
+#include "util/string.h"
+
+#include <cstring>
+#include <stdexcept>
+
+namespace factuanti {
+
+// Correspondance nom de node → type de machine (phase 6 : machines
+// étendues ; registre explicite côté Rust en phase 6+).
+// NOTE : "electric_furnace" contient "furnace" — l'ordre des tests
+// compte (electric_furnace AVANT furnace).
+uint8_t machineTypeFromNodeName(const std::string &name)
+{
+	if (name.find("miner") != std::string::npos)
+		return MTP_MINER;
+	if (name.find("electric_furnace") != std::string::npos)
+		return MTP_ELECTRIC_FURNACE;
+	if (name.find("furnace") != std::string::npos)
+		return MTP_FURNACE;
+	if (name.find("assembler") != std::string::npos)
+		return MTP_ASSEMBLER;
+	if (name.find("generator") != std::string::npos)
+		return MTP_GENERATOR;
+	if (name.find("mixer") != std::string::npos)
+		return MTP_MIXER;
+	if (name.find("refinery") != std::string::npos)
+		return MTP_REFINERY;
+	if (name.find("enricher") != std::string::npos)
+		return MTP_ENRICHIER;
+	if (name.find("boiler") != std::string::npos)
+		return MTP_BOILER;
+	if (name.find("purifier") != std::string::npos)
+		return MTP_PURIFIER;
+	return 255; // inconnu
+}
+
+FactoryBridge::FactoryBridge()
+{
+	infostream << "Factuanti: initializing Rust factory core..." << std::endl;
+	m_handle = factory_init();
+	if (!m_handle) {
+		errorstream << "Factuanti: factory_init() returned null!" << std::endl;
+		return;
+	}
+	m_delta_buffer = std::make_unique<SimDeltaPod[]>(m_delta_buffer_capacity);
+	infostream << "Factuanti: Rust core initialized: "
+			<< factory_version_string() << std::endl;
+	buildItemMaps();
+}
+
+FactoryBridge::~FactoryBridge()
+{
+	if (m_handle) {
+		factory_destroy(m_handle);
+		m_handle = nullptr;
+	}
+}
+
+void FactoryBridge::buildItemMaps()
+{
+	m_item_id_to_name.clear();
+	m_item_name_to_id.clear();
+	const u32 count = factory_item_count();
+	for (u32 id = 0; id < count; id++) {
+		const char *name = factory_item_name(static_cast<uint16_t>(id));
+		if (!name || !name[0])
+			continue; // id 0 = vide
+		m_item_id_to_name[id] = name;
+		m_item_name_to_id[name] = static_cast<uint16_t>(id);
+	}
+	infostream << "Factuanti: item map built (" << count << " ids)"
+			<< std::endl;
+}
+
+std::string FactoryBridge::getRustVersion() const
+{
+	const char *s = factory_version_string();
+	return s ? std::string(s) : std::string("unknown");
+}
+
+std::string FactoryBridge::itemIdToName(uint16_t item_id) const
+{
+	auto it = m_item_id_to_name.find(item_id);
+	return it != m_item_id_to_name.end() ? it->second : std::string();
+}
+
+uint16_t FactoryBridge::itemNameToId(const std::string &name) const
+{
+	auto it = m_item_name_to_id.find(name);
+	return it != m_item_name_to_id.end() ? it->second : 0;
+}
+
+// === Simulation ============================================================
+
+void FactoryBridge::requestTick(float dtime)
+{
+	if (!m_handle)
+		return;
+	factory_request_tick(m_handle, dtime);
+}
+
+void FactoryBridge::pollAndApplyDeltas(ServerEnvironment *env)
+{
+	if (!m_handle || !env)
+		return;
+
+	const u32 count = factory_poll_deltas(m_handle, m_delta_buffer.get(),
+			m_delta_buffer_capacity);
+	if (count == 0)
+		return;
+
+	m_applying_deltas = true;
+	for (u32 i = 0; i < count; i++) {
+		try {
+			applyDelta(m_delta_buffer[i], env);
+		} catch (const std::exception &e) {
+			// Un delta défectueux ne doit pas tuer le thread serveur.
+			errorstream << "Factuanti: delta application failed: "
+					<< e.what() << std::endl;
+		}
+	}
+	m_applying_deltas = false;
+}
+
+void FactoryBridge::applyDelta(const SimDeltaPod &delta,
+		ServerEnvironment *env)
+{
+	ServerMap &map = env->getServerMap();
+	const v3s16 pos(delta.pos.x, delta.pos.y, delta.pos.z);
+
+	switch (delta.delta_type) {
+	case DTP_MACHINE_STATE_CHANGE: {
+		// État visible pour les formspecs (phase 5). Pas d'événement ni de
+		// dirty flag : mis à jour à chaque tick, la source de vérité est
+		// côté Rust (pas de persistance en phase 2).
+		NodeMetadata *meta = map.getNodeMetadata(pos);
+		if (meta) {
+			const StateChangePayloadPod &p = delta.payload.state_change;
+			meta->setString("factory_state", itos(p.new_state));
+		}
+		break;
+	}
+	case DTP_MACHINE_PROGRESS: {
+		NodeMetadata *meta = map.getNodeMetadata(pos);
+		if (meta) {
+			const ProgressPayloadPod &p = delta.payload.progress;
+			meta->setString("factory_progress", itos((s32)p.new_progress));
+		}
+		break;
+	}
+	case DTP_CYCLE_COMPLETE:
+		applyCycleComplete(delta, env);
+		break;
+	case DTP_NODE_CHANGE: {
+		const char *name = delta.payload.node_change.new_node_name;
+		if (!name || !name[0])
+			break;
+		const NodeDefManager *nodedef = env->getGameDef()->getNodeDefManager();
+		const content_t id = nodedef->getId(name);
+		if (id == CONTENT_IGNORE) {
+			warningstream << "Factuanti: NODE_CHANGE to unknown node '"
+					<< name << "'" << std::endl;
+			break;
+		}
+		map.setNode(pos, MapNode(id));
+		// Persistance + sync client. L'événement repassera par
+		// onMapEditEvent mais sera ignoré (m_applying_deltas == true).
+		if (MapBlock *block = map.getBlockNoCreateNoEx(getNodeBlockPos(pos)))
+			block->raiseModified(MOD_STATE_WRITE_NEEDED, MOD_REASON_SET_NODE);
+		MapEditEvent event;
+		event.type = MEET_ADDNODE;
+		event.setPositionModified(pos);
+		event.n = MapNode(id);
+		map.dispatchEvent(event);
+		break;
+	}
+	case DTP_INVENTORY_PUT:
+	case DTP_INVENTORY_TAKE:
+		applyInventory(delta, env);
+		break;
+	case DTP_BELT_VISUAL_UPDATE: {
+		// Phase 3 : représentation visuelle simple — le nombre d'items
+		// est stocké dans la meta du node (la texture du belt pourra
+		// être changée en fonction, phase 4). Pas d'événement/dirty flag :
+		// les items vit dans le core Rust (pas de persistance phase 3).
+		const BeltVisualPayloadPod &p = delta.payload.belt_visual;
+		NodeMetadata *meta = map.getNodeMetadata(pos);
+		if (meta) {
+			meta->setString("belt_items", itos(p.item_count));
+			meta->setString("belt_first_item", itos(p.first_item_id));
+		}
+		break;
+	}
+	case DTP_FLUID_STATE_CHANGE: {
+		// Phase 4b : type de fluide + niveau de remplissage dans la meta
+		// du node (jauge lisible par les formspecs phase 5 et le client).
+		// Pas d'événement/dirty flag : l'état des fluides vit dans le
+		// core Rust (pas de persistance phase 4b).
+		const FluidStatePayloadPod &p = delta.payload.fluid_state;
+		NodeMetadata *meta = map.getNodeMetadata(pos);
+		if (meta) {
+			meta->setString("fluid_type", itos(p.fluid_type));
+			meta->setString("fluid_level", itos(p.fill_percent));
+		}
+		break;
+	}
+	case DTP_TURBINE_POWER_OUTPUT: {
+		// Phase 4b : les EU des turbines sont maintenant injectés dans le
+		// power grid côté Rust (phase 6) — on loggue encore la production.
+		const TurbinePowerPayloadPod &p = delta.payload.turbine_power;
+		infostream << "Factuanti: turbines produced " << p.eu_produced
+				<< " EU this tick" << std::endl;
+		break;
+	}
+	case DTP_MILESTONE_REACHED: {
+		// Phase 6 : jalon atteint — le message est mis en attente ; le
+		// Server le diffuse en chat (SendChatMessage broadcast) après
+		// pollAndApplyDeltas (le bridge n'a pas accès au Server).
+		const MilestonePayloadPod &p = delta.payload.milestone;
+		if (p.message)
+			m_pending_milestone_messages.emplace_back(p.message);
+		break;
+	}
+	}
+}
+
+// Consomme `count` d'un item dans la liste "input" de la vue C++ — miroir
+// de la consommation déjà effectuée par la simulation Rust.
+static void consumeInputStack(const FactoryBridge &bridge, Inventory *inv,
+		uint16_t item_id, uint16_t count, v3s16 pos)
+{
+	if (item_id == 0 || count == 0)
+		return;
+
+	const std::string item_name = bridge.itemIdToName(item_id);
+	if (item_name.empty()) {
+		warningstream << "Factuanti: CycleComplete: unknown input item id "
+				<< item_id << std::endl;
+		return;
+	}
+
+	InventoryList *list = inv->getList("input");
+	if (!list) {
+		warningstream << "Factuanti: CycleComplete: node at (" << pos.X
+				<< "," << pos.Y << "," << pos.Z
+				<< ") has no \"input\" list" << std::endl;
+		return;
+	}
+
+	bool consumed = false;
+	for (u32 i = 0; i < list->getSize(); i++) {
+		ItemStack &stack = list->getItem(i);
+		if (stack.name == item_name && stack.count >= count) {
+			stack.count -= count;
+			if (stack.count == 0)
+				list->deleteItem(i);
+			consumed = true;
+			break;
+		}
+	}
+	if (!consumed) {
+		// Vue désynchronisée de la simulation Rust : on signale au lieu
+		// d'inventer de la matière.
+		warningstream << "Factuanti: CycleComplete: input not found in node "
+				"metadata view at (" << pos.X << "," << pos.Y << ","
+				<< pos.Z << ")" << std::endl;
+	}
+}
+
+// Ajoute `count` d'un item dans la liste "output" de la vue C++.
+static void produceOutputStack(const FactoryBridge &bridge, Inventory *inv,
+		uint16_t item_id, uint16_t count, v3s16 pos,
+		const IItemDefManager *itemdef)
+{
+	if (item_id == 0 || count == 0)
+		return;
+
+	const std::string item_name = bridge.itemIdToName(item_id);
+	if (item_name.empty()) {
+		warningstream << "Factuanti: CycleComplete: unknown output item id "
+				<< item_id << std::endl;
+		return;
+	}
+
+	InventoryList *list = inv->getList("output");
+	if (!list) {
+		warningstream << "Factuanti: CycleComplete: node at (" << pos.X
+				<< "," << pos.Y << "," << pos.Z
+				<< ") has no \"output\" list" << std::endl;
+		return;
+	}
+
+	const ItemStack produced(item_name, count, 0, itemdef);
+	const ItemStack leftover = list->addItem(produced);
+	if (!leftover.empty()) {
+		warningstream << "Factuanti: CycleComplete: output list full, "
+				<< leftover.count << " " << item_name << " lost" << std::endl;
+	}
+}
+
+void FactoryBridge::applyCycleComplete(const SimDeltaPod &delta,
+		ServerEnvironment *env)
+{
+	const CyclePayloadPod &cycle = delta.payload.cycle;
+	const v3s16 pos(delta.pos.x, delta.pos.y, delta.pos.z);
+
+	ServerMap &map = env->getServerMap();
+	NodeMetadata *meta = map.getNodeMetadata(pos);
+	if (!meta) {
+		// Machine déjà retirée (ou jamais créées) : on ignore le delta.
+		return;
+	}
+
+	Inventory *inv = meta->getInventory();
+	if (!inv)
+		return;
+
+	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
+
+	// Phase 6b : jusqu'à 2 entrées et 2 sorties par cycle (purification :
+	// concentré + gangue dans le même cycle, sans consommer une seconde
+	// fois l'entrée). La machine Rust a déjà muté son état — ceci n'est
+	// que le miroir de la vue C++.
+	consumeInputStack(*this, inv, cycle.input_item_0, cycle.input_count_0,
+			pos);
+	consumeInputStack(*this, inv, cycle.input_item_1, cycle.input_count_1,
+			pos);
+	produceOutputStack(*this, inv, cycle.output_item_0, cycle.output_count_0,
+			pos, itemdef);
+	produceOutputStack(*this, inv, cycle.output_item_1, cycle.output_count_1,
+			pos, itemdef);
+
+	// Persistance (dirty flag) + sync client via la file d'événements.
+	MapEditEvent event;
+	event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
+	event.setPositionModified(pos);
+	map.dispatchEvent(event);
+
+	// Phase 6b : foreuse — miroir de l'épuisement du gisement (node en
+	// dessous), remplacé par de la pierre quand il est à sec.
+	const NodeDefManager *nodedef = env->getGameDef()->getNodeDefManager();
+	const std::string machine_name = nodedef->get(map.getNode(pos)).name;
+	if (machine_name.find("miner") != std::string::npos)
+		applyMinerOreDepletion(env, pos);
+}
+
+// Phase 6b : décrémente l'unité restante du gisement sous une foreuse et
+// le remplace par de la pierre quand il est épuisé. La source de vérité
+// (ore_remaining) vit dans la meta du node — décrémentée en miroir de la
+// simulation Rust à chaque cycle de minage terminé.
+void FactoryBridge::applyMinerOreDepletion(ServerEnvironment *env,
+		v3s16 machine_pos)
+{
+	ServerMap &map = env->getServerMap();
+	const NodeDefManager *nodedef = env->getGameDef()->getNodeDefManager();
+
+	const v3s16 ore_pos(machine_pos.X, machine_pos.Y - 1, machine_pos.Z);
+	const std::string ore_name = nodedef->get(map.getNode(ore_pos)).name;
+	if (!isOreNodeName(ore_name))
+		return;
+
+	NodeMetadata *meta = map.getNodeMetadata(ore_pos);
+	if (!meta || !meta->contains("ore_remaining"))
+		return;
+
+	s32 remaining = metaGetInt(*meta, "ore_remaining");
+	if (remaining <= 0)
+		return;
+	remaining--;
+	metaSetInt(*meta, "ore_remaining", remaining);
+
+	if (remaining == 0) {
+		// Gisement épuisé : le node devient de la pierre normale et sa
+		// meta est retirée (un node posé plus tard repartira neuf).
+		const content_t stone_id = nodedef->getId("factuanti:stone");
+		if (stone_id != CONTENT_IGNORE) {
+			map.setNode(ore_pos, MapNode(stone_id));
+			if (MapBlock *block =
+					map.getBlockNoCreateNoEx(getNodeBlockPos(ore_pos)))
+				block->raiseModified(MOD_STATE_WRITE_NEEDED,
+						MOD_REASON_SET_NODE);
+		}
+		map.removeNodeMetadata(ore_pos);
+	}
+
+	MapEditEvent event;
+	event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
+	event.setPositionModified(ore_pos);
+	map.dispatchEvent(event);
+}
+
+void FactoryBridge::applyInventory(const SimDeltaPod &delta,
+		ServerEnvironment *env)
+{
+	const InventoryPayloadPod &payload = delta.payload.inventory;
+	const v3s16 pos(delta.pos.x, delta.pos.y, delta.pos.z);
+
+	ServerMap &map = env->getServerMap();
+	NodeMetadata *meta = map.getNodeMetadata(pos);
+	if (!meta)
+		return;
+
+	Inventory *inv = meta->getInventory();
+	if (!inv)
+		return;
+
+	const char *listname = payload.inventory_type == 0 ? "input" : "output";
+	InventoryList *list = inv->getList(listname);
+	if (!list || payload.slot >= list->getSize()) {
+		warningstream << "Factuanti: inventory delta: bad list/slot at ("
+				<< pos.X << "," << pos.Y << "," << pos.Z << ")" << std::endl;
+		return;
+	}
+
+	const std::string item_name = itemIdToName(payload.item_id);
+	if (item_name.empty()) {
+		warningstream << "Factuanti: inventory delta: unknown item id "
+				<< payload.item_id << std::endl;
+		return;
+	}
+
+	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
+
+	if (delta.delta_type == DTP_INVENTORY_PUT) {
+		const ItemStack item(item_name, payload.count, 0, itemdef);
+		const ItemStack leftover = list->addItem(payload.slot, item);
+		if (!leftover.empty()) {
+			warningstream << "Factuanti: inventory PUT partial: "
+					<< leftover.count << " " << item_name << " lost"
+					<< std::endl;
+		}
+	} else { // DTP_INVENTORY_TAKE
+		ItemStack &stack = list->getItem(payload.slot);
+		if (stack.name == item_name && stack.count >= payload.count) {
+			stack.count -= payload.count;
+			if (stack.count == 0)
+				list->deleteItem(payload.slot);
+		} else {
+			warningstream << "Factuanti: inventory TAKE: slot mismatch at ("
+					<< pos.X << "," << pos.Y << "," << pos.Z << ")"
+					<< std::endl;
+			return;
+		}
+	}
+
+	MapEditEvent event;
+	event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
+	event.setPositionModified(pos);
+	map.dispatchEvent(event);
+}
+
+// === Lifecycle des machines (hooks onMapEditEvent) =========================
+
+void FactoryBridge::onMachinePlaced(v3s16 pos, uint8_t machine_type)
+{
+	if (!m_handle)
+		return;
+	factory_add_machine(m_handle, pos.X, pos.Y, pos.Z, machine_type);
+	infostream << "Factuanti: machine added to simulation at (" << pos.X
+			<< "," << pos.Y << "," << pos.Z << ") type=" << (int)machine_type
+			<< std::endl;
+}
+
+void FactoryBridge::onMachineRemoved(v3s16 pos)
+{
+	if (!m_handle)
+		return;
+	// Le Rust ignore silencieusement les positions qui ne sont pas des
+	// machines (l'événement MEET_REMOVENODE ne porte pas le node).
+	factory_remove_machine(m_handle, pos.X, pos.Y, pos.Z);
+	verbosestream << "Factuanti: machine removal requested at (" << pos.X
+			<< "," << pos.Y << "," << pos.Z << ")" << std::endl;
+}
+
+// Phase 6b : (re)cible la foreuse posée en `pos`. Lit le node en dessous ;
+// s'il s'agit d'un gisement, initialise sa meta (pureté déterministe) et
+// transmet au core Rust la variante brute correspondant à la pureté, les
+// unités restantes et la pureté. Sans gisement : cible effacée (item 0), la
+// foreuse s'arrête.
+void FactoryBridge::updateMinerTarget(ServerEnvironment *env, v3s16 pos)
+{
+	if (!m_handle || !env)
+		return;
+
+	ServerMap &map = env->getServerMap();
+	const NodeDefManager *nodedef = env->getGameDef()->getNodeDefManager();
+	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
+
+	const v3s16 below(pos.X, pos.Y - 1, pos.Z);
+	const std::string ore_name = nodedef->get(map.getNode(below)).name;
+
+	uint16_t ore_item_id = 0;
+	uint32_t remaining = 0;
+	uint8_t purity = 50;
+
+	if (isOreNodeName(ore_name)) {
+		ensureOreMetadata(map, below, ore_name, itemdef);
+		if (NodeMetadata *meta = map.getNodeMetadata(below)) {
+			remaining = (uint32_t)metaGetInt(*meta, "ore_remaining");
+			purity = (uint8_t)metaGetInt(*meta, "ore_purity");
+			ore_item_id = itemNameToId(
+					oreNameToRawItemName(ore_name, purity));
+		}
+	}
+
+	factory_set_miner_target(m_handle, pos.X, pos.Y, pos.Z,
+			ore_item_id, remaining, purity);
+	infostream << "Factuanti: miner at (" << pos.X << "," << pos.Y << ","
+			<< pos.Z << ") target ore item=" << ore_item_id
+			<< " remaining=" << remaining << " purity=" << (int)purity
+			<< std::endl;
+}
+
+// Phase 6b : un node de gisement a été retiré (miné par le joueur). Si une
+// foreuse est posée au-dessus, sa cible pointe vers un node disparu — on
+// efface la cible (la foreuse s'arrête) plutôt que de laisser la simulation
+// extraire d'un gisement inexistant.
+void FactoryBridge::onOreRemoved(ServerEnvironment *env, v3s16 ore_pos)
+{
+	if (!m_handle || !env)
+		return;
+
+	ServerMap &map = env->getServerMap();
+	const NodeDefManager *nodedef = env->getGameDef()->getNodeDefManager();
+
+	const v3s16 above(ore_pos.X, ore_pos.Y + 1, ore_pos.Z);
+	const std::string above_name = nodedef->get(map.getNode(above)).name;
+	if (above_name.find("miner") == std::string::npos)
+		return;
+	if (machineTypeFromNodeName(above_name) != MTP_MINER)
+		return;
+
+	factory_set_miner_target(m_handle, above.X, above.Y, above.Z,
+			0, 0, 0);
+	verbosestream << "Factuanti: ore removed under miner at (" << above.X
+			<< "," << above.Y << "," << above.Z << ") — target cleared"
+			<< std::endl;
+}
+
+void FactoryBridge::onBeltPlaced(v3s16 pos, uint8_t direction, uint8_t speed)
+{
+	if (!m_handle)
+		return;
+	factory_add_belt(m_handle, pos.X, pos.Y, pos.Z, direction, speed);
+	verbosestream << "Factuanti: belt added to simulation at (" << pos.X
+			<< "," << pos.Y << "," << pos.Z << ") dir=" << (int)direction
+			<< " speed=" << (int)speed << std::endl;
+}
+
+void FactoryBridge::onBeltRemoved(v3s16 pos)
+{
+	if (!m_handle)
+		return;
+	// Le Rust ignore silencieusement les positions qui ne sont pas des
+	// belts (l'événement MEET_REMOVENODE ne porte pas le node).
+	factory_remove_belt(m_handle, pos.X, pos.Y, pos.Z);
+}
+
+void FactoryBridge::onPowerNodePlaced(v3s16 pos, uint8_t node_type,
+		uint32_t production, uint32_t demand, uint8_t priority,
+		uint32_t capacity)
+{
+	if (!m_handle)
+		return;
+	factory_add_power_node(m_handle, pos.X, pos.Y, pos.Z, node_type,
+			production, demand, priority, capacity);
+	verbosestream << "Factuanti: power node added at (" << pos.X << ","
+			<< pos.Y << "," << pos.Z << ") type=" << (int)node_type
+			<< std::endl;
+}
+
+void FactoryBridge::onPowerNodeRemoved(v3s16 pos)
+{
+	if (!m_handle)
+		return;
+	// Le Rust ignore silencieusement les positions sans node électrique.
+	factory_remove_power_node(m_handle, pos.X, pos.Y, pos.Z);
+}
+
+void FactoryBridge::onFluidNodePlaced(v3s16 pos, uint8_t node_type)
+{
+	if (!m_handle)
+		return;
+	factory_add_fluid_node(m_handle, pos.X, pos.Y, pos.Z, node_type);
+	verbosestream << "Factuanti: fluid node added at (" << pos.X << ","
+			<< pos.Y << "," << pos.Z << ") type=" << (int)node_type
+			<< std::endl;
+}
+
+void FactoryBridge::onFluidNodeRemoved(v3s16 pos)
+{
+	if (!m_handle)
+		return;
+	// Le Rust ignore silencieusement les positions sans node de fluide.
+	factory_remove_fluid_node(m_handle, pos.X, pos.Y, pos.Z);
+}
+
+void FactoryBridge::onLogisticsPlaced(v3s16 pos, uint8_t logistics_type,
+		uint8_t param2)
+{
+	if (!m_handle)
+		return;
+	factory_add_logistics(m_handle, pos.X, pos.Y, pos.Z, logistics_type,
+			param2);
+	verbosestream << "Factuanti: logistics node added at (" << pos.X << ","
+			<< pos.Y << "," << pos.Z << ") type=" << (int)logistics_type
+			<< " param2=" << (int)param2 << std::endl;
+}
+
+void FactoryBridge::onLogisticsRemoved(v3s16 pos)
+{
+	if (!m_handle)
+		return;
+	// Le Rust ignore silencieusement les positions sans node logistique.
+	factory_remove_logistics(m_handle, pos.X, pos.Y, pos.Z);
+}
+
+uint32_t FactoryBridge::getMachineCount() const
+{
+	if (!m_handle)
+		return 0;
+	return factory_machine_count(m_handle);
+}
+
+uint32_t FactoryBridge::getBeltCount() const
+{
+	if (!m_handle)
+		return 0;
+	return factory_belt_count(m_handle);
+}
+
+uint32_t FactoryBridge::getPowerNetworkCount() const
+{
+	if (!m_handle)
+		return 0;
+	return factory_power_network_count(m_handle);
+}
+
+uint32_t FactoryBridge::getPowerNodeCount() const
+{
+	if (!m_handle)
+		return 0;
+	return factory_power_node_count(m_handle);
+}
+
+uint32_t FactoryBridge::getFluidNetworkCount() const
+{
+	if (!m_handle)
+		return 0;
+	return factory_fluid_network_count(m_handle);
+}
+
+uint32_t FactoryBridge::getFluidNodeCount() const
+{
+	if (!m_handle)
+		return 0;
+	return factory_fluid_node_count(m_handle);
+}
+
+uint32_t FactoryBridge::getLogisticsCount() const
+{
+	if (!m_handle)
+		return 0;
+	return factory_logistics_count(m_handle);
+}
+
+// === API machines (phase 5) =================================================
+
+bool FactoryBridge::setMachineRecipe(v3s16 pos, uint16_t recipe_id)
+{
+	if (!m_handle)
+		return false;
+	return factory_set_recipe(m_handle, pos.X, pos.Y, pos.Z, recipe_id);
+}
+
+bool FactoryBridge::machinePutInput(v3s16 pos, uint16_t item_id,
+		uint16_t count, uint8_t slot)
+{
+	if (!m_handle)
+		return false;
+	return factory_machine_put_input(m_handle, pos.X, pos.Y, pos.Z,
+			item_id, count, slot);
+}
+
+SimItemStackPod FactoryBridge::machineTakeOutput(v3s16 pos, uint16_t count)
+{
+	SimItemStackPod result = {0, 0};
+	if (!m_handle)
+		return result;
+	return factory_machine_take_output(m_handle, pos.X, pos.Y, pos.Z, count);
+}
+
+double FactoryBridge::benchmarkMachines(uint32_t count, uint32_t ticks)
+{
+	return factory_benchmark_machines(count, ticks);
+}
+
+double FactoryBridge::benchmarkBelts(uint32_t count, uint32_t ticks)
+{
+	return factory_benchmark_belts(count, ticks);
+}
+
+double FactoryBridge::benchmarkPower(uint32_t count)
+{
+	return factory_benchmark_power(count);
+}
+
+double FactoryBridge::benchmarkFluids(uint32_t count, uint32_t ticks)
+{
+	return factory_benchmark_fluids(count, ticks);
+}
+
+// === Phase 6 : contenu ======================================================
+
+void FactoryBridge::setTimeOfDay(float time_of_day)
+{
+	if (!m_handle)
+		return;
+	factory_set_time_of_day(m_handle, time_of_day);
+}
+
+void FactoryBridge::noteOreMined(uint16_t ore_item_id)
+{
+	if (!m_handle)
+		return;
+	factory_note_ore_mined(m_handle, ore_item_id);
+}
+
+void FactoryBridge::noteNodeBuilt(const std::string &node_name)
+{
+	if (!m_handle)
+		return;
+	factory_note_node_built(m_handle, node_name.c_str());
+}
+
+std::vector<std::string> FactoryBridge::drainMilestoneMessages()
+{
+	std::vector<std::string> messages;
+	messages.swap(m_pending_milestone_messages);
+	return messages;
+}
+
+// === Phase 6 : minage défaut côté moteur ====================================
+
+bool digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger, v3s16 pos,
+		FactoryBridge *bridge)
+{
+	if (!env || !digger)
+		return false;
+
+	ServerMap &map = env->getServerMap();
+
+	// Le node est-il un node Factuanti ? (infos enregistrées depuis Rust)
+	MapNode node = map.getNode(pos);
+	const NodeDefManager *ndef = env->getGameDef()->getNodeDefManager();
+	const std::string name = ndef->get(node).name;
+	const NodeFactuantiInfo *info = getNodeFactuantiInfo(name);
+	if (!info)
+		return false; // node non-Factuanti : comportement inchangé
+
+	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
+
+	// Retire le node (dispatch MEET_REMOVENODE → nettoyage simulation
+	// Rust : machines/belts/logistics/power/fluides).
+	//
+	// Phase 6b : les gisements dropent la variante brute correspondant à
+	// leur pureté (meta ore_purity), initialisée de façon déterministe si
+	// absente. La meta est lue AVANT le retrait puis retirée avec le node
+	// (un node posé plus tard à cette position repartira d'un gisement
+	// neuf).
+	std::string drop_name;
+	const bool is_ore = isOreNodeName(name);
+	if (is_ore) {
+		ensureOreMetadata(map, pos, name, itemdef);
+		NodeMetadata *ore_meta = map.getNodeMetadata(pos);
+		const u8 purity = (ore_meta && ore_meta->contains("ore_purity")) ?
+				(u8)metaGetInt(*ore_meta, "ore_purity") : 50;
+		drop_name = oreNameToRawItemName(name, purity);
+	}
+
+	map.removeNodeWithEvent(pos);
+
+	if (is_ore)
+		map.removeNodeMetadata(pos);
+
+	// Drop donné directement au joueur (les entités d'items monde
+	// viendraient plus tard ; inventaire plein : avertissement).
+	if (drop_name.empty() && info->drop_item_id == -1) {
+		drop_name = name; // le node lui-même (item du node)
+	} else if (drop_name.empty() && info->drop_item_id > 0 && bridge) {
+		drop_name = bridge->itemIdToName(info->drop_item_id);
+	}
+
+	if (!drop_name.empty() && itemdef->isKnown(drop_name)) {
+		const ItemStack drop_stack(drop_name, 1, 0, itemdef);
+		Inventory *inv = digger->getInventory();
+		if (inv) {
+			const ItemStack leftover = inv->addItem("main", drop_stack);
+			if (!leftover.empty()) {
+				warningstream << "Factuanti: inventory full while digging "
+						<< name << " — " << leftover.count << " "
+						<< drop_name << " lost" << std::endl;
+			}
+		}
+		// Jalon DiscoverOre (minerai miné) — l'item de BASE du gisement
+		// (info->drop_item_id), pas la variante brute : tous les grades de
+		// pureté déclenchent le même jalon.
+		if (info->drop_item_id > 0 && bridge)
+			bridge->noteOreMined(info->drop_item_id);
+	} else if (!drop_name.empty()) {
+		warningstream << "Factuanti: dig drop '" << drop_name
+				<< "' is not a known item" << std::endl;
+	}
+
+	return true;
+}
+
+// === Phase 5 : formspecs UI =================================================
+
+std::string FactoryBridge::getNodeFormspec(v3s16 pos,
+		const std::string &node_name) const
+{
+	if (!m_handle)
+		return "";
+	const char *fs = factory_get_node_formspec(m_handle, pos.X, pos.Y,
+			pos.Z, node_name.c_str());
+	return fs ? std::string(fs) : std::string();
+}
+
+bool FactoryBridge::submitFormspecFields(v3s16 pos,
+		const std::string &fields) const
+{
+	if (!m_handle)
+		return false;
+	return factory_handle_formspec_submit(m_handle, pos.X, pos.Y, pos.Z,
+			fields.c_str());
+}
+
+bool FactoryBridge::syncMachineInventories(v3s16 pos,
+		const SimItemStackPod *input, uint32_t n_in,
+		const SimItemStackPod *output, uint32_t n_out) const
+{
+	if (!m_handle)
+		return false;
+	return factory_sync_machine_inventories(m_handle, pos.X, pos.Y, pos.Z,
+			input, n_in, output, n_out);
+}
+
+} // namespace factuanti

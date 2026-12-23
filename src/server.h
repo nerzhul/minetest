@@ -18,6 +18,9 @@
 #include "threading/ordered_mutex.h"
 #include "translation.h"
 #include "sound_spec.h"
+#ifdef BUILD_FACTUANTI_RUST
+#include "factuanti/factory_bridge.h"
+#endif
 #include <atomic>
 #include <csignal>
 #include <string>
@@ -722,6 +725,16 @@ private:
 
 	// Emerge manager
 	std::unique_ptr<EmergeManager> m_emerge;
+
+#ifdef BUILD_FACTUANTI_RUST
+	// Factuanti: bridge vers le core de simulation Rust.
+	// Créé dans Server::init(), tické dans Server::AsyncRunStep().
+	std::unique_ptr<factuanti::FactoryBridge> m_factory_bridge;
+
+	// Factuanti: compteur de rafraîchissement des formspecs ouverts
+	// (~2 Hz à 20 TPS — un refresh par 10 steps).
+	u32 m_factory_formspec_counter = 0;
+#endif
 
 	// Item definition manager
 	IWritableItemDefManager *m_itemdef;

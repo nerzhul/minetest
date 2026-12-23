@@ -1,0 +1,466 @@
+#pragma once
+
+// Bridge C++ vers le core de simulation Rust (phase 2 : machines).
+//
+// Les structs POD miroitent factory_rust/src/sim/{delta,machine}.rs
+// (#[repr(C)]). Ordre et types des champs DOIVENT rester synchronisés —
+// voir les static_assert de taille dans src/test/test_factuanti.cpp.
+
+#include "irr_v3d.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// Déclarations FFI — phase 2, écrites à la main (cbindgen plus tard).
+extern "C" {
+
+struct FactoryHandle;
+
+// --- Phase 0 : cycle de vie ---
+FactoryHandle *factory_init();
+void factory_destroy(FactoryHandle *handle);
+const char *factory_version_string();
+
+// --- Phase 2 : simulation ---
+
+/// Type de machine (miroir de sim::machine::MachineType).
+/// Les valeurs >= 4 sont additives (phase 6).
+enum MachineTypePod : std::int32_t {
+	MTP_MINER = 0,
+	MTP_FURNACE = 1,
+	MTP_ASSEMBLER = 2,
+	MTP_GENERATOR = 3,
+	MTP_ELECTRIC_FURNACE = 4,
+	MTP_MIXER = 5,
+	MTP_REFINERY = 6,
+	MTP_ENRICHIER = 7,
+	MTP_BOILER = 8,
+	MTP_PURIFIER = 9, // phase 6b: raw ore -> concentrate + gangue
+};
+
+/// État d'une machine (miroir de sim::machine::MachineState).
+enum MachineStatePod : std::int32_t {
+	MSP_IDLE = 0,
+	MSP_RUNNING = 1,
+	MSP_NOINPUT = 2,
+	MSP_OUTPUTFULL = 3,
+	MSP_NOPOWER = 4,
+};
+
+/// Type de delta (miroir de sim::delta::DeltaType).
+enum DeltaTypePod : std::int32_t {
+	DTP_MACHINE_STATE_CHANGE = 0,
+	DTP_MACHINE_PROGRESS = 1,
+	DTP_CYCLE_COMPLETE = 2,
+	DTP_NODE_CHANGE = 3,
+	DTP_INVENTORY_PUT = 4,
+	DTP_INVENTORY_TAKE = 5,
+	DTP_BELT_VISUAL_UPDATE = 6,
+	DTP_FLUID_STATE_CHANGE = 7,
+	DTP_TURBINE_POWER_OUTPUT = 8,
+	DTP_MILESTONE_REACHED = 9,
+};
+
+struct BlockPosPod {
+	int16_t x;
+	int16_t y;
+	int16_t z;
+};
+
+// Payloads (miroir de sim::delta.rs). NOTE C++ : seul le champ actif selon
+// delta_type doit être lu — lire un autre champ de l'union est de l'UB.
+
+struct StateChangePayloadPod {
+	MachineStatePod new_state;
+};
+
+struct ProgressPayloadPod {
+	uint32_t new_progress;
+};
+
+struct CyclePayloadPod {
+	// Phase 6b: bounded 2 inputs / 2 outputs (mirror of
+	// sim::delta::CyclePayload) — purification produces concentrate and
+	// gangue in the same cycle. item/count 0 = unused slot.
+	uint16_t input_item_0;
+	uint16_t input_count_0;
+	uint16_t input_item_1;
+	uint16_t input_count_1;
+	uint16_t output_item_0;
+	uint16_t output_count_0;
+	uint16_t output_item_1;
+	uint16_t output_count_1;
+};
+
+struct NodeChangePayloadPod {
+	// Valide pendant l'appel FFI seulement — le C++ doit copier.
+	const char *new_node_name;
+};
+
+struct InventoryPayloadPod {
+	uint16_t item_id;
+	uint16_t count;
+	uint8_t inventory_type; // 0 = input, 1 = output
+	uint8_t slot;
+};
+
+struct BeltVisualPayloadPod {
+	uint8_t item_count;   // 0-4
+	uint16_t first_item_id; // pour la texture (phase 4)
+};
+
+// --- Phase 4b : fluides ---
+
+struct FluidStatePayloadPod {
+	uint8_t fluid_type;   // 0=None, 1=Water, 2=Steam, 3=CrudeOil, 4=Fuel
+	uint8_t fill_percent; // 0-100
+};
+
+struct TurbinePowerPayloadPod {
+	uint32_t eu_produced;
+};
+
+// Phase 6 : jalon de progression atteint.
+struct MilestonePayloadPod {
+	uint8_t milestone_id;
+	// Valide pendant l'appel FFI seulement — le C++ DOIT copier.
+	const char *message;
+};
+
+union DeltaPayloadPod {
+	StateChangePayloadPod state_change;
+	ProgressPayloadPod progress;
+	CyclePayloadPod cycle;
+	NodeChangePayloadPod node_change;
+	InventoryPayloadPod inventory;
+	BeltVisualPayloadPod belt_visual;
+	FluidStatePayloadPod fluid_state;
+	TurbinePowerPayloadPod turbine_power;
+	MilestonePayloadPod milestone;
+};
+
+struct SimDeltaPod {
+	DeltaTypePod delta_type;
+	BlockPosPod pos;
+	DeltaPayloadPod payload;
+};
+
+/// Stack d'items (miroir de sim::machine::ItemStack).
+struct SimItemStackPod {
+	uint16_t item_id;
+	uint16_t count;
+};
+
+bool factory_request_tick(FactoryHandle *handle, float dtime);
+uint32_t factory_poll_deltas(FactoryHandle *handle, SimDeltaPod *buffer,
+		uint32_t capacity);
+bool factory_add_machine(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint8_t machine_type);
+void factory_remove_machine(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z);
+bool factory_set_recipe(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint16_t recipe_id);
+bool factory_machine_put_input(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint16_t item_id, uint16_t count, uint8_t slot);
+SimItemStackPod factory_machine_take_output(FactoryHandle *handle,
+		int16_t x, int16_t y, int16_t z, uint16_t count);
+uint32_t factory_machine_count(FactoryHandle *handle);
+void factory_tick_blocking(FactoryHandle *handle);
+double factory_benchmark_machines(uint32_t count, uint32_t ticks);
+
+// --- Phase 3 : belts ---
+bool factory_add_belt(FactoryHandle *handle, int16_t x, int16_t y, int16_t z,
+		uint8_t direction, uint8_t speed);
+bool factory_remove_belt(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z);
+uint32_t factory_belt_count(FactoryHandle *handle);
+double factory_benchmark_belts(uint32_t count, uint32_t ticks);
+
+// --- Phase 4 : réseau électrique ---
+// node_type : 0=Pole, 1=Generator, 2=Consumer, 3=Storage,
+// 4=DynamicGenerator (solaire — production recalculée chaque tick, phase 6).
+// Les machines/générateurs sont couplés au power grid par Rust
+// (factory_add_machine) — factory_add_power_node sert aux poteaux,
+// batteries et panneaux solaires posés par le joueur.
+bool factory_add_power_node(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint8_t node_type, uint32_t production, uint32_t demand,
+		uint8_t priority, uint32_t capacity);
+bool factory_remove_power_node(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z);
+uint32_t factory_power_network_count(FactoryHandle *handle);
+uint32_t factory_power_node_count(FactoryHandle *handle);
+double factory_benchmark_power(uint32_t count);
+
+// --- Phase 4b : fluides ---
+// node_type : 0=Pipe, 1=Pump, 2=Tank, 3=Boiler, 4=Turbine, 5=Refinery.
+bool factory_add_fluid_node(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint8_t node_type);
+bool factory_remove_fluid_node(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z);
+uint32_t factory_fluid_network_count(FactoryHandle *handle);
+uint32_t factory_fluid_node_count(FactoryHandle *handle);
+double factory_benchmark_fluids(uint32_t count, uint32_t ticks);
+
+// --- Phase 5 : formspecs UI ---
+// Génère le formspec du node (x,y,z). Retourne null si le node n'a pas
+// de formspec. La string retournée est valide jusqu'au prochain appel de
+// cette fonction sur le même thread — le C++ DOIT la copier immédiatement.
+const char *factory_get_node_formspec(FactoryHandle *handle, int16_t x,
+		int16_t y, int16_t z, const char *node_name);
+// Traite une soumission de formspec : `fields` = lignes "key=value"
+// séparées par '\n' (le C++ sérialise le StringMap du packet).
+bool factory_handle_formspec_submit(FactoryHandle *handle, int16_t x,
+		int16_t y, int16_t z, const char *fields);
+// Synchronise les inventaires d'une machine depuis la vue C++ (buffers
+// SimItemStackPod ; item_id=0 → slot vide).
+bool factory_sync_machine_inventories(FactoryHandle *handle, int16_t x,
+		int16_t y, int16_t z, const SimItemStackPod *input, uint32_t n_in,
+		const SimItemStackPod *output, uint32_t n_out);
+
+// --- Phase 5b : nodes logistiques (trieurs, groupeurs, répartiteurs) ---
+// logistics_type : 0=Sorter, 1=Merger, 2=Splitter. param2 : facedir du
+// node (face AVANT = sortie principale ; trieur/répartiteur : sorties
+// [avant, gauche, droite]).
+bool factory_add_logistics(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint8_t logistics_type, uint8_t param2);
+bool factory_remove_logistics(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z);
+uint32_t factory_logistics_count(FactoryHandle *handle);
+// mode : 0=PassAll, 1=BlockList, 2=AllowList, 3=SortByType.
+bool factory_set_sorter_filter(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint8_t mode, const uint16_t *item_ids, uint8_t item_count);
+bool factory_set_sorter_mapping(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint16_t item_id, uint8_t output_idx);
+// mode : 0=RoundRobin, 1=Priority ; priorities : 4 octets (0 = haute).
+bool factory_set_splitter_config(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint8_t mode, const uint8_t *priorities);
+double factory_benchmark_logistics(uint32_t count, uint32_t ticks);
+
+// --- Phase 6 : contenu ---
+// (factory_add_power_node est déclaré plus haut — node_type 4 =
+//  DynamicGenerator, solaire.)
+// Heure du jour (0.0-1.0) — appelée à chaque step avant request_tick.
+void factory_set_time_of_day(FactoryHandle *handle, float time_of_day);
+// Jalon DiscoverOre : un minerai a été miné.
+void factory_note_ore_mined(FactoryHandle *handle, uint16_t ore_item_id);
+// Jalon BuildMachine : un node factory a été posé.
+void factory_note_node_built(FactoryHandle *handle, const char *node_name);
+
+// --- Phase 6b : gisements de ressources ---
+// Définit la cible d'une foreuse (gisement sous la machine). ore_item_id 0
+// = pas de gisement (la foreuse s'arrête). Retourne false si la machine
+// n'existe pas ou n'est pas un miner.
+bool factory_set_miner_target(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint16_t ore_item_id, uint32_t ore_remaining,
+		uint8_t ore_purity);
+
+// Registre d'items (mapping item_id ↔ nom).
+const char *factory_item_name(uint16_t item_id);
+uint32_t factory_item_count();
+
+} // extern "C"
+
+class ServerEnvironment;
+class PlayerSAO;
+
+namespace factuanti {
+
+/// Détermine le type de machine (MTP_*) à partir du nom du node.
+/// Retourne 255 si le nom ne correspond à aucune machine connue.
+uint8_t machineTypeFromNodeName(const std::string &name);
+
+class FactoryBridge {
+public:
+	FactoryBridge();
+	~FactoryBridge();
+
+	// Non-copyable
+	FactoryBridge(const FactoryBridge &) = delete;
+	FactoryBridge &operator=(const FactoryBridge &) = delete;
+
+	bool isInitialized() const { return m_handle != nullptr; }
+
+	std::string getRustVersion() const;
+
+	/// Demande un tick asynchrone à la simulation Rust. Non bloquant :
+	/// retourne immédiatement (false si un tick est déjà en cours).
+	void requestTick(float dtime);
+
+	/// Drainne les deltas Rust et les applique sur la map/inventaires C++.
+	/// Doit être appelé avec l'environnement verrouillé (EnvAutoLock).
+	void pollAndApplyDeltas(ServerEnvironment *env);
+
+	/// Machine posée (hook onMapEditEvent MEET_ADDNODE).
+	void onMachinePlaced(v3s16 pos, uint8_t machine_type);
+
+	/// Machine retirée (hook onMapEditEvent MEET_REMOVENODE).
+	void onMachineRemoved(v3s16 pos);
+
+	/// (Re)cible la foreuse posée en `pos` : lit le node en dessous, initialise
+	/// la meta du gisement si besoin et transmet la variante brute + la
+	/// pureté au core Rust. Appelez après onMachinePlaced pour un miner.
+	/// Doit être appelé avec l'environnement verrouillé.
+	void updateMinerTarget(ServerEnvironment *env, v3s16 pos);
+
+	/// Node de gisement retiré (hook onMapEditEvent MEET_REMOVENODE) : si une
+	/// foreuse est posée au-dessus, sa cible est effacée (elle s'arrête).
+	/// Doit être appelé avec l'environnement verrouillé.
+	void onOreRemoved(ServerEnvironment *env, v3s16 ore_pos);
+
+	/// Belt posé (hook onMapEditEvent MEET_ADDNODE). `direction` : param2
+	/// du node (CPT2_FACEDIR). `speed` : vitesse belt (belt_mk1 = 8).
+	void onBeltPlaced(v3s16 pos, uint8_t direction, uint8_t speed);
+
+	/// Belt retiré (hook onMapEditEvent MEET_REMOVENODE).
+	void onBeltRemoved(v3s16 pos);
+
+	/// Poteau/batterie/panneau solaire posé (hook onMapEditEvent —
+	/// groupe factory_power, hors machines/générateurs couplés par Rust
+	/// via add_machine).
+	/// `node_type` : 0=Pole, 1=Generator, 3=Storage, 4=DynamicGenerator.
+	void onPowerNodePlaced(v3s16 pos, uint8_t node_type, uint32_t production,
+			uint32_t demand, uint8_t priority, uint32_t capacity);
+
+	/// Node électrique retiré (hook onMapEditEvent MEET_REMOVENODE).
+	void onPowerNodeRemoved(v3s16 pos);
+
+	/// Node de fluide posé (hook onMapEditEvent — groupe factory_fluid).
+	/// `node_type` : 0=Pipe, 1=Pump, 2=Tank, 3=Boiler, 4=Turbine, 5=Refinery.
+	void onFluidNodePlaced(v3s16 pos, uint8_t node_type);
+
+	/// Node de fluide retiré (hook onMapEditEvent MEET_REMOVENODE).
+	void onFluidNodeRemoved(v3s16 pos);
+
+	/// Node logistique posé (hook onMapEditEvent — groupe factory_logistics).
+	/// `logistics_type` : 0=Sorter, 1=Merger, 2=Splitter. `param2` : facedir.
+	void onLogisticsPlaced(v3s16 pos, uint8_t logistics_type, uint8_t param2);
+
+	/// Node logistique retiré (hook onMapEditEvent MEET_REMOVENODE).
+	void onLogisticsRemoved(v3s16 pos);
+
+	/// true pendant l'application de deltas — les hooks onMapEditEvent
+	/// doivent l'ignorer pour éviter la ré-entrance.
+	bool isApplyingDeltas() const { return m_applying_deltas; }
+
+	uint32_t getMachineCount() const;
+
+	uint32_t getBeltCount() const;
+
+	uint32_t getPowerNetworkCount() const;
+
+	uint32_t getPowerNodeCount() const;
+
+	uint32_t getFluidNetworkCount() const;
+
+	uint32_t getFluidNodeCount() const;
+
+	uint32_t getLogisticsCount() const;
+
+	// === Phase 6 : contenu ==================================================
+
+	/// Heure du jour (0.0-1.0) — appelée à chaque step avant requestTick.
+	void setTimeOfDay(float time_of_day);
+
+	/// Jalon DiscoverOre : un minerai a été miné (drop collecté).
+	void noteOreMined(uint16_t ore_item_id);
+
+	/// Jalon BuildMachine : un node factory a été posé.
+	void noteNodeBuilt(const std::string &node_name);
+
+	/// Messages de jalons en attente de diffusion (remplis pendant
+	/// pollAndApplyDeltas, vidés par le Server qui les diffuse en chat).
+	std::vector<std::string> drainMilestoneMessages();
+
+	// === Phase 5 : formspecs UI ============================================
+
+	/// Génère le formspec du node (FFI factory_get_node_formspec).
+	/// string vide = pas de formspec pour ce node.
+	std::string getNodeFormspec(v3s16 pos, const std::string &node_name) const;
+
+	/// Soumet des champs de formspec (lignes "key=value\n").
+	bool submitFormspecFields(v3s16 pos, const std::string &fields) const;
+
+	/// Synchronise les inventaires d'une machine depuis des buffers C++.
+	bool syncMachineInventories(v3s16 pos, const SimItemStackPod *input,
+			uint32_t n_in, const SimItemStackPod *output,
+			uint32_t n_out) const;
+
+	/// Un formspec factory ouvert (suivi pour le rafraîchissement périodique).
+	struct OpenFormspec {
+		uint16_t peer_id; // session_t
+		v3s16 pos;
+		std::string last_formspec;
+	};
+
+	/// Liste mutable des formspecs ouverts — gérée par les fonctions
+	/// formspec_bridge (track/untrack/refresh).
+	std::vector<OpenFormspec> &openFormspecs() { return m_open_formspecs; }
+	const std::vector<OpenFormspec> &openFormspecs() const { return m_open_formspecs; }
+
+	// --- API machines (phase 5 : formspecs) ---
+	bool setMachineRecipe(v3s16 pos, uint16_t recipe_id);
+	bool machinePutInput(v3s16 pos, uint16_t item_id, uint16_t count,
+			uint8_t slot);
+	SimItemStackPod machineTakeOutput(v3s16 pos, uint16_t count);
+
+	// --- Mapping items ---
+	/// Nom C++ d'un item Rust par son ID ("" si inconnu).
+	std::string itemIdToName(uint16_t item_id) const;
+	/// ID Rust d'un item C++ par son nom (0 si inconnu).
+	uint16_t itemNameToId(const std::string &name) const;
+
+	/// Benchmark standalone : durée moyenne par tick (secondes), -1.0 en
+	/// cas d'erreur. Usage : outils de dev uniquement.
+	static double benchmarkMachines(uint32_t count, uint32_t ticks);
+
+	static double benchmarkBelts(uint32_t count, uint32_t ticks);
+
+	static double benchmarkPower(uint32_t count);
+
+	static double benchmarkFluids(uint32_t count, uint32_t ticks);
+
+private:
+	FactoryHandle *m_handle = nullptr;
+
+	// Arène fixe pour les deltas (resize impossible : SimDelta n'a pas de
+	// Default). Rust remplit les `capacity` premières entrées.
+	std::unique_ptr<SimDeltaPod[]> m_delta_buffer;
+	uint32_t m_delta_buffer_capacity = 4096;
+
+	bool m_applying_deltas = false;
+
+	std::unordered_map<uint16_t, std::string> m_item_id_to_name;
+	std::unordered_map<std::string, uint16_t> m_item_name_to_id;
+
+	/// Formspecs factory ouverts (phase 5) — gérés par formspec_bridge.
+	std::vector<OpenFormspec> m_open_formspecs;
+
+	/// Messages de jalons en attente (phase 6) — diffusés en chat par le
+	/// Server après pollAndApplyDeltas.
+	std::vector<std::string> m_pending_milestone_messages;
+
+	void buildItemMaps();
+	void applyDelta(const SimDeltaPod &delta, ServerEnvironment *env);
+	void applyCycleComplete(const SimDeltaPod &delta, ServerEnvironment *env);
+	void applyInventory(const SimDeltaPod &delta, ServerEnvironment *env);
+	void applyMinerOreDepletion(ServerEnvironment *env, v3s16 machine_pos);
+};
+
+/// Minage défaut côté moteur pour un node Factuanti (phase 6) : les nodes
+/// enregistrés depuis Rust n'ont pas de callback Lua on_dig — sans ceci,
+/// les miner un node ne retirait rien. Retire le node (événement
+/// MEET_REMOVENODE → nettoyage simulation) et donne le drop au joueur
+/// (drop_item_id du node : -1 = le node lui-même, >0 = item de
+/// simulation, 0 = rien). Notifie aussi le jalon DiscoverOre.
+///
+/// Retourne false si le node n'est pas un node Factuanti (comportement
+/// inchangé — nada à faire).
+///
+/// Doit être appelé avec l'environnement verrouillé.
+bool digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger, v3s16 pos,
+		FactoryBridge *bridge);
+
+} // namespace factuanti

@@ -1,0 +1,1063 @@
+// Node and item definitions for the factuanti game.
+//
+// Strings are stored in a thread-local to guarantee their lifetime for the
+// whole registration FFI call: the C++ copies the data during the callbacks,
+// and the pointers stay alive until the next call to
+// get_node_definitions()/get_item_definitions().
+
+use crate::types::*;
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::os::raw::c_char;
+use std::sync::OnceLock;
+
+thread_local! {
+    static STRING_STORAGE: std::cell::RefCell<Vec<CString>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+fn store_string(s: &str) -> *const c_char {
+    STRING_STORAGE.with(|storage| {
+        let mut s_ref = storage.borrow_mut();
+        s_ref.push(CString::new(s).expect("node string contains a NUL byte"));
+        s_ref.last().unwrap().as_ptr()
+    })
+}
+
+fn tile(texture: &str) -> TileDefPod {
+    TileDefPod {
+        texture: store_string(texture),
+        animation_frames: 1,
+        animation_length: 0.0,
+    }
+}
+
+#[allow(dead_code)]
+fn empty_tile() -> TileDefPod {
+    TileDefPod {
+        texture: std::ptr::null(),
+        animation_frames: 1,
+        animation_length: 0.0,
+    }
+}
+
+/// Returns all the game's node definitions.
+///
+/// The pointers in the returned structs are valid until the next call to
+/// this function (thread-local storage).
+pub fn get_node_definitions() -> Vec<NodeDefPod> {
+    vec![
+        // Machines
+        NodeDefPod {
+            name: store_string("factuanti:miner_mk1"),
+            description: store_string("Miner MK1"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [
+                tile("factuanti_miner_top.png"),    // +Y (dessus)
+                tile("factuanti_miner_bottom.png"), // -Y (dessous)
+                tile("factuanti_miner_side.png"),   // +X
+                tile("factuanti_miner_side.png"),   // -X
+                tile("factuanti_miner_side.png"),   // +Z
+                tile("factuanti_miner_side.png"),   // -Z
+            ],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 1,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 0,
+            inventory_output_size: 4,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:furnace_mk1"),
+            description: store_string("Furnace MK1"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [
+                tile("factuanti_furnace_top.png"),
+                tile("factuanti_furnace_bottom.png"),
+                tile("factuanti_furnace_side.png"),
+                tile("factuanti_furnace_side.png"),
+                tile("factuanti_furnace_front.png"),
+                tile("factuanti_furnace_side.png"),
+            ],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 1,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 2,
+            inventory_output_size: 2,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:assembler_mk1"),
+            description: store_string("Assembler MK1"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [
+                tile("factuanti_assembler_top.png"),
+                tile("factuanti_assembler_bottom.png"),
+                tile("factuanti_assembler_side.png"),
+                tile("factuanti_assembler_side.png"),
+                tile("factuanti_assembler_side.png"),
+                tile("factuanti_assembler_side.png"),
+            ],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 1,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 4,
+            inventory_output_size: 2,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        // Belts
+        NodeDefPod {
+            name: store_string("factuanti:belt_mk1"),
+            description: store_string("Conveyor Belt MK1"),
+            drawtype: NodeDrawType::Nodebox,
+            tiles: [
+                tile("factuanti_belt.png"),
+                tile("factuanti_belt.png"),
+                tile("factuanti_belt.png"),
+                tile("factuanti_belt.png"),
+                tile("factuanti_belt.png"),
+                tile("factuanti_belt.png"),
+            ],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 1,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+        },
+        // Electricity
+        NodeDefPod {
+            name: store_string("factuanti:power_pole"),
+            description: store_string("Power Pole"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [
+                tile("factuanti_pole_top.png"),
+                tile("factuanti_pole_bottom.png"),
+                tile("factuanti_pole_side.png"),
+                tile("factuanti_pole_side.png"),
+                tile("factuanti_pole_side.png"),
+                tile("factuanti_pole_side.png"),
+            ],
+            is_ground_content: false,
+            walkable: false,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 1,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:generator_coal"),
+            description: store_string("Coal Generator"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [
+                tile("factuanti_gen_top.png"),
+                tile("factuanti_gen_bottom.png"),
+                tile("factuanti_gen_side.png"),
+                tile("factuanti_gen_side.png"),
+                tile("factuanti_gen_front.png"),
+                tile("factuanti_gen_side.png"),
+            ],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 1,
+            group_factory_belt: 0,
+            group_factory_power: 1,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 1,
+            inventory_output_size: 0,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        // Storage
+        NodeDefPod {
+            name: store_string("factuanti:chest"),
+            description: store_string("Factory Chest"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [
+                tile("factuanti_chest_top.png"),
+                tile("factuanti_chest_top.png"),
+                tile("factuanti_chest_side.png"),
+                tile("factuanti_chest_side.png"),
+                tile("factuanti_chest_front.png"),
+                tile("factuanti_chest_side.png"),
+            ],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 8,
+            inventory_output_size: 8,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        // Natural resource
+        NodeDefPod {
+            name: store_string("factuanti:ore_iron"),
+            description: store_string("Iron Ore"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [
+                tile("factuanti_ore_iron.png"),
+                tile("factuanti_ore_iron.png"),
+                tile("factuanti_ore_iron.png"),
+                tile("factuanti_ore_iron.png"),
+                tile("factuanti_ore_iron.png"),
+                tile("factuanti_ore_iron.png"),
+            ],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 10,
+        },
+        // Minimal terrain (for mapgen — phases 0-3)
+        //
+        // The mapgen consumes the "mapgen_*" aliases (see
+        // registerContentAliases on the C++ side). These nodes are basic
+        // placeholders; full terrain content comes in phase 6.
+        NodeDefPod {
+            name: store_string("factuanti:stone"),
+            description: store_string("Stone"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_stone.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:dirt"),
+            description: store_string("Dirt"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_dirt.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 0,
+            group_crumbly: 3,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:dirt_with_grass"),
+            description: store_string("Dirt with Grass"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_dirt_with_grass.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 0,
+            group_crumbly: 2,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:sand"),
+            description: store_string("Sand"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_sand.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 0,
+            group_crumbly: 2,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+        },
+        // Water: static placeholder (liquid drawtype, no fluid simulation
+        // in phases 0-3 — liquid_type stays LIQUID_NONE on the C++ side).
+        NodeDefPod {
+            name: store_string("factuanti:water_source"),
+            description: store_string("Water"),
+            drawtype: NodeDrawType::Liquid,
+            tiles: [tile("factuanti_water.png"); 6],
+            is_ground_content: false,
+            walkable: false,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 0,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 0,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:river_water_source"),
+            description: store_string("River Water"),
+            drawtype: NodeDrawType::Liquid,
+            tiles: [tile("factuanti_river_water.png"); 6],
+            is_ground_content: false,
+            walkable: false,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 0,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 0,
+        },
+        // Fluids (phase 4b)
+        //
+        // NOTE: contrary to the plan, pump and turbine do NOT carry
+        // factory_machine/factory_power in phase 4b — their behaviour lives
+        // entirely in FluidGridManager, and the pump->EU / turbine->EU
+        // wiring is a phase 6 TODO (acknowledged by the plan's pitfalls).
+        NodeDefPod {
+            name: store_string("factuanti:pipe"),
+            description: store_string("Pipe"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_pipe.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 1,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:pump"),
+            description: store_string("Water Pump"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [
+                tile("factuanti_pump_top.png"),
+                tile("factuanti_pump_bottom.png"),
+                tile("factuanti_pump_side.png"),
+                tile("factuanti_pump_side.png"),
+                tile("factuanti_pump_side.png"),
+                tile("factuanti_pump_side.png"),
+            ],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 1,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:tank"),
+            description: store_string("Fluid Tank"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_tank.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 1,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: true, // level gauge (phase 5)
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:boiler"),
+            description: store_string("Steam Boiler"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [
+                tile("factuanti_boiler_top.png"),
+                tile("factuanti_boiler_bottom.png"),
+                tile("factuanti_boiler_side.png"),
+                tile("factuanti_boiler_side.png"),
+                tile("factuanti_boiler_front.png"),
+                tile("factuanti_boiler_side.png"),
+            ],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 1,
+            group_factory_logistics: 0,
+            has_inventory: true, // coal (consumption wired in phase 6)
+            inventory_input_size: 2,
+            inventory_output_size: 0,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:steam_turbine"),
+            description: store_string("Steam Turbine"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [
+                tile("factuanti_turbine_top.png"),
+                tile("factuanti_turbine_bottom.png"),
+                tile("factuanti_turbine_side.png"),
+                tile("factuanti_turbine_side.png"),
+                tile("factuanti_turbine_side.png"),
+                tile("factuanti_turbine_side.png"),
+            ],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 1,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        // Advanced logistics (phase 5b)
+        //
+        // Direction: param2 (CPT2_FACEDIR) = front face (main output).
+        // Items ENTER from any side (belts pointing at the node or machine
+        // ejection) — documented permissive model (the plan limited inputs
+        // to the back; see the implementation notes in sim/logistics.rs).
+        // Sorter/splitter outputs: [front, left, right].
+        NodeDefPod {
+            name: store_string("factuanti:sorter"),
+            description: store_string("Item Sorter"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_sorter.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 1,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: true, // filter configuration (phase 5b)
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:merger"),
+            description: store_string("Belt Merger"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_merger.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 1,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false, // no configuration
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:splitter"),
+            description: store_string("Belt Splitter"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_splitter.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 1,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: true, // priority configuration (phase 5b)
+            drop_item_id: -1,
+        },
+        // Resource deposits (phase 6)
+        //
+        // is_ground_content=true: generated by the mapgen (phase 6b).
+        // drop_item_id: the ore item (content/items.rs registry). Actual
+        // deposit generation + drill extraction are phase 6b — here:
+        // definitions + manual mining (drops).
+        NodeDefPod {
+            name: store_string("factuanti:ore_coal"),
+            description: store_string("Coal Deposit"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_ore_coal.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 2, // coal
+        },
+        NodeDefPod {
+            name: store_string("factuanti:ore_copper"),
+            description: store_string("Copper Deposit"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_ore_copper.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 11, // copper_ore
+        },
+        NodeDefPod {
+            name: store_string("factuanti:ore_limestone"),
+            description: store_string("Limestone Deposit"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_ore_limestone.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 12, // limestone
+        },
+        NodeDefPod {
+            name: store_string("factuanti:ore_silica"),
+            description: store_string("Silica Deposit"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_ore_silica.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 33, // silica
+        },
+        NodeDefPod {
+            name: store_string("factuanti:ore_silver"),
+            description: store_string("Silver Deposit"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_ore_silver.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 50, // silver_ore
+        },
+        NodeDefPod {
+            name: store_string("factuanti:ore_gold"),
+            description: store_string("Gold Deposit"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_ore_gold.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 70, // gold_ore
+        },
+        NodeDefPod {
+            name: store_string("factuanti:ore_uranium"),
+            description: store_string("Uranium Deposit"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_ore_uranium.png"); 6],
+            is_ground_content: true,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 80, // uranium_ore
+        },
+        // Phase 6 machines
+        NodeDefPod {
+            name: store_string("factuanti:electric_furnace"),
+            description: store_string("Electric Furnace"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_electric_furnace.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 1,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 2,
+            inventory_output_size: 2,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:mixer"),
+            description: store_string("Mixer"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_mixer.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 1,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 4,
+            inventory_output_size: 2,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:refinery"),
+            description: store_string("Refinery"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_refinery.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 1,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 2,
+            inventory_output_size: 2,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:enricher"),
+            description: store_string("Uranium Enricher"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_enricher.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 1,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 2,
+            inventory_output_size: 1,
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        // Phase 6b: raw ore purifier — separates the useful concentrate
+        // from crushed gangue (recipes: 4 raw -> concentrate + gangue).
+        // Unlocked at Tier 1, before the metal recipes. NOTE: placeholder
+        // texture (factuanti_mixer.png) — the dedicated texture comes with
+        // the art pack.
+        NodeDefPod {
+            name: store_string("factuanti:purifier_mk1"),
+            description: store_string("Ore Purifier"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_mixer.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 1,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 2,
+            inventory_output_size: 4, // concentrate + gangue (separate slots)
+            has_formspec: true,
+            drop_item_id: -1,
+        },
+        // Renewable energy (phase 6)
+        //
+        // solar_panel: dynamic generator (production = base x day/night
+        // cycle, FFI factory_set_time_of_day). wind_turbine: static
+        // generator 40 EU/tick (no weather system — implementation note).
+        // battery: storage (Storage node type of the power grid, capacity
+        // 10 000 EU, 100 EU/tick max).
+        NodeDefPod {
+            name: store_string("factuanti:solar_panel"),
+            description: store_string("Solar Panel"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_solar_panel.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 1,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:wind_turbine"),
+            description: store_string("Wind Turbine"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_wind_turbine.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 1,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+        },
+        NodeDefPod {
+            name: store_string("factuanti:battery"),
+            description: store_string("Battery"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_battery.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 1,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+        },
+    ]
+}
+
+/// Returns all the game's item definitions.
+///
+/// The numeric `item_id`s used by the simulation (Rust registry, see
+/// content/) correspond to the order below, starting at 1:
+/// 1 = iron_ore_item, 2 = iron_ingot, 3 = iron_plate, 4 = gear, 5 = coal.
+pub fn get_item_definitions() -> Vec<ItemDefPod> {
+    // Phase 6: built from the full registry (content/items.rs) — strings go
+    // through store_string (null-terminated CString, FFI contract: the C++
+    // copies during the callback).
+    let registry = crate::content::items::ItemRegistry::load();
+    let mut defs = Vec::with_capacity(registry.len());
+    for item in registry.all() {
+        defs.push(ItemDefPod {
+            name: store_string(item.name),
+            description: store_string(item.display_name),
+            inventory_image: store_string(item.texture),
+            stack_max: item.stack_max,
+            item_type: 0, // craft (node-backed items are skipped C++-side)
+        });
+    }
+    defs
+}
+// Factuanti info per node (phase 5: formspec generation)
+//
+// Owned copy of the useful NodeDefPod fields, indexed by name — formspec
+// generation (ui/formspec.rs) queries this info without depending on the
+// thread-local pointer storage.
+
+/// Factuanti info of a node (description + inventories + formspec).
+#[derive(Clone, Debug)]
+pub struct NodeFactuantiInfo {
+    pub description: String,
+    pub has_inventory: bool,
+    pub inventory_input_size: u32,
+    pub inventory_output_size: u32,
+    pub has_formspec: bool,
+}
+
+static NODE_INFO: OnceLock<HashMap<String, NodeFactuantiInfo>> = OnceLock::new();
+
+fn c_ptr_to_string(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY (documented FFI invariant): the NodeDefPod pointers target the
+    // thread-local storage, valid for the whole get_node_definitions() call
+    // — we copy immediately.
+    unsafe { std::ffi::CStr::from_ptr(p) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn node_info_map() -> &'static HashMap<String, NodeFactuantiInfo> {
+    NODE_INFO.get_or_init(|| {
+        let mut map = HashMap::new();
+        for def in get_node_definitions() {
+            let name = c_ptr_to_string(def.name);
+            map.insert(
+                name.clone(),
+                NodeFactuantiInfo {
+                    description: c_ptr_to_string(def.description),
+                    has_inventory: def.has_inventory,
+                    inventory_input_size: def.inventory_input_size,
+                    inventory_output_size: def.inventory_output_size,
+                    has_formspec: def.has_formspec,
+                },
+            );
+        }
+        map
+    })
+}
+
+/// Factuanti info of a node by its name (None if unknown).
+pub fn node_info(name: &str) -> Option<&'static NodeFactuantiInfo> {
+    node_info_map().get(name)
+}

@@ -1,0 +1,413 @@
+// Factory simulation machines.
+//
+// NOTE (deviation from the plan): the original plan ticked unmutated
+// snapshots ("acceptable to validate the delta pipeline"), which prevented
+// any persistent progress — cycles never completed. Here `tick(&mut self)`
+// actually mutates the machine and returns the deltas to publish.
+// Persistence of the mutated state across async ticks is handled by
+// FactorySim (result box + generation, see sim/mod.rs).
+
+use super::delta::SimDelta;
+use super::recipe::RecipeRegistry;
+use super::BlockPos;
+
+/// Machine type. Determines the tick behaviour.
+///
+/// Values >= 4 are additive (phase 6) — the FFI ABI (u8) stays stable for
+/// existing types.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MachineType {
+    Miner = 0,
+    Furnace = 1,
+    Assembler = 2,
+    Generator = 3,
+    // Phase 6 (additive)
+    ElectricFurnace = 4, // same logic as the furnace, recipes 2x faster
+    Mixer = 5,           // mixer (cement, concrete) — stub, recipes to wire
+    Refinery = 6,        // refinery (oil, silicon) — stub
+    Enricher = 7,        // uranium enricher — stub
+    Boiler = 8,          // boiler: heating driven by tick_fluids (coal burning)
+    // Phase 6b (additive)
+    Purifier = 9, // purifier: raw ore -> concentrate + gangue
+}
+
+/// Current machine state.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MachineState {
+    Idle = 0,
+    Running = 1,
+    NoInput = 2,
+    OutputFull = 3,
+    NoPower = 4,
+}
+
+/// A stack of items in a machine inventory.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemStack {
+    /// Item id (index in the Rust item registry). 0 = empty.
+    pub item_id: u16,
+    /// Amount.
+    pub count: u16,
+}
+
+impl ItemStack {
+    pub const EMPTY: ItemStack = ItemStack {
+        item_id: 0,
+        count: 0,
+    };
+
+    pub fn is_empty(&self) -> bool {
+        self.item_id == 0 || self.count == 0
+    }
+}
+
+/// A machine in the simulation.
+#[derive(Clone, Debug)]
+pub struct Machine {
+    pub pos: BlockPos,
+    pub machine_type: MachineType,
+    pub state: MachineState,
+
+    /// Progress of the current cycle (in ticks).
+    pub progress: u32,
+
+    /// Selected recipe id. u16::MAX = none.
+    pub recipe_id: u16,
+
+    /// Input inventory (max 4 slots).
+    pub input: [ItemStack; 4],
+
+    /// Output inventory (max 4 slots).
+    pub output: [ItemStack; 4],
+
+    /// Power draw per tick (0 when not connected to the grid).
+    pub power_draw: u32,
+
+    /// Is the machine powered? (updated by the power grid solver)
+    pub has_power: bool,
+
+    // Phase 6b: miner (drill) target.
+    //
+    // Set by the C++ when the drill is placed over a deposit (FFI
+    // factory_set_miner_target: the node below is a factuanti:ore_*).
+    // item 0 = no target (drill stopped). `ore_remaining` is decremented
+    // each mining cycle; at 0 the deposit is exhausted (the C++ replaced
+    // the node with stone).
+    /// Raw item produced per cycle (Rust registry), 0 = no target.
+    pub miner_target_item: u16,
+    /// Ore units left in the target deposit.
+    pub miner_ore_remaining: u32,
+    /// Target deposit purity (25/50/75/100 — informational).
+    pub miner_ore_purity: u8,
+}
+
+/// Maximum stack size (placeholder before the full item registry).
+pub const MAX_STACK_SIZE: u16 = 99;
+
+/// Ore mining cycle: 60 ticks (3 seconds at 20 TPS).
+pub const MINER_CYCLE_TICKS: u32 = 60;
+
+/// Purified coal id (boiler fuel — phase 6). Phase 6b extends the fuel
+/// table to the raw variants (fuel_heat below): raw coal stays acceptable
+/// with a yield proportional to its purity.
+pub const ITEM_COAL: u16 = 2;
+
+// Phase 6b: fuel table (boiler).
+//
+// Heat units (purified coal equivalent = 4) produced per item unit. A boil
+// consumes BOIL_FUEL_HEAT units. Impure raw coal is worth 1/4 of purified
+// coal — the yield is proportional to the purity of the deposit it came
+// from.
+pub const ITEM_RAW_COAL_IMPURE: u16 = 200;
+pub const ITEM_RAW_COAL_NORMAL: u16 = 201;
+pub const ITEM_RAW_COAL_RICH: u16 = 202;
+pub const ITEM_RAW_COAL_PURE: u16 = 203;
+
+/// Heat units per fuel item (0 = not a fuel).
+pub fn fuel_heat(item_id: u16) -> u32 {
+    match item_id {
+        ITEM_COAL => 4,            // purified coal (concentrate)
+        ITEM_RAW_COAL_PURE => 4,   // raw coal 100 %
+        ITEM_RAW_COAL_RICH => 3,   // raw coal 75 %
+        ITEM_RAW_COAL_NORMAL => 2, // raw coal 50 %
+        ITEM_RAW_COAL_IMPURE => 1, // raw coal 25 %
+        _ => 0,
+    }
+}
+
+/// Heat consumed by one boiler boil (1 purified-coal equivalent).
+pub const BOIL_FUEL_HEAT: u32 = 4;
+
+impl Machine {
+    pub fn new(pos: BlockPos, machine_type: MachineType) -> Self {
+        // Power draw per type (EU/tick) — phase 4, extended in phase 6
+        // (ratios from the plan's balancing table).
+        let power_draw = match machine_type {
+            MachineType::Miner => 30,
+            MachineType::Furnace => 50,
+            MachineType::Assembler => 40,
+            // Generators produce, they do not draw.
+            MachineType::Generator => 0,
+            MachineType::ElectricFurnace => 20,
+            MachineType::Mixer => 15,
+            MachineType::Refinery => 25,
+            MachineType::Enricher => 30,
+            // The boiler runs on steam/coal — no EU drawn.
+            MachineType::Boiler => 0,
+            // Phase 6b: purifier (crushing + washing of raw ore).
+            MachineType::Purifier => 25,
+        };
+
+        Machine {
+            pos,
+            machine_type,
+            state: MachineState::Idle,
+            progress: 0,
+            recipe_id: u16::MAX,
+            input: [ItemStack::EMPTY; 4],
+            output: [ItemStack::EMPTY; 4],
+            power_draw,
+            // Powering is decided by the power grid each tick
+            // (FactorySim::update_machine_power) — a machine without a
+            // power node (or in deficit) is unpowered.
+            has_power: false,
+            // Phase 6b: no ore target until the C++ places a drill over a
+            // deposit (factory_set_miner_target).
+            miner_target_item: 0,
+            miner_ore_remaining: 0,
+            miner_ore_purity: 0,
+        }
+    }
+
+    /// Advances the machine by one tick.
+    ///
+    /// Actually mutates the machine (progress, inventories) and returns the
+    /// deltas to publish on the C++ side.
+    pub fn tick(&mut self, recipes: &RecipeRegistry) -> Vec<SimDelta> {
+        let mut deltas = Vec::new();
+
+        // No power = no production (phase 4: power grid). Machines with
+        // power_draw == 0 (generators) are exempt.
+        if !self.has_power && self.power_draw > 0 {
+            self.set_state(MachineState::NoPower, &mut deltas);
+            return deltas;
+        }
+
+        match self.machine_type {
+            // All recipe machines share the transformation logic (input ->
+            // output, recipe timing): furnace, electric furnace (recipes 2x
+            // faster), assembler, mixer, refinery, enricher, purifier
+            // (phase 6b).
+            MachineType::Furnace
+            | MachineType::ElectricFurnace
+            | MachineType::Assembler
+            | MachineType::Mixer
+            | MachineType::Refinery
+            | MachineType::Enricher
+            | MachineType::Purifier => self.tick_process(recipes, &mut deltas),
+            MachineType::Miner => self.tick_miner(recipes, &mut deltas),
+            // Generator: static production via the power grid (no tick)
+            // Boiler: heating driven by tick_fluids (coal burning)
+            MachineType::Generator | MachineType::Boiler => {}
+        }
+
+        deltas
+    }
+
+    /// State transition with delta (no-op if already in that state).
+    fn set_state(&mut self, new_state: MachineState, deltas: &mut Vec<SimDelta>) {
+        if self.state != new_state {
+            self.state = new_state;
+            deltas.push(SimDelta::machine_state(self.pos, new_state));
+        }
+    }
+
+    /// First output slot that can receive `item` (existing non-full stack,
+    /// then empty slot), else None.
+    fn find_output_slot(&self, item: u16) -> Option<usize> {
+        for (i, stack) in self.output.iter().enumerate() {
+            if stack.item_id == item && stack.count < MAX_STACK_SIZE {
+                return Some(i);
+            }
+        }
+        self.output.iter().position(|s| s.is_empty())
+    }
+
+    /// Adds `count` of `item` to the output (slot found by
+    /// find_output_slot). Returns false if full.
+    fn produce_to_output(&mut self, item: u16, count: u16) -> bool {
+        let Some(idx) = self.find_output_slot(item) else {
+            return false;
+        };
+        let stack = &mut self.output[idx];
+        if stack.is_empty() {
+            *stack = ItemStack {
+                item_id: item,
+                count,
+            };
+        } else {
+            stack.count = stack.count.saturating_add(count).min(MAX_STACK_SIZE);
+        }
+        true
+    }
+
+    fn tick_process(&mut self, recipes: &RecipeRegistry, deltas: &mut Vec<SimDelta>) {
+        // Check a recipe is selected
+        if self.recipe_id == u16::MAX {
+            // Without a recipe: NoInput if there is something to process,
+            // otherwise Idle
+            if self.input.iter().any(|s| !s.is_empty()) {
+                self.set_state(MachineState::NoInput, deltas);
+            } else {
+                self.set_state(MachineState::Idle, deltas);
+            }
+            return;
+        }
+
+        let recipe = match recipes.get(self.recipe_id) {
+            Some(r) => r,
+            None => {
+                self.set_state(MachineState::NoInput, deltas);
+                return;
+            }
+        };
+
+        // Check the inputs (phase 6b: up to 2): each input must find a
+        // DISTINCT slot holding the required amount.
+        let mut used_slots = [false; 4];
+        let mut consumed: Vec<(usize, u16)> = Vec::new();
+        for inp in recipe.inputs.iter() {
+            if !inp.is_used() {
+                continue;
+            }
+            let mut found = None;
+            for (i, s) in self.input.iter().enumerate() {
+                if used_slots[i] {
+                    continue;
+                }
+                if s.item_id == inp.item && s.count >= inp.count {
+                    found = Some(i);
+                    break;
+                }
+            }
+            match found {
+                Some(i) => {
+                    used_slots[i] = true;
+                    consumed.push((i, inp.count));
+                }
+                None => {
+                    self.set_state(MachineState::NoInput, deltas);
+                    return;
+                }
+            }
+        }
+
+        // Check that ALL outputs have room BEFORE consuming the input (the
+        // known phase 6b pitfall: a full output must neither destroy
+        // material nor desynchronise the C++ view).
+        for out in recipe.outputs.iter() {
+            if !out.is_used() {
+                continue;
+            }
+            if self.find_output_slot(out.item).is_none() {
+                self.set_state(MachineState::OutputFull, deltas);
+                return;
+            }
+        }
+
+        // The machine can run
+        self.set_state(MachineState::Running, deltas);
+
+        // Advance progress (real mutation)
+        self.progress += 1;
+        deltas.push(SimDelta::machine_progress(self.pos, self.progress));
+
+        // Cycle finished?
+        if self.progress >= recipe.time_ticks {
+            self.progress = 0;
+
+            // Consume the inputs on the Rust side (source of truth)
+            for &(slot, count) in &consumed {
+                let stack = &mut self.input[slot];
+                stack.count = stack.count.saturating_sub(count);
+                if stack.count == 0 {
+                    *stack = ItemStack::EMPTY;
+                }
+            }
+
+            // Produce the outputs on the Rust side (concentrate + gangue in
+            // the same cycle, without consuming the input a second time).
+            for out in recipe.outputs.iter() {
+                if out.is_used() {
+                    self.produce_to_output(out.item, out.count);
+                }
+            }
+
+            // C++ view delta: consume/add in the node metadata
+            deltas.push(SimDelta::cycle_complete(
+                self.pos,
+                recipe.inputs[0].item,
+                recipe.inputs[0].count,
+                recipe.inputs[1].item,
+                recipe.inputs[1].count,
+                recipe.outputs[0].item,
+                recipe.outputs[0].count,
+                recipe.outputs[1].item,
+                recipe.outputs[1].count,
+            ));
+        }
+    }
+
+    fn tick_miner(&mut self, _recipes: &RecipeRegistry, deltas: &mut Vec<SimDelta>) {
+        // Phase 6b: the drill extracts the raw ore of the target deposit
+        // (set by the C++ via factory_set_miner_target — the node below
+        // the drill). Without a target: stopped.
+
+        // No deposit under the drill?
+        if self.miner_target_item == 0 {
+            self.set_state(MachineState::NoInput, deltas);
+            return;
+        }
+
+        // Deposit exhausted (the C++ replaced the node with stone)?
+        if self.miner_ore_remaining == 0 {
+            self.set_state(MachineState::NoInput, deltas);
+            return;
+        }
+
+        // Output room?
+        if self.find_output_slot(self.miner_target_item).is_none() {
+            self.set_state(MachineState::OutputFull, deltas);
+            return;
+        }
+
+        self.set_state(MachineState::Running, deltas);
+
+        self.progress += 1;
+        deltas.push(SimDelta::machine_progress(self.pos, self.progress));
+
+        // Mining cycle finished: produce 1 raw item of the target (Rust
+        // mutation + C++ view delta). The C++ mirror decrements
+        // ore_remaining in the deposit meta and replaces the node with
+        // stone at 0.
+        if self.progress >= MINER_CYCLE_TICKS {
+            self.progress = 0;
+            self.miner_ore_remaining = self.miner_ore_remaining.saturating_sub(1);
+            self.produce_to_output(self.miner_target_item, 1);
+            deltas.push(SimDelta::cycle_complete(
+                self.pos,
+                0,
+                0,
+                0,
+                0, // no input
+                self.miner_target_item,
+                1, // produces 1 raw
+                0,
+                0,
+            ));
+        }
+    }
+}

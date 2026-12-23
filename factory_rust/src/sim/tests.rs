@@ -1,0 +1,2082 @@
+// Unit tests for the factory simulation (phase 2).
+//
+// KEY TEST: `progress persists` — the original plan ticked unmutated
+// snapshots (no cycle ever completed). The tests below verify the real
+// mutation across async ticks.
+
+#![allow(dead_code)]
+
+use super::delta::{DeltaType, SimDelta};
+use super::machine::{
+    fuel_heat, ItemStack, MachineState, MachineType, BOIL_FUEL_HEAT, MINER_CYCLE_TICKS,
+};
+use super::{BlockPos, FactorySim};
+
+// Full-registry ids (phase 6 — content/items.rs)
+const ITEM_IRON_ORE: u16 = 10;
+const ITEM_IRON_INGOT: u16 = 20;
+const ITEM_IRON_PLATE: u16 = 22;
+const ITEM_COAL: u16 = 2;
+
+// Phase 6b ids (content/items.rs)
+const ITEM_RAW_COAL_IMPURE: u16 = 200;
+const ITEM_RAW_COAL_PURE: u16 = 203;
+const ITEM_GANGUE: u16 = 260;
+const ITEM_CEMENT: u16 = 31;
+const ITEM_CONCRETE: u16 = 32;
+
+fn sim_with_threads() -> FactorySim {
+    FactorySim::new(4)
+}
+
+fn poll(sim: &mut FactorySim, buffer: &mut Vec<SimDelta>) -> Vec<SimDelta> {
+    // NOTE: the buffer is a fixed-capacity arena — poll_deltas fills the
+    // first entries. We copy the first n without modifying the buffer (a
+    // drain() would permanently reshuffle it).
+    let n = sim.poll_deltas(buffer);
+    buffer[..n].to_vec()
+}
+
+#[test]
+fn add_and_remove_machine() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+
+    assert_eq!(sim.machine_count(), 0);
+    sim.add_machine(p, MachineType::Furnace);
+    assert_eq!(sim.machine_count(), 1);
+    sim.add_machine(BlockPos { x: 16, y: 0, z: 0 }, MachineType::Miner);
+    assert_eq!(sim.machine_count(), 2);
+
+    sim.remove_machine(p);
+    assert_eq!(sim.machine_count(), 1);
+    sim.remove_machine(p); // double remove: no-op
+    assert_eq!(sim.machine_count(), 1);
+}
+
+#[test]
+fn recipe_validation() {
+    let mut sim = sim_with_threads();
+    let furnace = BlockPos { x: 0, y: 0, z: 0 };
+    let miner = BlockPos { x: 100, y: 0, z: 0 };
+
+    sim.add_machine(furnace, MachineType::Furnace);
+    sim.add_machine(miner, MachineType::Miner);
+
+    // Recipe 0 (furnace) valid on a furnace
+    assert!(sim.set_machine_recipe(furnace, 0));
+    // Recipe 0 (furnace) invalid on a miner
+    assert!(!sim.set_machine_recipe(miner, 0));
+    // Unknown recipe
+    assert!(!sim.set_machine_recipe(furnace, 999));
+    // Unknown machine
+    assert!(!sim.set_machine_recipe(BlockPos { x: 999, y: 0, z: 0 }, 0));
+}
+
+#[test]
+fn put_input_merge_semantics() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+
+    let ore = ItemStack {
+        item_id: ITEM_IRON_ORE,
+        count: 10,
+    };
+    assert!(sim.machine_put_input(p, ore, 0));
+    // Merge: same item -> addition
+    let ore2 = ItemStack {
+        item_id: ITEM_IRON_ORE,
+        count: 5,
+    };
+    assert!(sim.machine_put_input(p, ore2, 0));
+    // Slot occupied by a different item -> refused
+    let ingot = ItemStack {
+        item_id: ITEM_IRON_INGOT,
+        count: 1,
+    };
+    assert!(!sim.machine_put_input(p, ingot, 0));
+    // Slot out of bounds -> refused
+    assert!(!sim.machine_put_input(p, ore, 9));
+    // Unknown machine -> refused
+    assert!(!sim.machine_put_input(BlockPos { x: 9, y: 0, z: 9 }, ore, 0));
+}
+
+#[test]
+fn take_output_partial() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+
+    // Nothing to take
+    let taken = sim.machine_take_output(p, 10);
+    assert!(taken.is_empty());
+
+    // Produce via a full cycle (see furnace_completes_cycle) — here we
+    // test the take semantics directly via put/cycle: we use the miner to
+    // produce output.
+    sim.remove_machine(p);
+    sim.add_machine(p, MachineType::Miner);
+    power_machine(&mut sim, p);
+    sim.set_miner_target(p, ITEM_IRON_ORE, 100, 50);
+    for _ in 0..MINER_CYCLE_TICKS {
+        sim.tick_blocking();
+    }
+    let taken = sim.machine_take_output(p, 10);
+    assert_eq!(taken.item_id, ITEM_IRON_ORE);
+    assert_eq!(taken.count, 1);
+    // Nothing left after
+    let taken = sim.machine_take_output(p, 10);
+    assert!(taken.is_empty());
+}
+
+#[test]
+fn furnace_completes_cycle() {
+    // Non-regression test for the plan's snapshot: progress must PERSIST
+    // between async ticks, otherwise no cycle ever completes.
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+    power_machine(&mut sim, p);
+    assert!(sim.set_machine_recipe(p, 0)); // iron_ore → iron_ingot, 60 ticks
+
+    // 99 minerai en entrée
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 99,
+        },
+        0,
+    );
+
+    // 2 cycles complets = 120 ticks
+    for _ in 0..120 {
+        sim.tick_blocking();
+    }
+
+    // La sortie doit contenir 2 lingots (2 cycles × 1)
+    let taken = sim.machine_take_output(p, 10);
+    assert_eq!(taken.item_id, ITEM_IRON_INGOT);
+    assert_eq!(taken.count, 2);
+}
+
+#[test]
+fn furnace_emits_cycle_complete_delta() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+    power_machine(&mut sim, p);
+    sim.set_machine_recipe(p, 0);
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 10,
+        },
+        0,
+    );
+
+    let mut buffer = vec![SimDelta::dummy(); 512];
+    let mut cycles = 0;
+    for _ in 0..60 {
+        sim.tick_blocking();
+        let deltas = poll(&mut sim, &mut buffer);
+        for d in &deltas {
+            if d.delta_type == DeltaType::CycleComplete {
+                cycles += 1;
+                let payload = unsafe { d.payload.cycle };
+                // Phase 6b : format 2 entrées / 2 sorties — la recette 0
+                // (1→1) utilise le premier slot, le second est vide.
+                assert_eq!(payload.input_item_0, ITEM_IRON_ORE);
+                assert_eq!(payload.input_count_0, 1);
+                assert_eq!(payload.input_item_1, 0);
+                assert_eq!(payload.input_count_1, 0);
+                assert_eq!(payload.output_item_0, ITEM_IRON_INGOT);
+                assert_eq!(payload.output_count_0, 1);
+                assert_eq!(payload.output_item_1, 0);
+                assert_eq!(payload.output_count_1, 0);
+                assert_eq!(d.pos, p);
+            }
+        }
+    }
+    assert_eq!(cycles, 1, "exactement un CycleComplete après 60 ticks");
+}
+
+#[test]
+fn miner_produces_target_ore() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Miner);
+    power_machine(&mut sim, p);
+    // Phase 6b : la foreuse cible un gisement (variante brute + pureté).
+    assert!(sim.set_miner_target(p, ITEM_IRON_ORE, 1000, 50));
+
+    for _ in 0..(MINER_CYCLE_TICKS * 3) {
+        sim.tick_blocking();
+    }
+
+    // 3 cycles → 3 minerai de la cible
+    let taken = sim.machine_take_output(p, 10);
+    assert_eq!(taken.item_id, ITEM_IRON_ORE);
+    assert_eq!(taken.count, 3);
+    // Le gisement cible se déplète d'autant
+    let machine = sim.machines.get(&p).unwrap();
+    assert_eq!(machine.miner_ore_remaining, 997);
+}
+
+#[test]
+fn miner_without_target_stops() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Miner);
+    power_machine(&mut sim, p);
+    // Pas de gisement : la foreuse ne produit rien (NoInput).
+    for _ in 0..(MINER_CYCLE_TICKS * 2) {
+        sim.tick_blocking();
+    }
+    let taken = sim.machine_take_output(p, 10);
+    assert_eq!(taken.count, 0, "sans gisement la foreuse ne produit rien");
+}
+
+#[test]
+fn miner_depletes_deposit_and_stops() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Miner);
+    power_machine(&mut sim, p);
+    // Gisement de 2 unités : 2 cycles puis arrêt (épuisement).
+    assert!(sim.set_miner_target(p, ITEM_IRON_ORE, 2, 75));
+
+    for _ in 0..(MINER_CYCLE_TICKS * 5) {
+        sim.tick_blocking();
+    }
+
+    let taken = sim.machine_take_output(p, 10);
+    assert_eq!(taken.count, 2, "exactement 2 unités extraites puis arrêt");
+    let machine = sim.machines.get(&p).unwrap();
+    assert_eq!(machine.miner_ore_remaining, 0);
+    // set_miner_target refuse les machines qui ne sont pas des miners.
+    sim.add_machine(bp(5, 0, 0), MachineType::Furnace);
+    assert!(!sim.set_miner_target(bp(5, 0, 0), ITEM_IRON_ORE, 10, 50));
+}
+
+#[test]
+fn furnace_no_input_state_delta() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+    power_machine(&mut sim, p);
+    sim.set_machine_recipe(p, 0);
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+    let deltas = poll(&mut sim, &mut buffer);
+
+    // Premier tick : état NoInput (recette sélectionnée, rien en entrée)
+    let state_changes: Vec<_> = deltas
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::MachineStateChange)
+        .collect();
+    assert!(!state_changes.is_empty());
+    let payload = unsafe { state_changes[0].payload.state_change };
+    assert_eq!(payload.new_state, MachineState::NoInput);
+}
+
+#[test]
+fn furnace_output_full_state() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+    power_machine(&mut sim, p);
+    sim.set_machine_recipe(p, 0);
+
+    // Entrée maximale : 4 slots × 99 minerai = 396 (plafond MAX_STACK_SIZE)
+    for slot in 0..4u8 {
+        assert!(sim.machine_put_input(
+            p,
+            ItemStack {
+                item_id: ITEM_IRON_ORE,
+                count: 99
+            },
+            slot,
+        ));
+    }
+
+    // 396 cycles remplissent les 4 slots de sortie (99 lingots chacun).
+    // On draine les deltas régulièrement (sinon la queue s'accumule et
+    // le dernier poll ne verrait que les premiers deltas).
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    for _ in 0..(396 * 60) {
+        sim.tick_blocking();
+        poll(&mut sim, &mut buffer);
+    }
+
+    // Réapprovisionner l'entrée (sinon NoInput se déclenche avant la
+    // vérification de la sortie)
+    assert!(sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 99
+        },
+        0,
+    ));
+
+    // Tick suivant : sortie pleine → OutputFull
+    sim.tick_blocking();
+    let deltas = poll(&mut sim, &mut buffer);
+    let has_output_full = deltas.iter().any(|d| {
+        d.delta_type == DeltaType::MachineStateChange
+            && unsafe { d.payload.state_change }.new_state == MachineState::OutputFull
+    });
+    assert!(
+        has_output_full,
+        "OutputFull attendu quand la sortie est pleine"
+    );
+}
+
+#[test]
+fn delta_sequence_is_ordered() {
+    // Séquence attendue pour un cycle de furnace :
+    //  tick 1 : MachineStateChange(Running) + MachineProgress(1)
+    //  ticks 2..59 : MachineProgress(n)
+    //  tick 60 : MachineProgress(60) + CycleComplete
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+    power_machine(&mut sim, p);
+    sim.set_machine_recipe(p, 0);
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 99,
+        },
+        0,
+    );
+
+    let mut buffer = vec![SimDelta::dummy(); 512];
+    let mut all: Vec<SimDelta> = Vec::new();
+    for _ in 0..60 {
+        sim.tick_blocking();
+        all.extend(poll(&mut sim, &mut buffer));
+    }
+
+    // Premier delta : passage en Running
+    assert_eq!(all[0].delta_type, DeltaType::MachineStateChange);
+    assert_eq!(
+        unsafe { all[0].payload.state_change }.new_state,
+        MachineState::Running
+    );
+    // Dernier delta : CycleComplete
+    let last = all[all.len() - 1];
+    assert_eq!(last.delta_type, DeltaType::CycleComplete);
+    // Un seul CycleComplete
+    assert_eq!(
+        all.iter()
+            .filter(|d| d.delta_type == DeltaType::CycleComplete)
+            .count(),
+        1
+    );
+    // Progression strictement croissante sur les MachineProgress
+    let mut prev = 0u32;
+    for d in all
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::MachineProgress)
+    {
+        let n = unsafe { d.payload.progress }.new_progress;
+        assert!(n > prev, "progression monotone: {} > {}", n, prev);
+        prev = n;
+    }
+    assert_eq!(prev, 60);
+}
+
+#[test]
+fn removed_machine_stops_producing() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Miner);
+    power_machine(&mut sim, p);
+
+    // Un demi-cycle
+    for _ in 0..(MINER_CYCLE_TICKS / 2) {
+        sim.tick_blocking();
+    }
+    // Retirer la machine en cours de "production"
+    sim.remove_machine(p);
+    // Ticker encore : plus rien ne doit se produire
+    for _ in 0..(MINER_CYCLE_TICKS * 2) {
+        sim.tick_blocking();
+    }
+    assert_eq!(sim.machine_count(), 0);
+
+    // Remettre une machine neuve au même endroit : état vierge
+    sim.add_machine(p, MachineType::Miner);
+    let taken = sim.machine_take_output(p, 10);
+    assert!(taken.is_empty(), "une machine neuve n'a rien en sortie");
+}
+
+#[test]
+fn empty_sim_request_tick_returns_false() {
+    let mut sim = sim_with_threads();
+    assert!(!sim.request_tick(0.05));
+    sim.add_machine(BlockPos { x: 0, y: 0, z: 0 }, MachineType::Miner);
+    assert!(sim.request_tick(0.05));
+}
+
+// ============================================================================
+// Phase 3 — belts
+// ============================================================================
+
+use super::belt::BELT_MK1_SPEED;
+use super::{BeltDirection, BeltItem};
+
+fn bp(x: i16, y: i16, z: i16) -> BlockPos {
+    BlockPos { x, y, z }
+}
+
+#[test]
+fn belt_add_and_remove() {
+    let mut sim = sim_with_threads();
+    assert_eq!(sim.belt_count(), 0);
+
+    sim.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    assert_eq!(sim.belt_count(), 2);
+
+    assert!(sim.remove_belt(bp(0, 0, 0)).is_some());
+    assert_eq!(sim.belt_count(), 1);
+    assert!(sim.remove_belt(bp(0, 0, 0)).is_none()); // déjà retiré
+    assert_eq!(sim.belt_count(), 1);
+}
+
+#[test]
+fn belt_item_progresses_and_arrives() {
+    let mut sim = sim_with_threads();
+    // Belt simple vers le vide (la cible n'est ni un belt ni une machine
+    // → delta InventoryPut "chest" générique, l'item quitte le belt).
+    sim.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.belt_push_item(
+        bp(0, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+            progress: 0,
+        },
+    );
+
+    // 255 / 8 ≈ 32 ticks pour traverser
+    for _ in 0..32 {
+        sim.tick_blocking();
+    }
+
+    // L'item est arrivé : le belt est vide, un delta InventoryPut a été
+    // émis vers la cible (1, 0, 0).
+    assert_eq!(sim.belt_item_total(), 0);
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let deltas: Vec<SimDelta> = {
+        let n = sim.poll_deltas(&mut buffer);
+        buffer[..n].to_vec()
+    };
+    let chest_deltas: Vec<&SimDelta> = deltas
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::InventoryPut && d.pos == bp(1, 0, 0))
+        .collect();
+    assert!(
+        !chest_deltas.is_empty(),
+        "l'item arrivé doit émettre un InventoryPut vers la cible"
+    );
+}
+
+#[test]
+fn belt_to_belt_transfer() {
+    let mut sim = sim_with_threads();
+    // A (East) → B (East) → vide
+    sim.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.belt_push_item(
+        bp(0, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+            progress: 0,
+        },
+    );
+
+    // ~32 ticks : l'item traverse A, transféré à B, puis traverse B.
+    for _ in 0..32 {
+        sim.tick_blocking();
+    }
+    // L'item est sur B (ou vient d'arriver vers le vide)
+    // → on vérifie d'abord le transfert intermédiaire : après ~16 ticks
+    // l'item devrait être sur B.
+    let mut sim2 = sim_with_threads();
+    sim2.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim2.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim2.belt_push_item(
+        bp(0, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+            progress: 0,
+        },
+    );
+    for _ in 0..20 {
+        sim2.tick_blocking();
+    }
+    // À mi-parcours : l'item a quitté A (32 ticks pour traverser) et
+    // est sur B ou a quitté B... vérifions juste qu'il n'est pas perdu :
+    // il doit avoir été vu sur B à un moment. On rejoue plus précisément :
+    let mut sim3 = sim_with_threads();
+    sim3.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim3.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim3.belt_push_item(
+        bp(0, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+            progress: 0,
+        },
+    );
+    let mut seen_on_b = false;
+    for _ in 0..40 {
+        sim3.tick_blocking();
+        if let Some(b) = sim3.belts.get(&bp(1, 0, 0)) {
+            if !b.items.is_empty() {
+                seen_on_b = true;
+                break;
+            }
+        }
+    }
+    assert!(seen_on_b, "l'item doit transiter par le belt B");
+    let _ = sim;
+}
+
+#[test]
+fn belt_to_machine_inserts_rust_state() {
+    let mut sim = sim_with_threads();
+    // Belt (East) → furnace en (1,0,0)
+    sim.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.add_machine(bp(1, 0, 0), MachineType::Furnace);
+    sim.belt_push_item(
+        bp(0, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 3,
+            progress: 0,
+        },
+    );
+
+    // ~32 ticks de traversée + 1 tick de résolution
+    for _ in 0..34 {
+        sim.tick_blocking();
+    }
+
+    // L'item doit être dans l'inventaire d'entrée de la furnace (état Rust)
+    let machine = sim.machines.get(&bp(1, 0, 0)).unwrap();
+    assert!(
+        machine
+            .input
+            .iter()
+            .any(|s| s.item_id == ITEM_IRON_ORE && s.count == 3),
+        "l'item du belt doit être inséré dans la machine (état Rust), input={:?}",
+        machine.input
+    );
+}
+
+#[test]
+fn machine_ejects_output_to_adjacent_belt() {
+    let mut sim = sim_with_threads();
+    // Miner en (0,0,0), belt à sa droite (East)
+    sim.add_machine(bp(0, 0, 0), MachineType::Miner);
+    power_machine(&mut sim, bp(0, 0, 0));
+    sim.set_miner_target(bp(0, 0, 0), ITEM_IRON_ORE, 100, 50);
+    sim.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+
+    // 60 ticks : le miner produit 1 minerai → éjecté vers le belt
+    for _ in 0..61 {
+        sim.tick_blocking();
+    }
+
+    // Le minerai est sur le belt (ou en transit)
+    assert!(
+        sim.belt_item_total() >= 1,
+        "la sortie du miner doit être éjectée vers le belt voisin"
+    );
+    // Et la sortie du miner est vidée (éjection)
+    let miner = sim.machines.get(&bp(0, 0, 0)).unwrap();
+    let total_output: u16 = miner.output.iter().map(|s| s.count).sum();
+    assert_eq!(total_output, 0, "le miner a éjecté sa sortie sur le belt");
+}
+
+#[test]
+fn backpressure_item_not_lost_when_target_full() {
+    let mut sim = sim_with_threads();
+    // Belt A (East) → belt B (East) → furnace dont l'input est plein.
+    sim.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.add_machine(bp(2, 0, 0), MachineType::Furnace);
+
+    // Remplir l'input de la furnace (4 slots × 99, items bidon id 9)
+    for slot in 0..4u8 {
+        assert!(sim.machine_put_input(
+            bp(2, 0, 0),
+            ItemStack {
+                item_id: 9,
+                count: 99
+            },
+            slot,
+        ));
+    }
+
+    // Poser un item sur A
+    sim.belt_push_item(
+        bp(0, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+            progress: 0,
+        },
+    );
+
+    // Beaucoup de ticks : l'item arrive à B, B ne peut pas transférer
+    // (furnace pleine) → backpressure : l'item rebondit vers A.
+    // Il ne doit JAMAIS être perdu.
+    for _ in 0..200 {
+        sim.tick_blocking();
+    }
+
+    assert!(
+        sim.belt_item_total() >= 1,
+        "l'item doit rester sur les belts (backpressure), pas être perdu"
+    );
+}
+
+#[test]
+fn chain_miner_belt_furnace_belt_chest() {
+    // Critère de sortie phase 3 : une ligne
+    //   miner → belts → furnace → belts → chest
+    // transfère des items automatiquement.
+    let mut sim = sim_with_threads();
+
+    // Miner en (0,0,0)
+    sim.add_machine(bp(0, 0, 0), MachineType::Miner);
+    power_machine(&mut sim, bp(0, 0, 0));
+    // Phase 6b : gisement cible (minerai brut = iron_ore pour la recette 0)
+    sim.set_miner_target(bp(0, 0, 0), ITEM_IRON_ORE, 1000, 50);
+    // Belts (1..3, 0, 0) direction East → furnace en (4,0,0)
+    for x in 1..4 {
+        sim.add_belt(bp(x, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    }
+    // Furnace avec la recette ore→ingot
+    sim.add_machine(bp(4, 0, 0), MachineType::Furnace);
+    power_machine(&mut sim, bp(4, 0, 0));
+    sim.set_machine_recipe(bp(4, 0, 0), 0);
+    // Belts (5,6, 0, 0) direction East → chest en (7,0,0)
+    for x in 5..7 {
+        sim.add_belt(bp(x, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    }
+    // (7,0,0) : pas dans la simulation → "chest" (delta InventoryPut générique)
+
+    let mut buffer = vec![SimDelta::dummy(); 512];
+    let mut chest_puts: Vec<SimDelta> = Vec::new();
+
+    // 400 ticks suffisent : minerai (60) + 3 belts (~96) + fonte (60)
+    // + 2 belts (~64) ≈ 280 ticks.
+    for _ in 0..400 {
+        sim.tick_blocking();
+        let n = sim.poll_deltas(&mut buffer);
+        for d in buffer[..n].iter() {
+            if d.delta_type == DeltaType::InventoryPut && d.pos == bp(7, 0, 0) {
+                chest_puts.push(*d);
+            }
+        }
+    }
+
+    assert!(
+        !chest_puts.is_empty(),
+        "le chest doit recevoir des items via la chaîne complète"
+    );
+    // Les items reçus doivent être des lingots (item_id 2), produits par
+    // la furnace à partir du minerai du miner.
+    for d in &chest_puts {
+        let payload = unsafe { d.payload.inventory };
+        assert_eq!(
+            payload.item_id, ITEM_IRON_INGOT,
+            "le chest reçoit des lingots"
+        );
+        assert_eq!(payload.inventory_type, 1, "liste output du chest");
+    }
+
+    // La furnace a consommé du minerai et produit des lingots : sa sortie
+    // Rust a été éjectée vers les belts (donc vide ou partiellement vidée).
+    let furnace = sim.machines.get(&bp(4, 0, 0)).unwrap();
+    let ingots_in_output: u16 = furnace
+        .output
+        .iter()
+        .filter(|s| s.item_id == ITEM_IRON_INGOT)
+        .map(|s| s.count)
+        .sum();
+    assert!(
+        ingots_in_output <= 4,
+        "la sortie de la furnace est éjectée vers les belts (backpressure locale)"
+    );
+}
+
+#[test]
+fn belt_visual_delta_emitted() {
+    let mut sim = sim_with_threads();
+    sim.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.belt_push_item(
+        bp(0, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+            progress: 0,
+        },
+    );
+
+    sim.tick_blocking();
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let n = sim.poll_deltas(&mut buffer);
+    let visual: Vec<&SimDelta> = buffer[..n]
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::BeltVisualUpdate)
+        .collect();
+    assert!(
+        !visual.is_empty(),
+        "un delta visuel doit émettre pour le belt"
+    );
+    let payload = unsafe { visual[0].payload.belt_visual };
+    assert_eq!(payload.item_count, 1);
+    assert_eq!(payload.first_item_id, ITEM_IRON_ORE);
+}
+
+// ============================================================================
+// Phase 4 — réseau électrique
+// ============================================================================
+
+use super::power::{PowerNodeType, DEFAULT_PRIORITY, GENERATOR_PRODUCTION_EU};
+
+/// Alimente une machine directement : pose un node générateur à sa
+/// position (réseau d'un node, production 100 >= demande).
+fn power_machine(sim: &mut FactorySim, pos: BlockPos) {
+    sim.add_power_node(
+        pos,
+        PowerNodeType::Generator,
+        GENERATOR_PRODUCTION_EU,
+        0,
+        DEFAULT_PRIORITY,
+        0,
+    );
+}
+
+#[test]
+fn power_network_detection() {
+    let mut sim = sim_with_threads();
+    // 3 poteaux adjacents → un seul réseau (BFS 6-connectivité)
+    for x in 0..3 {
+        sim.add_power_node(bp(x, 0, 0), PowerNodeType::Pole, 0, 0, DEFAULT_PRIORITY, 0);
+    }
+    assert_eq!(sim.power_node_count(), 3);
+    assert_eq!(sim.power_network_count(), 1);
+
+    // Un node isolé → réseau séparé
+    sim.add_power_node(bp(10, 0, 0), PowerNodeType::Pole, 0, 0, DEFAULT_PRIORITY, 0);
+    assert_eq!(sim.power_network_count(), 2);
+}
+
+#[test]
+fn power_network_split() {
+    let mut sim = sim_with_threads();
+    for x in 0..5 {
+        sim.add_power_node(bp(x, 0, 0), PowerNodeType::Pole, 0, 0, DEFAULT_PRIORITY, 0);
+    }
+    assert_eq!(sim.power_network_count(), 1);
+
+    // Détruire le poteau du milieu → le réseau se scinde en deux
+    sim.remove_power_node(bp(2, 0, 0));
+    assert_eq!(sim.power_network_count(), 2);
+    assert_eq!(sim.power_node_count(), 4);
+}
+
+#[test]
+fn power_satisfaction_and_shedding() {
+    // Réseau satisfait : générateur 100, consommateur 30
+    let mut sim = sim_with_threads();
+    sim.add_power_node(
+        bp(0, 0, 0),
+        PowerNodeType::Generator,
+        100,
+        0,
+        DEFAULT_PRIORITY,
+        0,
+    );
+    sim.add_power_node(
+        bp(1, 0, 0),
+        PowerNodeType::Consumer,
+        0,
+        30,
+        DEFAULT_PRIORITY,
+        0,
+    );
+    assert_eq!(sim.power_network_count(), 1);
+    assert!(sim
+        .power_grid
+        .is_machine_powered(bp(1, 0, 0), DEFAULT_PRIORITY));
+
+    // Réseau en déficit : générateur 10, consommateur 50
+    // satisfaction = 10/50 = 0.2 → cutoff = 51 → priorité 128 délestée
+    let mut sim2 = sim_with_threads();
+    sim2.add_power_node(
+        bp(0, 0, 0),
+        PowerNodeType::Generator,
+        10,
+        0,
+        DEFAULT_PRIORITY,
+        0,
+    );
+    sim2.add_power_node(
+        bp(1, 0, 0),
+        PowerNodeType::Consumer,
+        0,
+        50,
+        DEFAULT_PRIORITY,
+        0,
+    );
+    assert!(!sim2
+        .power_grid
+        .is_machine_powered(bp(1, 0, 0), DEFAULT_PRIORITY));
+    // Priorité haute (valeur basse) : survit au délestage
+    assert!(sim2.power_grid.is_machine_powered(bp(1, 0, 0), 10));
+}
+
+#[test]
+fn machine_without_power_goes_nopower() {
+    let mut sim = sim_with_threads();
+    // Furnace SANS réseau électrique → NoPower, aucune production
+    sim.add_machine(bp(0, 0, 0), MachineType::Furnace);
+    sim.set_machine_recipe(bp(0, 0, 0), 0);
+    sim.machine_put_input(
+        bp(0, 0, 0),
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 10,
+        },
+        0,
+    );
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+    let n = sim.poll_deltas(&mut buffer);
+    let deltas = &buffer[..n];
+
+    let has_nopower = deltas.iter().any(|d| {
+        d.delta_type == DeltaType::MachineStateChange
+            && unsafe { d.payload.state_change }.new_state == MachineState::NoPower
+    });
+    assert!(
+        has_nopower,
+        "une furnace sans courant doit passer en NoPower"
+    );
+    assert!(
+        !deltas
+            .iter()
+            .any(|d| d.delta_type == DeltaType::CycleComplete),
+        "une machine déalimentée ne produit pas"
+    );
+}
+
+#[test]
+fn powered_machine_ticks_normally() {
+    let mut sim = sim_with_threads();
+    sim.add_machine(bp(0, 0, 0), MachineType::Miner);
+    sim.set_miner_target(bp(0, 0, 0), ITEM_IRON_ORE, 100, 50);
+    // Générateur adjacent → même réseau → alimenté
+    sim.add_power_node(
+        bp(1, 0, 0),
+        PowerNodeType::Generator,
+        GENERATOR_PRODUCTION_EU,
+        0,
+        DEFAULT_PRIORITY,
+        0,
+    );
+
+    for _ in 0..MINER_CYCLE_TICKS {
+        sim.tick_blocking();
+    }
+    let taken = sim.machine_take_output(bp(0, 0, 0), 10);
+    assert_eq!(taken.count, 1, "un miner alimenté doit produire");
+}
+
+#[test]
+fn machine_power_node_created_with_machine() {
+    let mut sim = sim_with_threads();
+    // add_machine crée automatiquement un node électrique (Consumer)
+    let before = sim.power_node_count();
+    sim.add_machine(bp(0, 0, 0), MachineType::Furnace);
+    assert_eq!(sim.power_node_count(), before + 1);
+    assert!(sim.power_grid.get_network(bp(0, 0, 0)).is_some());
+
+    // remove_machine retire le node électrique
+    sim.remove_machine(bp(0, 0, 0));
+    assert_eq!(sim.power_node_count(), before);
+    assert!(sim.power_grid.get_network(bp(0, 0, 0)).is_none());
+
+    // Un générateur est un node Generator (production), pas Consumer
+    sim.add_machine(bp(5, 0, 0), MachineType::Generator);
+    let node = *sim.power_grid.get_node(bp(5, 0, 0)).unwrap();
+    assert_eq!(node.node_type, PowerNodeType::Generator);
+    assert_eq!(node.production, GENERATOR_PRODUCTION_EU);
+}
+
+#[test]
+fn battery_charges_and_discharges() {
+    // Surplus : générateur 100, aucun consommateur → la batterie se charge
+    let mut sim = sim_with_threads();
+    sim.add_power_node(
+        bp(0, 0, 0),
+        PowerNodeType::Generator,
+        100,
+        0,
+        DEFAULT_PRIORITY,
+        0,
+    );
+    sim.add_power_node(
+        bp(1, 0, 0),
+        PowerNodeType::Storage,
+        0,
+        0,
+        DEFAULT_PRIORITY,
+        200,
+    );
+    sim.tick_blocking();
+    let charge = sim.power_grid.get_node(bp(1, 0, 0)).unwrap().charge;
+    assert_eq!(charge, 100, "le surplus charge la batterie");
+
+    // Déficit : générateur 10 + consommateur 50, batterie pré-chargée
+    // → décharge de 40 et le consommateur est alimenté
+    let mut sim2 = sim_with_threads();
+    sim2.add_power_node(
+        bp(0, 0, 0),
+        PowerNodeType::Generator,
+        10,
+        0,
+        DEFAULT_PRIORITY,
+        0,
+    );
+    sim2.add_power_node(
+        bp(1, 0, 0),
+        PowerNodeType::Consumer,
+        0,
+        50,
+        DEFAULT_PRIORITY,
+        0,
+    );
+    sim2.add_power_node(
+        bp(2, 0, 0),
+        PowerNodeType::Storage,
+        0,
+        0,
+        DEFAULT_PRIORITY,
+        200,
+    );
+    sim2.power_grid.get_node_mut(bp(2, 0, 0)).unwrap().charge = 100;
+    sim2.tick_blocking();
+    let charge2 = sim2.power_grid.get_node(bp(2, 0, 0)).unwrap().charge;
+    assert_eq!(charge2, 60, "le déficit décharge la batterie de 40");
+    assert!(
+        sim2.power_grid
+            .is_machine_powered(bp(1, 0, 0), DEFAULT_PRIORITY),
+        "la batterie comble le déficit"
+    );
+}
+
+#[test]
+fn generator_powers_adjacent_machines() {
+    // Critère de sortie phase 4 : générateur + poteaux + machines
+    // interconnectées → tout le monde est alimenté.
+    let mut sim = sim_with_threads();
+    // Générateur en (0,0,0)
+    sim.add_machine(bp(0, 0, 0), MachineType::Generator);
+    // Poteaux en (1..7, 0, 0)
+    for x in 1..8 {
+        sim.add_power_node(bp(x, 0, 0), PowerNodeType::Pole, 0, 0, DEFAULT_PRIORITY, 0);
+    }
+    // Machines adjacentes aux poteaux, espacées pour ne pas se
+    // éjecter mutuellement leur sortie (l'éjection vise les voisins) :
+    // (2,1,0), (4,1,0), (6,1,0)
+    sim.add_machine(bp(2, 1, 0), MachineType::Miner);
+    sim.set_miner_target(bp(2, 1, 0), ITEM_IRON_ORE, 100, 50);
+    sim.add_machine(bp(4, 1, 0), MachineType::Furnace);
+    sim.add_machine(bp(6, 1, 0), MachineType::Assembler);
+
+    // Un seul réseau
+    assert_eq!(sim.power_network_count(), 1);
+    // Production : générateur machine (100) + générateur posé (100) = 200
+    // vs demande 30+50+40 = 120 → satisfaction 1.0
+    sim.add_power_node(
+        bp(0, 1, 0),
+        PowerNodeType::Generator,
+        GENERATOR_PRODUCTION_EU,
+        0,
+        DEFAULT_PRIORITY,
+        0,
+    );
+    assert_eq!(sim.power_network_count(), 1);
+
+    for pos in [bp(2, 1, 0), bp(4, 1, 0), bp(6, 1, 0)] {
+        assert!(
+            sim.power_grid.is_machine_powered(pos, DEFAULT_PRIORITY),
+            "machine en {:?} doit être alimentée",
+            pos
+        );
+    }
+
+    // Le miner produit (alimenté) — sa sortie reste chez lui (aucune
+    // machine/belt adjacent)
+    for _ in 0..MINER_CYCLE_TICKS {
+        sim.tick_blocking();
+    }
+    let taken = sim.machine_take_output(bp(2, 1, 0), 10);
+    assert_eq!(taken.count, 1, "le miner alimenté produit du minerai");
+}
+
+// ============================================================================
+// Phase 4b — fluides
+// ============================================================================
+
+use super::fluid::{FluidNodeType, FluidType, BOIL_TEMPERATURE};
+
+#[test]
+fn fluid_network_detection() {
+    let mut sim = sim_with_threads();
+    // 3 tuyaux adjacents → un seul réseau
+    for x in 0..3 {
+        sim.add_fluid_node(bp(x, 0, 0), FluidNodeType::Pipe);
+    }
+    assert_eq!(sim.fluid_node_count(), 3);
+    assert_eq!(sim.fluid_network_count(), 1);
+
+    // Un node isolé → réseau séparé
+    sim.add_fluid_node(bp(10, 0, 0), FluidNodeType::Pipe);
+    assert_eq!(sim.fluid_network_count(), 2);
+
+    // Retrait
+    sim.remove_fluid_node(bp(10, 0, 0));
+    assert_eq!(sim.fluid_network_count(), 1);
+    assert_eq!(sim.fluid_node_count(), 3);
+}
+
+#[test]
+fn fluid_pump_fills_network() {
+    let mut sim = sim_with_threads();
+    // Pompe + 2 tuyaux (réseau unique)
+    sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Pump);
+    sim.add_fluid_node(bp(1, 0, 0), FluidNodeType::Pipe);
+    sim.add_fluid_node(bp(2, 0, 0), FluidNodeType::Pipe);
+
+    for _ in 0..20 {
+        sim.tick_blocking();
+    }
+
+    // De l'eau doit s'être répandue dans le réseau (pompe + égalisation)
+    let mut total = 0u32;
+    for x in 0..3 {
+        if let Some(node) = sim.fluid_grid.get_node(bp(x, 0, 0)) {
+            total += node.volume;
+        }
+    }
+    assert!(total > 0, "la pompe doit remplir le réseau d'eau");
+    // La pompe produit de l'eau (type Water)
+    let pump = sim.fluid_grid.get_node(bp(0, 0, 0)).unwrap();
+    assert_eq!(pump.fluid_type, FluidType::Water);
+}
+
+#[test]
+fn fluid_boiler_converts_water_to_steam() {
+    let mut sim = sim_with_threads();
+    // Pompe + chaudière adjacentes : la chaudière reçoit de l'eau par
+    // égalisation, chauffe (au charbon — phase 6), puis convertit en vapeur.
+    sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Pump);
+    sim.add_fluid_node(bp(1, 0, 0), FluidNodeType::Boiler);
+    // Phase 6 : la chaudière est aussi une MACHINE — son inventaire
+    // d'entrée contient le charbon (combustible).
+    sim.add_machine(bp(1, 0, 0), MachineType::Boiler);
+    sim.machine_put_input(
+        bp(1, 0, 0),
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 99,
+        },
+        0,
+    );
+
+    // BOIL_TEMPERATURE + marge : la chaudière doit basculer en vapeur
+    for _ in 0..(BOIL_TEMPERATURE as u32 + 100) {
+        sim.tick_blocking();
+    }
+
+    let boiler = sim.fluid_grid.get_node(bp(1, 0, 0)).unwrap();
+    assert_eq!(
+        boiler.fluid_type,
+        FluidType::Steam,
+        "la chaudière doit convertir son eau en vapeur"
+    );
+}
+
+#[test]
+fn fluid_turbine_produces_eu() {
+    let mut sim = sim_with_threads();
+    // Turbine avec de la vapeur injectée directement
+    sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Turbine);
+    sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap().volume = 10;
+
+    sim.tick_blocking();
+
+    // La turbine consomme min(10, 5) = 5 vapeur → 5 × 5 EU = 25 EU
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let n = sim.poll_deltas(&mut buffer);
+    let eu_deltas: Vec<u32> = buffer[..n]
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::TurbinePowerOutput)
+        .map(|d| unsafe { d.payload.turbine_power }.eu_produced)
+        .collect();
+    assert!(!eu_deltas.is_empty(), "la turbine doit émettre un delta EU");
+    assert!(
+        eu_deltas.iter().any(|&eu| eu == 25),
+        "5 vapeur × 5 EU/vapeur = 25 EU attendus, reçus: {:?}",
+        eu_deltas
+    );
+
+    // La vapeur a été consommée (10 - 5 = 5 restants)
+    let turbine = sim.fluid_grid.get_node(bp(0, 0, 0)).unwrap();
+    assert_eq!(turbine.volume, 5);
+}
+
+#[test]
+fn fluid_equalization_vessels() {
+    let mut sim = sim_with_threads();
+    // Deux réservoirs connectés : A plein (200), B vide
+    sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Tank);
+    sim.add_fluid_node(bp(1, 0, 0), FluidNodeType::Tank);
+    sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap().volume = 200;
+
+    // Ratio cible = 200/2000 = 0.1 → 100 par réservoir, ±10/tick
+    for _ in 0..10 {
+        sim.tick_blocking();
+    }
+
+    let va = sim.fluid_grid.get_node(bp(0, 0, 0)).unwrap().volume;
+    let vb = sim.fluid_grid.get_node(bp(1, 0, 0)).unwrap().volume;
+    assert_eq!(va, 100, "le réservoir A se vide vers l'équilibre");
+    assert_eq!(vb, 100, "le réservoir B se remplit vers l'équilibre");
+}
+
+#[test]
+fn fluid_chain_pump_boiler_turbine() {
+    // Chaîne phase 4b : pompe → chaudière → turbine.
+    // (Modèle simplifié du plan : un réseau = un fluide ; la turbine a
+    // le type Steam par défaut et consomme la vapeur reçue.)
+    let mut sim = sim_with_threads();
+    sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Pump);
+    sim.add_fluid_node(bp(1, 0, 0), FluidNodeType::Boiler);
+    sim.add_fluid_node(bp(2, 0, 0), FluidNodeType::Turbine);
+    // Phase 6 : chaudière = machine avec du charbon (combustion)
+    sim.add_machine(bp(1, 0, 0), MachineType::Boiler);
+    sim.machine_put_input(
+        bp(1, 0, 0),
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 99,
+        },
+        0,
+    );
+
+    let mut buffer = vec![SimDelta::dummy(); 256];
+    let mut eu_seen = 0u32;
+    let mut boiler_steam = false;
+
+    for _ in 0..250 {
+        sim.tick_blocking();
+        let n = sim.poll_deltas(&mut buffer);
+        for d in buffer[..n].iter() {
+            if d.delta_type == DeltaType::TurbinePowerOutput {
+                eu_seen += unsafe { d.payload.turbine_power }.eu_produced;
+            }
+        }
+        if sim.fluid_grid.get_node(bp(1, 0, 0)).unwrap().fluid_type == FluidType::Steam {
+            boiler_steam = true;
+        }
+    }
+
+    assert!(
+        boiler_steam,
+        "la chaudière doit finir par produire de la vapeur"
+    );
+    assert!(
+        eu_seen > 0,
+        "la turbine doit produire des EU dans la chaîne"
+    );
+}
+
+#[test]
+fn fluid_state_change_delta_emitted() {
+    let mut sim = sim_with_threads();
+    sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Turbine);
+    sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap().volume = 3;
+
+    sim.tick_blocking();
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let n = sim.poll_deltas(&mut buffer);
+    let fluid_deltas: Vec<&SimDelta> = buffer[..n]
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::FluidStateChange)
+        .collect();
+    assert!(
+        !fluid_deltas.is_empty(),
+        "un delta FluidStateChange doit émettre pour la turbine"
+    );
+    let payload = unsafe { fluid_deltas[0].payload.fluid_state };
+    // La turbine a consommé 3 (min(3,5)) → volume 0 → type None
+    assert_eq!(payload.fluid_type, FluidType::None as u8);
+    assert_eq!(payload.fill_percent, 0);
+}
+
+// ============================================================================
+// Phase 5b — nodes logistiques (trieurs, groupeurs, répartiteurs)
+// ============================================================================
+
+use super::{LogisticsType, SorterMode, SplitterMode, LOGISTICS_MAX_BUFFER};
+
+/// Récolte les deltas InventoryPut émis vers une position donnée.
+fn collect_puts(sim: &mut FactorySim, buffer: &mut Vec<SimDelta>, target: BlockPos) -> Vec<u16> {
+    let n = sim.poll_deltas(buffer);
+    buffer[..n]
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::InventoryPut && d.pos == target)
+        .map(|d| unsafe { d.payload.inventory }.item_id)
+        .collect()
+}
+
+/// Poll TOUTE la queue une seule fois et retourne les (position, item_id)
+/// des deltas InventoryPut — pour filtrer plusieurs cibles sans vider la
+/// queue entre les filtres.
+fn poll_all_puts(sim: &mut FactorySim, buffer: &mut Vec<SimDelta>) -> Vec<(BlockPos, u16)> {
+    let n = sim.poll_deltas(buffer);
+    buffer[..n]
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::InventoryPut)
+        .map(|d| (d.pos, unsafe { d.payload.inventory }.item_id))
+        .collect()
+}
+
+#[test]
+fn sorter_allowlist_filters_items() {
+    let mut sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    sim.add_logistics(pos, LogisticsType::Sorter, 0); // face avant : Nord
+
+    // AllowList : seul le minerai (id 1) passe
+    assert!(sim.get_logistics_mut(pos).is_some());
+    {
+        let node = sim.get_logistics_mut(pos).unwrap();
+        node.set_sorter_filter(SorterMode::AllowList, vec![ITEM_IRON_ORE]);
+    }
+
+    // Minerai (passe) + plaque (bloquée) dans le buffer
+    assert!(sim.get_logistics_mut(pos).unwrap().try_input(BeltItem {
+        item_id: ITEM_IRON_ORE,
+        count: 1,
+        progress: 0
+    }));
+    assert!(sim.get_logistics_mut(pos).unwrap().try_input(BeltItem {
+        item_id: ITEM_IRON_PLATE,
+        count: 1,
+        progress: 0
+    }));
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+
+    // Le minerai part vers la sortie avant (Nord → 0,0,-1, cible vide →
+    // delta InventoryPut "chest") ; la plaque reste au buffer.
+    let puts = collect_puts(&mut sim, &mut buffer, bp(0, 0, -1));
+    assert_eq!(
+        puts,
+        vec![ITEM_IRON_ORE],
+        "seul le minerai passe le AllowList"
+    );
+
+    let node = sim.get_logistics(pos).unwrap();
+    assert_eq!(node.buffer.len(), 1);
+    assert_eq!(
+        node.buffer[0].item_id, ITEM_IRON_PLATE,
+        "la plaque est bloquée au buffer"
+    );
+}
+
+#[test]
+fn sorter_sortbytype_routes_to_outputs() {
+    let mut sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    sim.add_logistics(pos, LogisticsType::Sorter, 0); // avant = Nord
+                                                      // Sorties : out0=Nord(0,0,-1), out1=Ouest(-1,0,0), out2=Sud(0,0,1)
+
+    // SortByType : minerai → out0, charbon (id 5) → out2
+    {
+        let node = sim.get_logistics_mut(pos).unwrap();
+        node.set_sorter_filter(SorterMode::SortByType, vec![]);
+        node.set_sorter_mapping(ITEM_IRON_ORE, 0); // minerai → avant (Nord)
+        node.set_sorter_mapping(ITEM_COAL, 2); // charbon → Sud
+    }
+
+    sim.get_logistics_mut(pos).unwrap().try_input(BeltItem {
+        item_id: ITEM_IRON_ORE,
+        count: 1,
+        progress: 0,
+    });
+    sim.get_logistics_mut(pos).unwrap().try_input(BeltItem {
+        item_id: ITEM_COAL,
+        count: 1,
+        progress: 0,
+    });
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+
+    // Un seul poll, puis filtrage par cible (sinon le premier filtre
+    // consomme toute la queue).
+    let puts = poll_all_puts(&mut sim, &mut buffer);
+    let at = |target: BlockPos| -> Vec<u16> {
+        puts.iter()
+            .filter(|(p, _)| *p == target)
+            .map(|(_, id)| *id)
+            .collect()
+    };
+
+    // Sorties d'un trieur face Nord : out0=Nord(0,0,-1), out1=Ouest(-1,0,0),
+    // out2=Est(1,0,0).
+    assert_eq!(
+        at(bp(0, 0, -1)),
+        vec![ITEM_IRON_ORE],
+        "minerai → sortie avant (Nord)"
+    );
+    assert_eq!(
+        at(bp(1, 0, 0)),
+        vec![ITEM_COAL],
+        "charbon → sortie Est (out2)"
+    );
+    assert!(at(bp(-1, 0, 0)).is_empty());
+}
+
+#[test]
+fn merger_merges_two_belts_without_loss() {
+    let mut sim = sim_with_threads();
+    // Groupeur en (0,0,0), face avant = Est (param2=1) → sortie (1,0,0)
+    sim.add_logistics(bp(0, 0, 0), LogisticsType::Merger, 1);
+
+    // Belt ouest (-1,0,0) pointant Est (vers le groupeur)
+    sim.add_belt(bp(-1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.belt_push_item(
+        bp(-1, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+            progress: 0,
+        },
+    );
+    // Belt nord (0,0,-1) pointant Sud (vers le groupeur)
+    sim.add_belt(bp(0, 0, -1), BeltDirection::South, BELT_MK1_SPEED);
+    sim.belt_push_item(
+        bp(0, 0, -1),
+        BeltItem {
+            item_id: ITEM_IRON_PLATE,
+            count: 1,
+            progress: 0,
+        },
+    );
+    // Belt de sortie (1,0,0) pointant Est → cible vide (2,0,0) = chest
+    sim.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+
+    // ~32 ticks de traversée par belt + merger + traversée de sortie
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let mut got: Vec<u16> = Vec::new();
+    for _ in 0..80 {
+        sim.tick_blocking();
+        got.extend(collect_puts(&mut sim, &mut buffer, bp(2, 0, 0)));
+    }
+
+    got.sort();
+    assert_eq!(
+        got,
+        vec![ITEM_IRON_ORE, ITEM_IRON_PLATE],
+        "les deux belts fusionnés passent sans perte vers la sortie"
+    );
+}
+
+#[test]
+fn splitter_roundrobin_distributes_evenly() {
+    let mut sim = sim_with_threads();
+    // Répartiteur en (0,0,0), avant = Est → sorties [Est, Nord, Sud]
+    sim.add_logistics(bp(0, 0, 0), LogisticsType::Splitter, 1);
+
+    // 6 items → round-robin sur 3 sorties : 2 chacun
+    for _ in 0..6 {
+        assert!(sim
+            .get_logistics_mut(bp(0, 0, 0))
+            .unwrap()
+            .try_input(BeltItem {
+                item_id: ITEM_IRON_ORE,
+                count: 1,
+                progress: 0
+            }));
+    }
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+
+    // Un seul poll, puis filtrage par cible.
+    let puts = poll_all_puts(&mut sim, &mut buffer);
+    let count_at =
+        |target: BlockPos| -> usize { puts.iter().filter(|(p, _)| *p == target).count() };
+    assert_eq!(count_at(bp(1, 0, 0)), 2, "round-robin : 2 items vers l'Est");
+    assert_eq!(
+        count_at(bp(0, 0, -1)),
+        2,
+        "round-robin : 2 items vers le Nord"
+    );
+    assert_eq!(
+        count_at(bp(0, 0, 1)),
+        2,
+        "round-robin : 2 items vers le Sud"
+    );
+}
+
+#[test]
+fn splitter_priority_fills_then_overflows() {
+    let mut sim = sim_with_threads();
+    // Répartiteur avant = Est → sorties [Est(1,0,0), Nord(0,0,-1), Sud(0,0,1)]
+    sim.add_logistics(bp(0, 0, 0), LogisticsType::Splitter, 1);
+
+    // Priorités : out1 (Nord) = haute (0), out2 (Sud) = 128, out0 (Est) = 255
+    {
+        let node = sim.get_logistics_mut(bp(0, 0, 0)).unwrap();
+        node.set_splitter_priorities([255, 0, 128, 128], SplitterMode::Priority);
+    }
+
+    // Remplir la cible haute priorité (belt Nord, capacité 4)
+    sim.add_belt(bp(0, 0, -1), BeltDirection::North, BELT_MK1_SPEED);
+    for _ in 0..4 {
+        sim.belt_push_item(
+            bp(0, 0, -1),
+            BeltItem {
+                item_id: ITEM_IRON_ORE,
+                count: 1,
+                progress: 0,
+            },
+        );
+    }
+
+    // 2 items dans le répartiteur
+    for _ in 0..2 {
+        sim.get_logistics_mut(bp(0, 0, 0))
+            .unwrap()
+            .try_input(BeltItem {
+                item_id: ITEM_IRON_ORE,
+                count: 1,
+                progress: 0,
+            });
+    }
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+
+    // out1 (Nord) plein → débordement vers out2 (Sud, cible vide → delta)
+    let south = collect_puts(&mut sim, &mut buffer, bp(0, 0, 1));
+    assert_eq!(
+        south.len(),
+        2,
+        "débordement vers la sortie suivante par priorité"
+    );
+
+    // Le belt Nord n'a pas été enrichi (les 4 items d'origine y sont)
+    assert_eq!(
+        sim.belt_item_total(),
+        4,
+        "la sortie haute priorité saturée n'accepte rien"
+    );
+}
+
+#[test]
+fn logistics_backpressure_chain() {
+    let mut sim = sim_with_threads();
+    // Trieur tout-bloquant (AllowList d'un item inexistant) + belt amont
+    sim.add_logistics(bp(0, 0, 0), LogisticsType::Sorter, 0);
+    {
+        let node = sim.get_logistics_mut(bp(0, 0, 0)).unwrap();
+        node.set_sorter_filter(SorterMode::AllowList, vec![99]);
+    }
+    // Buffer du trieur saturé (8 items)
+    for _ in 0..LOGISTICS_MAX_BUFFER {
+        assert!(sim
+            .get_logistics_mut(bp(0, 0, 0))
+            .unwrap()
+            .try_input(BeltItem {
+                item_id: ITEM_IRON_ORE,
+                count: 1,
+                progress: 0
+            }));
+    }
+    // Belt amont (-1,0,0) pointant Est (vers le trieur) avec 1 item
+    sim.add_belt(bp(-1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.belt_push_item(
+        bp(-1, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+            progress: 0,
+        },
+    );
+
+    // Beaucoup de ticks : l'item du belt arrive, le trieur est saturé →
+    // backpressure : l'item rebondit sur le belt et n'est JAMAIS perdu.
+    for _ in 0..100 {
+        sim.tick_blocking();
+    }
+
+    assert_eq!(
+        sim.belt_item_total(),
+        1,
+        "l'item doit rester sur le belt (backpressure), pas être perdu"
+    );
+    assert_eq!(
+        sim.get_logistics(bp(0, 0, 0)).unwrap().buffer.len(),
+        LOGISTICS_MAX_BUFFER,
+        "le buffer du trieur reste saturé"
+    );
+}
+
+#[test]
+fn chain_belt_sorter_two_belts_two_furnaces() {
+    // Critère de sortie phase 5b : une chaîne
+    //   miner → belt → trieur → 2 belts → 2 fours différents.
+    let mut sim = sim_with_threads();
+
+    // Miner en (-3,0,0), alimenté, ciblé sur un gisement (produit du
+    // minerai acheminé vers la furnace 1 via le trieur)
+    sim.add_machine(bp(-3, 0, 0), MachineType::Miner);
+    power_machine(&mut sim, bp(-3, 0, 0));
+    sim.set_miner_target(bp(-3, 0, 0), ITEM_IRON_ORE, 1000, 50);
+
+    // Belts d'entrée : (-2,0,0) Est → (-1,0,0) Est → trieur (0,0,0)
+    sim.add_belt(bp(-2, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.add_belt(bp(-1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+
+    // Plaque déposée directement sur le belt d'entrée (test du tri multi-items)
+    sim.belt_push_item(
+        bp(-2, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_PLATE,
+            count: 1,
+            progress: 0,
+        },
+    );
+
+    // Trieur : avant = Est → sorties [Est(1,0,0), Nord(0,0,-1), Sud(0,0,1)]
+    // SortByType : minerai → out0 (Est), plaque → out2 (Sud)
+    sim.add_logistics(bp(0, 0, 0), LogisticsType::Sorter, 1);
+    {
+        let node = sim.get_logistics_mut(bp(0, 0, 0)).unwrap();
+        node.set_sorter_filter(SorterMode::SortByType, vec![]);
+        node.set_sorter_mapping(ITEM_IRON_ORE, 0); // minerai → Est
+        node.set_sorter_mapping(ITEM_IRON_PLATE, 2); // plaque → Sud
+    }
+
+    // Branche Est : belt (1,0,0) → furnace 1 en (2,0,0), recette ore→ingot
+    sim.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.add_machine(bp(2, 0, 0), MachineType::Furnace);
+    power_machine(&mut sim, bp(2, 0, 0));
+    sim.set_machine_recipe(bp(2, 0, 0), 0);
+
+    // Branche Sud : belt (0,0,1) → furnace 2 en (0,0,2)
+    sim.add_belt(bp(0, 0, 1), BeltDirection::South, BELT_MK1_SPEED);
+    sim.add_machine(bp(0, 0, 2), MachineType::Furnace);
+    power_machine(&mut sim, bp(0, 0, 2));
+    // Pas de recette compatible plaque → la plaque attend en entrée
+
+    // 250 ticks : minerai (~60) + traversées (~96) + cycle furnace (~60)
+    for _ in 0..250 {
+        sim.tick_blocking();
+    }
+
+    // Furnace 1 : le minerai a été fondu → des lingots existent quelque
+    // part dans la boucle (sortie de la furnace, inventaire d'entrée — la
+    // furnace éjecte sa sortie vers le belt d'entrée adjacent, les lingots
+    // reviennent donc — ou sur ce belt).
+    let furnace1 = sim.get_machine(bp(2, 0, 0)).unwrap();
+    let ingots_in_output: u16 = furnace1
+        .output
+        .iter()
+        .filter(|s| s.item_id == ITEM_IRON_INGOT)
+        .map(|s| s.count)
+        .sum();
+    let ingots_in_input: u16 = furnace1
+        .input
+        .iter()
+        .filter(|s| s.item_id == ITEM_IRON_INGOT)
+        .map(|s| s.count)
+        .sum();
+    let belt_return: usize = {
+        // Le belt (1,0,0) peut contenir des lingots éjectés
+        sim.belts
+            .get(&bp(1, 0, 0))
+            .map(|b| {
+                b.items
+                    .iter()
+                    .filter(|i| i.item_id == ITEM_IRON_INGOT)
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    assert!(
+        ingots_in_output as usize + ingots_in_input as usize + belt_return >= 1,
+        "la furnace 1 doit avoir fondu du minerai (output={} input={} belt={})",
+        ingots_in_output,
+        ingots_in_input,
+        belt_return
+    );
+
+    // Furnace 2 : la plaque est arrivée dans son inventaire d'entrée
+    let furnace2 = sim.get_machine(bp(0, 0, 2)).unwrap();
+    assert!(
+        furnace2.input.iter().any(|s| s.item_id == ITEM_IRON_PLATE),
+        "la plaque doit être arrivée dans la furnace 2, input={:?}",
+        furnace2.input
+    );
+}
+
+// ============================================================================
+// Phase 6 — Contenu : jalons, énergie dynamique, chaudière charbon
+// ============================================================================
+
+use crate::sim::power::CHARGE_RATE_PER_TICK;
+
+#[test]
+fn milestone_produce_power_fires() {
+    let mut sim = sim_with_threads();
+    // Un générateur à charbon : 100 EU/tick → jalon 2 (10 000 EU) en
+    // 100 ticks.
+    sim.add_machine(bp(0, 0, 0), MachineType::Generator);
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let mut milestone_ids: Vec<u8> = Vec::new();
+    for _ in 0..110 {
+        sim.tick_blocking();
+        let n = sim.poll_deltas(&mut buffer);
+        for d in buffer[..n].iter() {
+            if d.delta_type == DeltaType::MilestoneReached {
+                milestone_ids.push(unsafe { d.payload.milestone }.milestone_id);
+            }
+        }
+    }
+    assert!(
+        milestone_ids.contains(&2),
+        "le jalon Electrification (10 000 EU) doit se déclencher, reçus: {:?}",
+        milestone_ids
+    );
+    // Une seule fois (pas de spam à chaque tick)
+    assert_eq!(milestone_ids.iter().filter(|&&id| id == 2).count(), 1);
+}
+
+#[test]
+fn milestone_discover_ore_fires() {
+    let mut sim = sim_with_threads();
+    // Minage de charbon (item 2) → jalon 0 (Coal Discovery)
+    sim.note_ore_mined(2);
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    // Un seul poll : check_milestones+pource sont drainés dans la foulée
+    let n = sim.poll_deltas(&mut buffer);
+    let ids: Vec<u8> = buffer[..n]
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::MilestoneReached)
+        .map(|d| unsafe { d.payload.milestone }.milestone_id)
+        .collect();
+    assert!(
+        ids.contains(&0),
+        "le jalon Coal Discovery doit se déclencher"
+    );
+}
+
+#[test]
+fn milestone_build_machine_fires() {
+    let mut sim = sim_with_threads();
+    // Pose d'une turbine à vapeur → jalon 1 (Steam Power)
+    sim.note_node_built("factuanti:steam_turbine");
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let n = sim.poll_deltas(&mut buffer);
+    let ids: Vec<u8> = buffer[..n]
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::MilestoneReached)
+        .map(|d| unsafe { d.payload.milestone }.milestone_id)
+        .collect();
+    assert!(ids.contains(&1), "le jalon Steam Power doit se déclencher");
+}
+
+#[test]
+fn solar_dynamic_generator_day_night() {
+    let mut sim = sim_with_threads();
+    // Générateur dynamique (solaire, base 30 EU) en (0,0,0)
+    sim.add_power_node(bp(0, 0, 0), PowerNodeType::DynamicGenerator, 30, 0, 128, 0);
+
+    // Midi (tod=0.5) : production max
+    sim.set_time_of_day(0.5);
+    sim.tick_blocking();
+    let prod = sim.power_grid.get_node(bp(0, 0, 0)).unwrap().production;
+    assert_eq!(prod, 30, "production solaire au zénith = base");
+
+    // Minuit (tod=0.0) : production nulle
+    sim.set_time_of_day(0.0);
+    sim.tick_blocking();
+    let prod = sim.power_grid.get_node(bp(0, 0, 0)).unwrap().production;
+    assert_eq!(prod, 0, "pas de production solaire la nuit");
+}
+
+#[test]
+fn turbine_eu_injected_into_power_grid() {
+    let mut sim = sim_with_threads();
+    // Turbine avec 10 vapeur → consomme 5 → 25 EU (5 EU/unité)
+    sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Turbine);
+    sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap().volume = 10;
+
+    sim.tick_blocking();
+
+    // Le node générateur du power grid (à la position de la turbine)
+    // porte la production du tick.
+    let node = sim.power_grid.get_node(bp(0, 0, 0)).unwrap();
+    assert_eq!(node.node_type, PowerNodeType::Generator);
+    assert_eq!(node.production, 25, "EU turbine injectés dans le grid");
+
+    // Vapeur consommée (10 - 5 = 5)
+    let turbine = sim.fluid_grid.get_node(bp(0, 0, 0)).unwrap();
+    assert_eq!(turbine.volume, 5);
+}
+
+#[test]
+fn battery_charge_rate_capped() {
+    let mut sim = sim_with_threads();
+    // Générateur 500 EU + batterie capacité 10 000 : le plafond de
+    // recharge (100 EU/tick, phase 6) s'applique.
+    sim.add_power_node(bp(0, 0, 0), PowerNodeType::Generator, 500, 0, 128, 0);
+    sim.add_power_node(bp(1, 0, 0), PowerNodeType::Storage, 0, 0, 128, 10_000);
+
+    sim.tick_blocking();
+
+    let charge = sim.power_grid.get_node(bp(1, 0, 0)).unwrap().charge;
+    assert_eq!(
+        charge, CHARGE_RATE_PER_TICK,
+        "la recharge est plafonnée à {} EU/tick",
+        CHARGE_RATE_PER_TICK
+    );
+}
+
+#[test]
+fn electric_furnace_smelts_faster() {
+    let mut sim = sim_with_threads();
+    // Four électrique : recette ore→ingot à 30 ticks (2x le four base)
+    let pos = bp(0, 0, 0);
+    sim.add_machine(pos, MachineType::ElectricFurnace);
+    sim.add_power_node(pos, PowerNodeType::Generator, 100, 0, 128, 0);
+    // Recette ElectricFurnace : iron_ore→iron_ingot à 30 ticks — c'est
+    // la recette 9 du registre complet.
+    sim.set_machine_recipe(pos, 9);
+    sim.machine_put_input(
+        pos,
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 10,
+        },
+        0,
+    );
+
+    // 30 ticks → 1 cycle (le four à charbon en faudrait 60)
+    for _ in 0..30 {
+        sim.tick_blocking();
+    }
+    let taken = sim.machine_take_output(pos, 10);
+    assert_eq!(taken.item_id, ITEM_IRON_INGOT);
+    assert_eq!(taken.count, 1, "le four électrique fond en 30 ticks");
+}
+
+#[test]
+fn boiler_consumes_coal_per_boil() {
+    let mut sim = sim_with_threads();
+    // Pompe + chaudière (machine avec charbon)
+    sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Pump);
+    sim.add_fluid_node(bp(1, 0, 0), FluidNodeType::Boiler);
+    sim.add_machine(bp(1, 0, 0), MachineType::Boiler);
+    sim.machine_put_input(
+        bp(1, 0, 0),
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 10,
+        },
+        0,
+    );
+
+    // Assez de ticks pour au moins une ébullition
+    for _ in 0..(BOIL_TEMPERATURE as u32 + 60) {
+        sim.tick_blocking();
+    }
+
+    // Le charbon a été consommé (1 par ébullition)
+    let coal: u16 = sim
+        .get_machine(bp(1, 0, 0))
+        .unwrap()
+        .input
+        .iter()
+        .filter(|s| s.item_id == ITEM_COAL)
+        .map(|s| s.count)
+        .sum();
+    assert!(
+        coal < 10,
+        "le charbon doit être consommé par les ébullitions (reste: {})",
+        coal
+    );
+
+    // Et la chaudière a produit de la vapeur
+    let boiler = sim.fluid_grid.get_node(bp(1, 0, 0)).unwrap();
+    assert_eq!(boiler.fluid_type, FluidType::Steam);
+}
+
+// ============================================================================
+// Phase 6b — Gisements de ressources : purification, gangue, combustibles
+// ============================================================================
+
+#[test]
+fn purifier_refines_raw_ore_into_concentrate_and_gangue() {
+    let mut sim = sim_with_threads();
+    let p = bp(0, 0, 0);
+    sim.add_machine(p, MachineType::Purifier);
+    power_machine(&mut sim, p);
+    // Recette 36 : 4 charbon brut impur → 1 charbon + 3 gangue
+    assert!(sim.set_machine_recipe(p, 36));
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_RAW_COAL_IMPURE,
+            count: 4,
+        },
+        0,
+    );
+
+    let mut buffer = vec![SimDelta::dummy(); 256];
+    let mut cycles = 0;
+    for _ in 0..60 {
+        sim.tick_blocking();
+        let deltas = poll(&mut sim, &mut buffer);
+        for d in &deltas {
+            if d.delta_type == DeltaType::CycleComplete {
+                cycles += 1;
+                let payload = unsafe { d.payload.cycle };
+                assert_eq!(payload.input_item_0, ITEM_RAW_COAL_IMPURE);
+                assert_eq!(payload.input_count_0, 4);
+                assert_eq!(payload.output_item_0, ITEM_COAL);
+                assert_eq!(payload.output_count_0, 1);
+                assert_eq!(payload.output_item_1, ITEM_GANGUE);
+                assert_eq!(payload.output_count_1, 3);
+            }
+        }
+    }
+    assert_eq!(cycles, 1, "un cycle de purification après 60 ticks");
+
+    let machine = sim.machines.get(&p).unwrap();
+    let coal: u16 = machine
+        .output
+        .iter()
+        .filter(|s| s.item_id == ITEM_COAL)
+        .map(|s| s.count)
+        .sum();
+    let gangue: u16 = machine
+        .output
+        .iter()
+        .filter(|s| s.item_id == ITEM_GANGUE)
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(coal, 1, "1 concentré produit");
+    assert_eq!(gangue, 3, "3 gangue produites dans le même cycle");
+    assert!(
+        machine.input.iter().all(|s| s.is_empty()),
+        "l'entrée est consommée une seule fois"
+    );
+}
+
+#[test]
+fn purifier_output_full_preserves_input() {
+    let mut sim = sim_with_threads();
+    let p = bp(0, 0, 0);
+    sim.add_machine(p, MachineType::Purifier);
+    power_machine(&mut sim, p);
+
+    // Sortie pleine de gangue (4 slots × 99) : le concentré n'a aucune
+    // place → OutputFull AVANT consommation de l'entrée (piège known du
+    // plan 6b : pas de matière détruite).
+    {
+        let machine = sim.machines.get_mut(&p).unwrap();
+        for slot in machine.output.iter_mut() {
+            *slot = ItemStack {
+                item_id: ITEM_GANGUE,
+                count: 99,
+            };
+        }
+    }
+    assert!(sim.set_machine_recipe(p, 36));
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_RAW_COAL_IMPURE,
+            count: 4,
+        },
+        0,
+    );
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+    let deltas = poll(&mut sim, &mut buffer);
+
+    assert!(
+        deltas.iter().any(|d| {
+            d.delta_type == DeltaType::MachineStateChange
+                && unsafe { d.payload.state_change }.new_state == MachineState::OutputFull
+        }),
+        "OutputFull attendu quand les sorties sont pleines"
+    );
+    assert!(
+        !deltas
+            .iter()
+            .any(|d| d.delta_type == DeltaType::CycleComplete),
+        "aucun cycle ne se termine avec les sorties pleines"
+    );
+
+    // L'entrée est intacte
+    let machine = sim.machines.get(&p).unwrap();
+    let raw: u16 = machine
+        .input
+        .iter()
+        .filter(|s| s.item_id == ITEM_RAW_COAL_IMPURE)
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(
+        raw, 4,
+        "l'entrée n'est pas consommée quand la sortie est pleine"
+    );
+}
+
+#[test]
+fn mixer_concrete_with_gangue() {
+    let mut sim = sim_with_threads();
+    let p = bp(0, 0, 0);
+    sim.add_machine(p, MachineType::Mixer);
+    power_machine(&mut sim, p);
+    // Recette 68 : 1 ciment + 2 gangue → 2 béton (agrégat gangue)
+    assert!(sim.set_machine_recipe(p, 68));
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_CEMENT,
+            count: 1,
+        },
+        0,
+    );
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_GANGUE,
+            count: 2,
+        },
+        1,
+    );
+
+    let mut buffer = vec![SimDelta::dummy(); 256];
+    let mut cycles = 0;
+    for _ in 0..80 {
+        sim.tick_blocking();
+        let deltas = poll(&mut sim, &mut buffer);
+        for d in &deltas {
+            if d.delta_type == DeltaType::CycleComplete {
+                cycles += 1;
+                let payload = unsafe { d.payload.cycle };
+                assert_eq!(payload.input_item_0, ITEM_CEMENT);
+                assert_eq!(payload.input_count_0, 1);
+                assert_eq!(payload.input_item_1, ITEM_GANGUE);
+                assert_eq!(payload.input_count_1, 2);
+                assert_eq!(payload.output_item_0, ITEM_CONCRETE);
+                assert_eq!(payload.output_count_0, 2);
+                assert_eq!(payload.output_item_1, 0);
+            }
+        }
+    }
+    assert_eq!(cycles, 1, "un cycle béton après 80 ticks");
+}
+
+#[test]
+fn fuel_table_purity_yield() {
+    // Table de combustibles phase 6b : le charbon brut vaut proportionnellement
+    // à sa pureté (charbon purifié = 4 unités de chaleur).
+    assert_eq!(fuel_heat(ITEM_COAL), 4);
+    assert_eq!(fuel_heat(ITEM_RAW_COAL_PURE), 4);
+    assert_eq!(fuel_heat(202), 3); // rich
+    assert_eq!(fuel_heat(201), 2); // normal
+    assert_eq!(fuel_heat(ITEM_RAW_COAL_IMPURE), 1);
+    assert_eq!(fuel_heat(999), 0, "item non combustible");
+    assert_eq!(BOIL_FUEL_HEAT, 4, "1 ébullition = 1 équivalent charbon");
+}
+
+#[test]
+fn boiler_boils_with_impure_coal() {
+    let mut sim = sim_with_threads();
+    sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Boiler);
+    sim.add_machine(bp(0, 0, 0), MachineType::Boiler);
+    {
+        let node = sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap();
+        node.fluid_type = FluidType::Water;
+        node.volume = 100;
+    }
+    // 4 charbons bruts impurs = 4 unités de chaleur = 1 ébullition
+    // (rendement proportionnel à la pureté).
+    sim.machine_put_input(
+        bp(0, 0, 0),
+        ItemStack {
+            item_id: ITEM_RAW_COAL_IMPURE,
+            count: 4,
+        },
+        0,
+    );
+
+    for _ in 0..(BOIL_TEMPERATURE as u32 + 5) {
+        sim.tick_blocking();
+    }
+
+    let boiler = sim.fluid_grid.get_node(bp(0, 0, 0)).unwrap();
+    assert_eq!(
+        boiler.fluid_type,
+        FluidType::Steam,
+        "l'ébullition a lieu avec du charbon brut impur"
+    );
+    let remaining: u16 = sim
+        .machines
+        .get(&bp(0, 0, 0))
+        .unwrap()
+        .input
+        .iter()
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(
+        remaining, 0,
+        "les 4 charbons impurs sont consommés pour 1 ébullition"
+    );
+}
