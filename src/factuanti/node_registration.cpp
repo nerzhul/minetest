@@ -197,15 +197,9 @@ extern "C" void itemRegisterCallback(const ItemDefPod *pod)
 		return;
 	}
 
-	// Phase 6 : items adossés à des nodes (solar_panel, battery...) —
-	// le node est déjà enregistré comme item ITEM_NODE de même nom
-	// (registerNodesFromRust) ; réenregistrer collisionnerait.
-	if (getNodeFactuantiInfo(pod->name)) {
-		verbosestream << "Factuanti: item '" << pod->name
-				<< "' is node-backed, skipping item registration"
-				<< std::endl;
-		return;
-	}
+	// F03 step 3: get_item_definitions emits PLAIN items only — node-backed
+	// items are registered as ITEM_NODE through the node path, so the two
+	// registration sets are disjoint by construction and no skip is needed.
 
 	ItemDefinition def;
 	def.name = pod->name;

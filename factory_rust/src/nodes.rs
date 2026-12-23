@@ -991,18 +991,23 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
 /// content/) correspond to the order below, starting at 1:
 /// 1 = iron_ore_item, 2 = iron_ingot, 3 = iron_plate, 4 = gear, 5 = coal.
 pub fn get_item_definitions() -> Vec<ItemDefPod> {
-    // Phase 6: built from the full registry (content/items.rs) — strings go
-    // through store_string (null-terminated CString, FFI contract: the C++
-    // copies during the callback).
+    // F03 step 3: disjoint registration — emit PLAIN items only. Node-backed
+    // items are registered as ITEM_NODE by get_node_definitions, so C++ never
+    // registers an ItemDefinition twice. A registry entry whose name is a
+    // known node is node-backed and is skipped here.
     let registry = crate::content::items::ItemRegistry::load();
+    let node_registry = crate::content::node_registry();
     let mut defs = Vec::with_capacity(registry.len());
     for item in registry.all() {
+        if node_registry.get(item.name).is_some() {
+            continue; // node-backed: registered via the node path
+        }
         defs.push(ItemDefPod {
             name: store_string(item.name),
             description: store_string(item.display_name),
             inventory_image: store_string(item.texture),
             stack_max: item.stack_max,
-            item_type: 0, // craft (node-backed items are skipped C++-side)
+            item_type: 0, // craft
         });
     }
     defs

@@ -55,6 +55,13 @@ pub struct NodeDef {
     /// True when param2 (& 0x07) carries a facedir/direction (belts and
     /// logistics nodes orient; machines and static nodes do not today).
     pub param2_facedir: bool,
+    /// Native item stack limit — the single source for both the engine
+    /// node-item registration and the derived unified registry entry (F03).
+    pub stack_max: u32,
+    /// F03 unified-registry simulation id for an obtainable node-backed item.
+    /// None for a non-obtainable node (ore deposits drop raw items; water/
+    /// dirt terrain is mapgen-only). Explicit allocation, never positional.
+    pub item_ref: Option<u16>,
 }
 
 impl NodeDef {
@@ -71,6 +78,10 @@ impl NodeDef {
             container: false,
             placeable: false,
             param2_facedir: false,
+            // F03: every node has a native item stack limit (engine
+            // registration); 99 matches the current C++ node-item limit.
+            stack_max: 99,
+            item_ref: None,
         }
     }
 
@@ -156,7 +167,7 @@ impl NodeRegistry {
             d
         }
 
-        let nodes = vec![
+        let mut nodes = vec![
             // Machines.
             machine("factuanti:miner_mk1", MachineType::Miner),
             machine("factuanti:furnace_mk1", MachineType::Furnace),
@@ -213,6 +224,45 @@ impl NodeRegistry {
             // Container.
             container("factuanti:chest"),
         ];
+
+        // F03 explicit allocation: simulation IDs for obtainable node-backed
+        // items. Preserved (already published): stone=3, solar_panel=60,
+        // battery=61. New obtainable factory nodes take 300+ (never derived
+        // from position). Non-obtainable nodes keep item_ref=None: ore
+        // deposits (mined for raw-item drops, ids 200-259) and water/dirt
+        // terrain (mapgen-only).
+        const NODE_ITEM_IDS: &[(&str, u16)] = &[
+            ("factuanti:stone", 3),
+            ("factuanti:solar_panel", 60),
+            ("factuanti:battery", 61),
+            ("factuanti:miner_mk1", 300),
+            ("factuanti:furnace_mk1", 301),
+            ("factuanti:assembler_mk1", 302),
+            ("factuanti:electric_furnace", 303),
+            ("factuanti:mixer", 304),
+            ("factuanti:refinery", 305),
+            ("factuanti:enricher", 306),
+            ("factuanti:purifier_mk1", 307),
+            ("factuanti:generator_coal", 308),
+            ("factuanti:boiler", 309),
+            ("factuanti:belt_mk1", 310),
+            ("factuanti:power_pole", 311),
+            ("factuanti:wind_turbine", 312),
+            ("factuanti:pipe", 313),
+            ("factuanti:pump", 314),
+            ("factuanti:tank", 315),
+            ("factuanti:steam_turbine", 316),
+            ("factuanti:sorter", 317),
+            ("factuanti:merger", 318),
+            ("factuanti:splitter", 319),
+            ("factuanti:chest", 320),
+        ];
+        for (name, id) in NODE_ITEM_IDS {
+            if let Some(d) = nodes.iter_mut().find(|n| n.name == *name) {
+                d.item_ref = Some(*id);
+            }
+        }
+
         NodeRegistry { nodes }
     }
 

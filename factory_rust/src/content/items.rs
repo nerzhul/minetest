@@ -27,7 +27,7 @@ pub struct ItemRegistry {
 
 impl ItemRegistry {
     pub fn load() -> Self {
-        let items = vec![
+        let mut items = vec![
             // Tier 0: surface resources
             GameItem {
                 id: 2,
@@ -35,18 +35,6 @@ impl ItemRegistry {
                 display_name: "Coal",
                 texture: "factuanti_item_coal.png",
                 stack_max: 999,
-                tier: 0,
-            },
-            // Stone is node-backed (the factuanti:stone node auto-registers
-            // the ITEM_NODE; C++ skips re-registering it). It is in the
-            // registry so the concrete chain can consume it as aggregate.
-            // stack_max matches the C++ ITEM_NODE limit (99).
-            GameItem {
-                id: 3,
-                name: "factuanti:stone",
-                display_name: "Stone",
-                texture: "factuanti_stone.png",
-                stack_max: 99,
                 tier: 0,
             },
             // Tier 1: basic ores
@@ -220,23 +208,6 @@ impl ItemRegistry {
                 display_name: "Silver Ingot",
                 texture: "factuanti_item_silver_ingot.png",
                 stack_max: 999,
-                tier: 2,
-            },
-            // Tier 2: renewable energy (node-backed items)
-            GameItem {
-                id: 60,
-                name: "factuanti:solar_panel",
-                display_name: "Solar Panel",
-                texture: "factuanti_item_solar_panel.png",
-                stack_max: 99,
-                tier: 2,
-            },
-            GameItem {
-                id: 61,
-                name: "factuanti:battery",
-                display_name: "Battery",
-                texture: "factuanti_item_battery.png",
-                stack_max: 99,
                 tier: 2,
             },
             // Tier 3: gold and advanced electronics
@@ -653,6 +624,25 @@ impl ItemRegistry {
             },
         ];
 
+        // F03: derive node-backed entries from the node registry (the single
+        // source of truth for obtainable node items). display_name/texture/
+        // tier are unused for node-backed items — C++ skips their item
+        // registration (the node auto-registers the ITEM_NODE) and dropdowns
+        // render `name`. The authoritative fields (id, name, stack_max) come
+        // from NodeDef; non-obtainable nodes (item_ref None) are absent.
+        for node in super::node_registry().all() {
+            if let Some(id) = node.item_ref {
+                items.push(GameItem {
+                    id,
+                    name: node.name,
+                    display_name: node.name,
+                    texture: "",
+                    stack_max: node.stack_max,
+                    tier: 0,
+                });
+            }
+        }
+
         Self { items }
     }
 
@@ -780,5 +770,34 @@ mod tests {
             "raw_coal_normal missing"
         );
         assert!(entries.iter().any(|e| e.id == 260), "gangue missing");
+    }
+
+    /// F03 steps 1-2: obtainable node-backed items are derived from the node
+    /// registry with their allocated ids; non-obtainable nodes are absent and
+    /// no id is duplicated across the unified registry.
+    #[test]
+    fn node_backed_entries_derived_from_registry() {
+        let reg = ItemRegistry::load();
+        // Preserved published ids.
+        assert_eq!(reg.name_to_id("factuanti:stone"), 3);
+        assert_eq!(reg.name_to_id("factuanti:solar_panel"), 60);
+        assert_eq!(reg.name_to_id("factuanti:battery"), 61);
+        // Newly allocated factory nodes (300+).
+        assert_eq!(reg.name_to_id("factuanti:miner_mk1"), 300);
+        assert_eq!(reg.name_to_id("factuanti:belt_mk1"), 310);
+        assert_eq!(reg.name_to_id("factuanti:chest"), 320);
+        // Derived entries carry the node stack limit.
+        assert_eq!(reg.stack_max_of(300), Some(99));
+        assert_eq!(reg.stack_max_of(320), Some(99));
+        // Non-obtainable nodes are absent (ore deposits drop raw items;
+        // water/dirt terrain is mapgen-only).
+        assert_eq!(reg.name_to_id("factuanti:ore_iron"), 0);
+        assert_eq!(reg.name_to_id("factuanti:water_source"), 0);
+        // No duplicate ids in the unified registry.
+        let mut ids: Vec<u16> = reg.all().iter().map(|i| i.id).collect();
+        let n = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "duplicate registry ids");
     }
 }
