@@ -267,28 +267,6 @@ impl Machine {
         None
     }
 
-    /// Adds `count` of `item` to the output (slot found by
-    /// find_output_slot). Returns false if there is no room for the full
-    /// amount — callers pre-check, so a partial stack is never written.
-    fn produce_to_output(&mut self, item: u16, count: u16) -> bool {
-        let Some(idx) = self.find_output_slot(item, count) else {
-            return false;
-        };
-        let stack = &mut self.output[idx];
-        let limit = stack_limit(item);
-        if stack.is_empty() {
-            *stack = ItemStack {
-                item_id: item,
-                count,
-            };
-        } else {
-            // find_output_slot already guaranteed `count` fits; the clamp
-            // is a safety net only.
-            stack.count = ((stack.count as u32) + (count as u32)).min(limit) as u16;
-        }
-        true
-    }
-
     fn tick_process(&mut self, recipes: &RecipeRegistry, deltas: &mut Vec<SimDelta>) {
         // F04 hint-only worker: a completed cycle waits for the drained-batch
         // commit. While pending, do not advance, re-check, or re-hint — the
@@ -408,13 +386,22 @@ impl Machine {
         // (set by the C++ via factory_set_miner_target — the node below
         // the drill). Without a target: stopped.
 
+        // F07 hint-only worker: a completed mining cycle waits for the
+        // drained-batch commit. While pending, do not advance, re-check or
+        // re-hint — the batch owns the authoritative native deposit decrement
+        // + output (native-wins); the worker never mutates the deposit.
+        if self.cycle_pending {
+            return;
+        }
+
         // No deposit under the drill?
         if self.miner_target_item == 0 {
             self.set_state(MachineState::NoInput, deltas);
             return;
         }
 
-        // Deposit exhausted (the C++ replaced the node with stone)?
+        // Deposit exhausted (the batch mirrored the native counter back to
+        // zero)?
         if self.miner_ore_remaining == 0 {
             self.set_state(MachineState::NoInput, deltas);
             return;
@@ -431,18 +418,20 @@ impl Machine {
         self.progress += 1;
         deltas.push(SimDelta::machine_progress(self.pos, self.progress));
 
-        // Mining cycle finished: produce 1 raw item of the target (Rust
-        // mutation + C++ view delta). The C++ mirror decrements
-        // ore_remaining in the deposit meta and replaces the node with
-        // stone at 0.
+        // Mining cycle finished: F07 hint-only — hold progress at the cycle
+        // length, mark the cycle pending and emit the extraction hint. The
+        // drained batch (runDrainedBatch -> OP_KIND_MINER_EXTRACT) owns the
+        // authoritative native deposit decrement + output and mirrors the new
+        // native counter back into this derived hint. The worker never
+        // decrements the mirror nor produces (that dual authority was the F07
+        // duplication bug).
         if self.progress >= MINER_CYCLE_TICKS {
-            self.progress = 0;
-            self.miner_ore_remaining = self.miner_ore_remaining.saturating_sub(1);
-            self.produce_to_output(self.miner_target_item, 1);
+            self.progress = MINER_CYCLE_TICKS;
+            self.cycle_pending = true;
             deltas.push(SimDelta::cycle_complete(
                 self.pos,
                 [(0, 0); 4],                                           // no input
-                [(self.miner_target_item, 1), (0, 0), (0, 0), (0, 0)], // produces 1 raw
+                [(self.miner_target_item, 1), (0, 0), (0, 0), (0, 0)], // hint: 1 raw
             ));
         }
     }

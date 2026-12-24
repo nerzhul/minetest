@@ -402,9 +402,16 @@ public:
 	/// completed during the last `pollAndApplyDeltas`, collected as hints (the
 	/// hint-only worker no longer mirrors the cycle itself). The Server drains
 	/// these and runs them through the persistence adapter's `runDrainedBatch`
-	/// (one durable adapter transaction per drained batch). Miners are excluded
-	/// — they keep the eager native deposit/output path until F07 (WP4).
+	/// (one durable adapter transaction per drained batch).
 	std::vector<v3s16> drainCyclePositions();
+
+	/// F07 drained-batch live path: the drill positions whose mining cycle
+	/// completed during the last `pollAndApplyDeltas`, collected as extraction
+	/// hints. The Server drains these into `runDrainedBatch` as
+	/// `OP_KIND_MINER_EXTRACT` ops — the batch owns the authoritative native
+	/// deposit decrement + output (native-wins); the hint-only worker never
+	/// mutates the deposit.
+	std::vector<v3s16> drainMinerPositions();
 
 	/// Machine posée (hook onMapEditEvent MEET_ADDNODE).
 	void onMachinePlaced(v3s16 pos, uint8_t machine_type);
@@ -570,11 +577,14 @@ private:
 	/// during pollAndApplyDeltas, drained by the Server into runDrainedBatch.
 	std::vector<v3s16> m_pending_cycle_positions;
 
+	/// F07 drained-batch live path: drill positions whose mining cycle
+	/// completed, collected during pollAndApplyDeltas, drained by the Server
+	/// into runDrainedBatch as OP_KIND_MINER_EXTRACT ops.
+	std::vector<v3s16> m_pending_miner_positions;
+
 	void buildItemMaps();
 	void applyDelta(const SimDeltaPod &delta, ServerEnvironment *env);
-	void applyCycleComplete(const SimDeltaPod &delta, ServerEnvironment *env);
 	void applyInventory(const SimDeltaPod &delta, ServerEnvironment *env);
-	void applyMinerOreDepletion(ServerEnvironment *env, v3s16 machine_pos);
 };
 
 /// Result of the engine-side default dig for a Factuanti node. The caller

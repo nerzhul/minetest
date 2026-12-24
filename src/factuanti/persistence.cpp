@@ -535,12 +535,16 @@ bool NativePersistenceAdapter::batchPrepare(
 	// The caller pre-allocates the buffers; the adapter fills the counts.
 	static std::vector<FactoryStoreRefPod> stores_storage;
 	static std::vector<FactoryInvWritePod> writes_storage;
+	static std::vector<FactoryMetaWritePod> meta_writes_storage;
 	stores_storage.resize(256);
 	writes_storage.resize(2048);
+	meta_writes_storage.resize(256);
 	out.stores = stores_storage.data();
 	out.stores_cap = stores_storage.size();
 	out.writes = writes_storage.data();
 	out.writes_cap = writes_storage.size();
+	out.meta_writes = meta_writes_storage.data();
+	out.meta_writes_cap = meta_writes_storage.size();
 	const uint32_t st = factory_batch_prepare_locked(m_handle,
 			hints.data(), hints.size(), providerThunk, this, &out);
 	if (st != 0) {
@@ -593,13 +597,15 @@ bool NativePersistenceAdapter::runDrainedBatch(
 		return false;
 	}
 
-	// 3. Apply the approved native writes (field-scoped, full slot values).
+	// 3. Apply the approved native writes (field-scoped, full slot values),
+	//    then the F07 deposit counter metadata writes.
 	applyWrites(out.writes, out.write_count);
+	applyMetaWrites(out.meta_writes, out.meta_write_count);
 
 	// 4. Grouped durable save of the touched map blocks (one database; the
 	//    engine save is acknowledged only after its durable write succeeds).
-	const std::vector<v3s16> blocks =
-			touchedBlocks(out.writes, out.write_count);
+	const std::vector<v3s16> blocks = touchedBlocks(out.writes,
+			out.write_count, out.meta_writes, out.meta_write_count);
 	if (!blocks.empty() && !saveMapBlocks(blocks)) {
 		errorstream << "Factuanti: persistence: grouped map save failed — "
 				"batch left prepared, not committed" << std::endl;
@@ -686,6 +692,47 @@ uint32_t NativePersistenceAdapter::applyWrites(const FactoryInvWritePod *writes,
 	return applied;
 }
 
+uint32_t NativePersistenceAdapter::applyMetaWrites(const FactoryMetaWritePod *writes,
+		uint32_t count)
+{
+	if (!m_env || !writes) {
+		return 0;
+	}
+	ServerMap &map = m_env->getServerMap();
+	uint32_t applied = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		const FactoryMetaWritePod &write = writes[i];
+		const v3s16 pos(write.x, write.y, write.z);
+		std::string key(
+			reinterpret_cast<const char *>(write.key),
+				strnlen(reinterpret_cast<const char *>(write.key),
+						sizeof(write.key)));
+		if (key.empty()) {
+			continue;
+		}
+		NodeMetadata *meta = map.getNodeMetadata(pos);
+		if (!meta) {
+			continue;
+		}
+		// The value is the NUL-terminated field value; value_len bytes are
+		// the intended payload (the decimal deposit counter), clamped to the
+		// buffer so a corrupt length never reads past it.
+		const uint32_t vlen =
+			std::min(write.value_len, (uint32_t)sizeof(write.value));
+		const std::string value(
+			reinterpret_cast<const char *>(write.value), vlen);
+		if (meta->getString(key) != value) {
+			meta->setString(key, value);
+			++applied;
+		}
+		MapEditEvent event;
+		event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
+		event.setPositionModified(pos);
+		map.dispatchEvent(event);
+	}
+	return applied;
+}
+
 bool NativePersistenceAdapter::saveMapBlocks(
 		const std::vector<v3s16> &block_positions)
 {
@@ -729,18 +776,29 @@ bool NativePersistenceAdapter::verifyStoreHash(const std::vector<uint8_t> &key,
 }
 
 std::vector<v3s16> NativePersistenceAdapter::touchedBlocks(
-		const FactoryInvWritePod *writes, uint32_t count) const
+		const FactoryInvWritePod *writes, uint32_t write_count,
+		const FactoryMetaWritePod *meta_writes, uint32_t meta_write_count) const
 {
 	std::vector<v3s16> blocks;
-	if (!writes) {
-		return blocks;
-	}
-	for (uint32_t i = 0; i < count; ++i) {
-		const v3s16 block = blockPosOf(
-				v3s16(writes[i].x, writes[i].y, writes[i].z));
+	auto add_block = [&blocks](const v3s16 &pos) {
+		const v3s16 block = blockPosOf(pos);
 		if (std::find(blocks.begin(), blocks.end(), block) ==
 				blocks.end()) {
 			blocks.push_back(block);
+		}
+	};
+	if (writes) {
+		for (uint32_t i = 0; i < write_count; ++i) {
+			add_block(v3s16(writes[i].x, writes[i].y, writes[i].z));
+		}
+	}
+	// F07: the deposit counter lives in the deposit node's metadata, which may
+	// be in a different block than the drill (the node below can cross a block
+	// boundary); those blocks must be durably saved too.
+	if (meta_writes) {
+		for (uint32_t i = 0; i < meta_write_count; ++i) {
+			add_block(
+					v3s16(meta_writes[i].x, meta_writes[i].y, meta_writes[i].z));
 		}
 	}
 	return blocks;

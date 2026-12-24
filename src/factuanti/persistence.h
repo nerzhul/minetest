@@ -130,6 +130,13 @@ public:
 	uint32_t applyWrites(const FactoryInvWritePod *writes,
 			uint32_t count);
 
+	/// Apply a prepare result's native node-metadata writes (F07: the deposit
+	/// `ore_remaining` counter). Sets each nodemeta field to its exact value.
+	/// Returns the number of writes applied. Must run with the environment
+	/// locked.
+	uint32_t applyMetaWrites(const FactoryMetaWritePod *writes,
+			uint32_t count);
+
 	/// Grouped durable save of the touched map blocks (one database; the
 	/// engine save is acknowledged only after its durable write succeeds).
 	/// Returns false when any block failed.
@@ -141,9 +148,11 @@ public:
 	bool verifyStoreHash(const std::vector<uint8_t> &key,
 			const std::array<uint8_t, 32> &expected_hash);
 
-	/// The distinct map block positions touched by a write plan.
+	/// The distinct map block positions touched by a write plan (inventory
+	/// writes plus F07 deposit metadata writes).
 	std::vector<v3s16> touchedBlocks(const FactoryInvWritePod *writes,
-			uint32_t count) const;
+			uint32_t write_count, const FactoryMetaWritePod *meta_writes,
+			uint32_t meta_write_count) const;
 
 private:
 	// The provider thunk (static → member scratch): serves the live native

@@ -886,12 +886,27 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 		if (m_persistence) {
 			const std::vector<v3s16> cycle_positions =
 					m_factory_bridge->drainCyclePositions();
-			if (!cycle_positions.empty()) {
+			const std::vector<v3s16> miner_positions =
+					m_factory_bridge->drainMinerPositions();
+			if (!cycle_positions.empty() || !miner_positions.empty()) {
 				std::vector<FactoryBatchOpPod> hints;
-				hints.reserve(cycle_positions.size());
+				hints.reserve(cycle_positions.size() + miner_positions.size());
 				for (const v3s16 &p : cycle_positions) {
 					FactoryBatchOpPod op{};
 					op.kind = 1; // OP_KIND_CYCLE_COMPLETE
+					op.x = p.X;
+					op.y = p.Y;
+					op.z = p.Z;
+					hints.push_back(op);
+				}
+				// F07: drill extractions run through the same durable batch
+				// (OP_KIND_MINER_EXTRACT); the batch reads the native deposit
+				// counter, applies the native-wins decrement + output and
+				// mirrors the new counter back — the worker never mutates the
+				// deposit, so two drills cannot duplicate it.
+				for (const v3s16 &p : miner_positions) {
+					FactoryBatchOpPod op{};
+					op.kind = 3; // OP_KIND_MINER_EXTRACT
 					op.x = p.X;
 					op.y = p.Y;
 					op.z = p.Z;

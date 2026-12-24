@@ -3446,7 +3446,12 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 z: miner_pos.z,
                 machine_type: machine.machine_type as u32,
                 state: machine.state as u32,
-                progress: machine.progress,
+                // The extraction consumes the completed cycle: the hint-only
+                // worker held progress at the cycle length, so the committed
+                // poststate resets it to zero (the batch delta is applied
+                // through restore_persistence_sections, which also clears
+                // cycle_pending).
+                progress: 0,
                 recipe_id: machine.recipe_id,
                 input: machine.input.map(|s| (s.item_id, s.count)),
                 output: post.output.map(|s| (s.item_id, s.count)),

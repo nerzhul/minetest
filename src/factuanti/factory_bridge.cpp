@@ -114,6 +114,7 @@ void FactoryBridge::pollAndApplyDeltas(ServerEnvironment *env)
 	// Server drains these into runDrainedBatch right after this call; clearing
 	// here also bounds the set if no persistence adapter drains it.
 	m_pending_cycle_positions.clear();
+	m_pending_miner_positions.clear();
 
 	const u32 count = factory_poll_deltas(m_handle, m_delta_buffer.get(),
 			m_delta_buffer_capacity);
@@ -139,6 +140,16 @@ std::vector<v3s16> FactoryBridge::drainCyclePositions()
 	// batch); the member is left empty for the next poll.
 	std::vector<v3s16> positions;
 	positions.swap(m_pending_cycle_positions);
+	return positions;
+}
+
+std::vector<v3s16> FactoryBridge::drainMinerPositions()
+{
+	// F07: move the collected drill-extraction hints out (the Server runs them
+	// through the durable batch as OP_KIND_MINER_EXTRACT); the member is left
+	// empty for the next poll.
+	std::vector<v3s16> positions;
+	positions.swap(m_pending_miner_positions);
 	return positions;
 }
 
@@ -169,15 +180,18 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 		break;
 	}
 	case DTP_CYCLE_COMPLETE: {
-		// F04 hint-only worker: a recipe-machine cycle completion is collected
-		// as a drained-batch hint — the durable batch (runDrainedBatch) owns the
-		// authoritative native+Rust mutation. Miners keep the eager native
-		// deposit/output path until F07 (WP4) reworks deposit authority.
+		// F04/F07 hint-only workers: a cycle completion — recipe machine or
+		// drill alike — is collected as a drained-batch hint; the durable batch
+		// (runDrainedBatch) owns the authoritative native+Rust mutation. Drills
+		// go to the miner hint list (drained as OP_KIND_MINER_EXTRACT): the
+		// batch owns the native deposit decrement + output (native-wins), so
+		// the worker never mirrors the cycle and the dual-authority decrement
+		// that let two drills duplicate a deposit is gone.
 		const NodeDefManager *nodedef =
 				env->getGameDef()->getNodeDefManager();
 		const std::string name = nodedef->get(map.getNode(pos)).name;
 		if (machineTypeFromNodeName(name) == MTP_MINER) {
-			applyCycleComplete(delta, env);
+			m_pending_miner_positions.push_back(pos);
 		} else {
 			m_pending_cycle_positions.push_back(pos);
 		}
@@ -254,194 +268,6 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 		break;
 	}
 	}
-}
-
-// Consomme `count` d'un item dans la liste "input" de la vue C++ — miroir
-// de la consommation déjà effectuée par la simulation Rust.
-static void consumeInputStack(const FactoryBridge &bridge, Inventory *inv,
-		uint16_t item_id, uint16_t count, v3s16 pos)
-{
-	if (item_id == 0 || count == 0)
-		return;
-
-	const std::string item_name = bridge.itemIdToName(item_id);
-	if (item_name.empty()) {
-		warningstream << "Factuanti: CycleComplete: unknown input item id "
-				<< item_id << std::endl;
-		return;
-	}
-
-	InventoryList *list = inv->getList("input");
-	if (!list) {
-		warningstream << "Factuanti: CycleComplete: node at (" << pos.X
-				<< "," << pos.Y << "," << pos.Z
-				<< ") has no \"input\" list" << std::endl;
-		return;
-	}
-
-	bool consumed = false;
-	for (u32 i = 0; i < list->getSize(); i++) {
-		ItemStack &stack = list->getItem(i);
-		if (stack.name == item_name && stack.count >= count) {
-			stack.count -= count;
-			if (stack.count == 0)
-				list->deleteItem(i);
-			consumed = true;
-			break;
-		}
-	}
-	if (!consumed) {
-		// Vue désynchronisée de la simulation Rust : on signale au lieu
-		// d'inventer de la matière.
-		warningstream << "Factuanti: CycleComplete: input not found in node "
-				"metadata view at (" << pos.X << "," << pos.Y << ","
-				<< pos.Z << ")" << std::endl;
-	}
-}
-
-// Ajoute `count` d'un item dans la liste "output" de la vue C++.
-static void produceOutputStack(const FactoryBridge &bridge, Inventory *inv,
-		uint16_t item_id, uint16_t count, v3s16 pos,
-		const IItemDefManager *itemdef)
-{
-	if (item_id == 0 || count == 0)
-		return;
-
-	const std::string item_name = bridge.itemIdToName(item_id);
-	if (item_name.empty()) {
-		warningstream << "Factuanti: CycleComplete: unknown output item id "
-				<< item_id << std::endl;
-		return;
-	}
-
-	InventoryList *list = inv->getList("output");
-	if (!list) {
-		warningstream << "Factuanti: CycleComplete: node at (" << pos.X
-				<< "," << pos.Y << "," << pos.Z
-				<< ") has no \"output\" list" << std::endl;
-		return;
-	}
-
-	const ItemStack produced(item_name, count, 0, itemdef);
-	const ItemStack leftover = list->addItem(produced);
-	if (!leftover.empty()) {
-		warningstream << "Factuanti: CycleComplete: output list full, "
-				<< leftover.count << " " << item_name << " lost" << std::endl;
-	}
-}
-
-void FactoryBridge::applyCycleComplete(const SimDeltaPod &delta,
-		ServerEnvironment *env)
-{
-	const CyclePayloadPod &cycle = delta.payload.cycle;
-	const v3s16 pos(delta.pos.x, delta.pos.y, delta.pos.z);
-
-	ServerMap &map = env->getServerMap();
-	NodeMetadata *meta = map.getNodeMetadata(pos);
-	if (!meta) {
-		// Machine déjà retirée (ou jamais créées) : on ignore le delta.
-		return;
-	}
-
-	Inventory *inv = meta->getInventory();
-	if (!inv)
-		return;
-
-	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
-
-	// Phase 6b / F11: up to 4 inputs and 4 outputs per cycle (purification:
-	// concentrate + gangue; solar: glass + silver + copper). The Rust machine
-	// has already mutated its state — this is only the C++ view mirror.
-	consumeInputStack(*this, inv, cycle.input_item_0, cycle.input_count_0,
-			pos);
-	consumeInputStack(*this, inv, cycle.input_item_1, cycle.input_count_1,
-			pos);
-	consumeInputStack(*this, inv, cycle.input_item_2, cycle.input_count_2,
-			pos);
-	consumeInputStack(*this, inv, cycle.input_item_3, cycle.input_count_3,
-			pos);
-	produceOutputStack(*this, inv, cycle.output_item_0, cycle.output_count_0,
-			pos, itemdef);
-	produceOutputStack(*this, inv, cycle.output_item_1, cycle.output_count_1,
-			pos, itemdef);
-	produceOutputStack(*this, inv, cycle.output_item_2, cycle.output_count_2,
-			pos, itemdef);
-	produceOutputStack(*this, inv, cycle.output_item_3, cycle.output_count_3,
-			pos, itemdef);
-
-	// Persistance (dirty flag) + sync client via la file d'événements.
-	MapEditEvent event;
-	event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
-	event.setPositionModified(pos);
-	map.dispatchEvent(event);
-
-	// Phase 6b : foreuse — miroir de l'épuisement du gisement (node en
-	// dessous), remplacé par de la pierre quand il est à sec.
-	const NodeDefManager *nodedef = env->getGameDef()->getNodeDefManager();
-	const std::string machine_name = nodedef->get(map.getNode(pos)).name;
-	if (machine_name.find("miner") != std::string::npos)
-		applyMinerOreDepletion(env, pos);
-}
-
-// F07/6b: decrement the native ore counter under the drill and, when the
-// deposit is exhausted, replace the node with stone and clear the drill. The
-// node metadata (ore_remaining) is the single storage-of-record counter; this
-// adapter is the only native decrementer on the drill path. A successful
-// extraction reports discovery with the deposit's base resource id (never the
-// raw grade id); refusals and the exhausted deposit report nothing.
-void FactoryBridge::applyMinerOreDepletion(ServerEnvironment *env,
-		v3s16 machine_pos)
-{
-	ServerMap &map = env->getServerMap();
-	const NodeDefManager *nodedef = env->getGameDef()->getNodeDefManager();
-
-	const v3s16 ore_pos(machine_pos.X, machine_pos.Y - 1, machine_pos.Z);
-	const std::string ore_name = nodedef->get(map.getNode(ore_pos)).name;
-	if (!isOreNodeName(ore_name))
-		return;
-
-	NodeMetadata *meta = map.getNodeMetadata(ore_pos);
-	if (!meta || !meta->contains("ore_remaining"))
-		return;
-
-	s32 remaining = metaGetInt(*meta, "ore_remaining");
-	if (remaining <= 0)
-		return;
-	remaining--;
-	metaSetInt(*meta, "ore_remaining", remaining);
-
-	// F07/6b.4: a successful drill extraction records discovery with the
-	// deposit's base resource id. noteOreMined is idempotent, so firing it on
-	// every cycle triggers the DiscoverOre milestone exactly once.
-	if (const NodeFactuantiInfo *ore_info = getNodeFactuantiInfo(ore_name)) {
-		if (ore_info->drop_item_id > 0)
-			noteOreMined((uint16_t)ore_info->drop_item_id);
-	}
-
-	if (remaining == 0) {
-		// Exhausted deposit: the node becomes normal stone and its metadata
-		// is removed (a node placed here later starts fresh). Clear the drill
-		// target so its derived mirror stops at zero and it cannot keep
-		// producing from the now-stone node.
-		const content_t stone_id = nodedef->getId("factuanti:stone");
-		if (stone_id != CONTENT_IGNORE) {
-			map.setNode(ore_pos, MapNode(stone_id));
-			if (MapBlock *block =
-					map.getBlockNoCreateNoEx(getNodeBlockPos(ore_pos)))
-				block->raiseModified(MOD_STATE_WRITE_NEEDED,
-						MOD_REASON_SET_NODE);
-		}
-		map.removeNodeMetadata(ore_pos);
-
-		if (m_handle)
-			factory_set_miner_target(m_handle, machine_pos.X, machine_pos.Y,
-					machine_pos.Z, 0, 0, 0);
-	}
-
-	MapEditEvent event;
-	event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
-	event.setPositionModified(ore_pos);
-	map.dispatchEvent(event);
 }
 
 void FactoryBridge::applyInventory(const SimDeltaPod &delta,
