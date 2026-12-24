@@ -14,6 +14,7 @@ use crate::content;
 use crate::sim::delta::SimDelta;
 use crate::sim::{BlockPos, FactorySim, ItemStack, MachineType};
 use std::os::raw::c_char;
+use std::os::raw::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -86,7 +87,10 @@ pub extern "C" fn factory_version_string() -> *const c_char {
 // Phase 1 — Node/item registration from Rust
 
 use crate::nodes;
-use crate::types::{CraftDefPod, ItemDefPod, NodeDefPod};
+use crate::types::{
+    CraftDefPod, CraftInputPod, ItemDefPod, NodeDefPod, NodeRegInfoPod, OreDepositPod,
+    OreDigPlanPod,
+};
 
 /// Callback called by Rust for each node to register.
 /// The C++ must copy all the data during this call.
@@ -163,19 +167,36 @@ pub unsafe extern "C" fn factory_register_crafts(callback: Option<CraftRegisterC
         }
         let mut count = 0u32;
         for craft in &crafts {
-            // The CStrings outlive the synchronous callback call (built and
-            // dropped within each iteration).
-            let (Ok(output), Ok(input)) = (
-                std::ffi::CString::new(craft.output.as_str()),
-                std::ffi::CString::new(craft.input.as_str()),
-            ) else {
+            // The output CString, the per-input CStrings and the input pod
+            // array are all owned by this iteration and outlive the
+            // synchronous callback call (built and dropped within it).
+            let Ok(output) = std::ffi::CString::new(craft.output.as_str()) else {
                 continue;
             };
+            let input_names: Vec<std::ffi::CString> = craft
+                .inputs
+                .iter()
+                .map(|(name, _)| std::ffi::CString::new(name.as_str()))
+                .collect::<Result<_, _>>()
+                .unwrap_or_default();
+            if input_names.len() != craft.inputs.len() {
+                // An input name contained an interior NUL; skip this craft.
+                continue;
+            }
+            let input_pods: Vec<CraftInputPod> = craft
+                .inputs
+                .iter()
+                .zip(input_names.iter())
+                .map(|(input, name)| CraftInputPod {
+                    name: name.as_ptr(),
+                    count: input.1,
+                })
+                .collect();
             let pod = CraftDefPod {
                 output: output.as_ptr(),
-                input: input.as_ptr(),
+                inputs: input_pods.as_ptr(),
                 output_count: craft.output_count,
-                input_count: craft.input_count,
+                input_count: input_pods.len() as u16,
             };
             callback(&pod);
             count += 1;
@@ -905,6 +926,47 @@ pub unsafe extern "C" fn factory_node_machine_type(name: *const c_char) -> u8 {
         .machine_type(name)
         .map_or(255, |m| m as u8)
 }
+
+/// Full logical-registration info for a node by exact name (F01 step 6 /
+/// F05) — the single source the C++ map-event adapter consumes instead of
+/// deriving power/fluid/logistics types from name substrings or hardcoding the
+/// belt-speed / power production / capacity content values. Role fields are 255
+/// when the node has no such role; an unregistered name returns all-none/zero.
+///
+/// # Safety
+/// `name` must be a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_node_registration_info(name: *const c_char) -> NodeRegInfoPod {
+    let mut pod = NodeRegInfoPod {
+        machine_type: 255,
+        is_belt: false,
+        belt_speed: 0,
+        power_type: 255,
+        power_production: 0,
+        power_capacity: 0,
+        fluid_type: 255,
+        logistics_type: 255,
+    };
+    if name.is_null() {
+        return pod;
+    }
+    let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+        return pod;
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(info) = content::node_registry().registration_info(name) {
+            pod.machine_type = info.machine.map_or(255, |m| m as u8);
+            pod.is_belt = info.belt;
+            pod.belt_speed = info.belt_speed;
+            pod.power_type = info.power.map_or(255, |p| p as u8);
+            pod.power_production = info.power_production;
+            pod.power_capacity = info.power_capacity;
+            pod.fluid_type = info.fluid.map_or(255, |f| f as u8);
+            pod.logistics_type = info.logistics.map_or(255, |l| l as u8);
+        }
+    }));
+    pod
+}
 // Phase 5 — Formspecs UI
 
 use std::cell::RefCell;
@@ -1175,6 +1237,86 @@ pub unsafe extern "C" fn factory_sync_machine_inventories(
     let out_slice = std::slice::from_raw_parts(output, n_out as usize);
     catch_unwind(AssertUnwindSafe(|| {
         sim.sync_machine_inventories(pos, in_slice, out_slice)
+    }))
+    .unwrap_or(false)
+}
+
+// Phase 5c — Generic command transport (F02) + feature handlers (F10 step 7)
+
+/// Callback delivering a command response to the C++ transport (F02). Each
+/// string is null when absent; the callback copies them before returning (the
+/// CStrings are owned by the dispatch call and live only for the synchronous
+/// callback).
+pub type CommandResponseCallback = extern "C" fn(
+    user_data: *mut c_void,
+    chat: *const c_char,
+    formspec: *const c_char,
+    formname: *const c_char,
+);
+
+/// Dispatches a `/factuanti_*` command to its registered Rust feature handler
+/// (F02 transport). The C++ parses the stock chat command and enforces the
+/// feature-declared privilege, then calls this; the response (an optional chat
+/// line and/or read-only formspec) is delivered through `callback`. Returns
+/// false on a null/invalid handle or argument. A read-only view handler never
+/// mutates game state.
+///
+/// # Safety
+/// `handle` must come from `factory_init()`; `command` must be a valid
+/// null-terminated string; `args` may be null (treated as empty); `callback`
+/// must be a valid function that copies the strings before returning.
+#[no_mangle]
+pub unsafe extern "C" fn factory_dispatch_command(
+    handle: *mut FactoryHandle,
+    command: *const c_char,
+    args: *const c_char,
+    peer_id: u32,
+    user_data: *mut c_void,
+    callback: Option<CommandResponseCallback>,
+) -> bool {
+    let Some(sim) = sim_lock(handle) else {
+        return false;
+    };
+    let callback = match callback {
+        Some(c) => c,
+        None => return false,
+    };
+    if command.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(command) = std::ffi::CStr::from_ptr(command).to_str() else {
+            return false;
+        };
+        let args = if args.is_null() {
+            ""
+        } else {
+            std::ffi::CStr::from_ptr(args).to_str().unwrap_or("")
+        };
+        let envelope = crate::command::CommandEnvelope {
+            command,
+            peer_id,
+            args,
+        };
+        let response = crate::command::dispatch_command(&envelope, &sim);
+        // The CStrings are owned by this scope and live for the synchronous
+        // callback call; the C++ copies them before returning.
+        let chat = response
+            .chat
+            .as_deref()
+            .and_then(|s| std::ffi::CString::new(s).ok());
+        let formspec = response
+            .formspec
+            .as_deref()
+            .and_then(|s| std::ffi::CString::new(s).ok());
+        let formname = std::ffi::CString::new(response.formname.as_str()).ok();
+        callback(
+            user_data,
+            chat.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            formspec.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            formname.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        );
+        true
     }))
     .unwrap_or(false)
 }
@@ -1487,4 +1629,201 @@ pub unsafe extern "C" fn factory_set_miner_target(
         sim.set_miner_target(BlockPos { x, y, z }, ore_item_id, ore_remaining, ore_purity)
     }))
     .unwrap_or(false)
+}
+
+// Phase 6b / F07 — Ore deposits: Rust is the single authority for the deposit
+// content and rules (definitions, deterministic purity, raw-item mapping and
+// the conservative manual-dig plan). C++ keeps only the native storage
+// adapter: OreManager registration, the metadata counter read/write and
+// applying the plans below. These are static content queries (no simulation
+// handle needed), matching the factory_item_name / factory_node_placeable
+// convention.
+
+/// Callback invoked for each ore deposit definition during registration.
+pub type OreDepositRegisterCallback = extern "C" fn(*const OreDepositPod);
+
+/// Calls the C++ callback for each ore deposit defined in Rust (F07 step 3).
+/// Returns the number of deposits emitted. The C++ OreManager registration
+/// adapter consumes these; Rust owns the deposit content.
+///
+/// # Safety
+/// `callback` must be a valid C++ function that copies the POD data (including
+/// `node_name`) before returning.
+#[no_mangle]
+pub unsafe extern "C" fn factory_register_ore_deposits(
+    callback: Option<OreDepositRegisterCallback>,
+) -> u32 {
+    let callback = match callback {
+        Some(c) => c,
+        None => return 0,
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut count = 0u32;
+        for def in content::ores::ORE_DEPOSITS.iter() {
+            // The CString outlives the synchronous callback call (built and
+            // dropped within each iteration).
+            let Ok(node_name) = std::ffi::CString::new(def.node_name) else {
+                continue;
+            };
+            let pod = OreDepositPod {
+                node_name: node_name.as_ptr(),
+                y_min: def.y_min,
+                y_max: def.y_max,
+                clust_scarcity: def.clust_scarcity,
+                clust_num_ores: def.clust_num_ores,
+                clust_size: def.clust_size,
+                initial_amount: def.initial_amount,
+                purity_weights: def.purity_weights,
+            };
+            callback(&pod);
+            count += 1;
+        }
+        count
+    }))
+    .unwrap_or(0)
+}
+
+/// Deterministic deposit purity (25/50/75/100 %) from the world seed, the node
+/// position and the ore name (F07). Unknown ore returns the normal grade (50).
+///
+/// # Safety
+/// `name` must be a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_compute_ore_purity(
+    seed: u64,
+    x: i16,
+    y: i16,
+    z: i16,
+    name: *const c_char,
+) -> u8 {
+    if name.is_null() {
+        return 50;
+    }
+    let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+        return 50;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        content::ores::compute_ore_purity(seed, x, y, z, name)
+    }))
+    .unwrap_or(50)
+}
+
+// Thread-local buffer for factory_ore_raw_item_name — same contract as
+// factory_item_name: the C++ copies the string immediately.
+thread_local! {
+    static ORE_RAW_NAME_BUFFER: RefCell<CString> =
+        RefCell::new(CString::new("").unwrap());
+}
+
+/// Raw item name for a deposit and its purity (null-terminated, null when the
+/// ore is unknown). Valid until the next call of this function on the same
+/// thread.
+///
+/// # Safety
+/// `name` must be a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_ore_raw_item_name(
+    name: *const c_char,
+    purity: u8,
+) -> *const c_char {
+    if name.is_null() {
+        return std::ptr::null();
+    }
+    let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+        return std::ptr::null();
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        match content::ores::raw_item_name(name, purity) {
+            Some(n) => ORE_RAW_NAME_BUFFER.with(|buf| {
+                let mut b = buf.borrow_mut();
+                *b = CString::new(n).unwrap_or_else(|_| CString::new("").unwrap());
+                b.as_ptr()
+            }),
+            None => std::ptr::null(),
+        }
+    }))
+    .unwrap_or(std::ptr::null())
+}
+
+/// Plan a conservative manual dig (F07/6b.2). `remaining` is the current
+/// native counter, `purity` the deposit grade and `inventory_fits` whether the
+/// player main inventory accepts the full yield. The raw drop name is fetched
+/// separately via `factory_ore_raw_item_name` (string lifetime).
+///
+/// # Safety
+/// `name` must be a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_plan_manual_dig(
+    remaining: i32,
+    purity: u8,
+    name: *const c_char,
+    inventory_fits: bool,
+) -> OreDigPlanPod {
+    let mut pod = OreDigPlanPod {
+        decision: 0,
+        new_remaining: 0,
+        exhausts: false,
+    };
+    if name.is_null() {
+        return pod;
+    }
+    let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+        return pod;
+    };
+    let Ok(plan) = catch_unwind(AssertUnwindSafe(|| {
+        content::ores::plan_manual_dig(remaining, purity, name, inventory_fits)
+    })) else {
+        return pod;
+    };
+    pod.decision = match plan.decision {
+        content::ores::OreDigDecision::NotAnOre => 0,
+        content::ores::OreDigDecision::Extract => 1,
+        content::ores::OreDigDecision::RefuseInventoryFull => 2,
+        content::ores::OreDigDecision::RefusedEmpty => 3,
+    };
+    pod.new_remaining = plan.new_remaining;
+    pod.exhausts = plan.exhausts;
+    pod
+}
+
+/// Deposit units when freshly generated (native metadata initialization).
+/// Returns 0 for an unknown ore.
+///
+/// # Safety
+/// `name` must be a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_ore_initial_amount(name: *const c_char) -> u32 {
+    if name.is_null() {
+        return 0;
+    }
+    let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+        return 0;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        content::ores::initial_amount(name).unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+/// Deposit units withdrawn by a single manual dig (tunable content constant,
+/// F07/6b.2). Owned by Rust; the C++ adapter reads it for the inventory
+/// preflight.
+#[no_mangle]
+pub extern "C" fn factory_ore_manual_dig_units() -> i32 {
+    content::ores::MANUAL_DIG_UNITS
+}
+
+/// True when the node name is a Factuanti ore deposit (F07 classification).
+///
+/// # Safety
+/// `name` must be a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_is_ore_node_name(name: *const c_char) -> bool {
+    if name.is_null() {
+        return false;
+    }
+    let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+        return false;
+    };
+    content::ores::is_ore_node_name(name)
 }

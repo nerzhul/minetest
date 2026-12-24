@@ -64,6 +64,34 @@ static_assert(offsetof(NodeDefPod, group_factory_logistics) == 136,
 static_assert(offsetof(NodeDefPod, drop_item_id) == 150,
 		"ABI: NodeDefPod::drop_item_id offset (phase 6)");
 
+// Ore PODs (F07): the C++ mirrors in ore_registration.h must match the Rust
+// #[repr(C)] layout (guarded by pod_layout_matches_cpp_abi on the Rust side).
+static_assert(sizeof(OreDepositPod) == 32, "ABI: OreDepositPod");
+static_assert(alignof(OreDepositPod) == 8, "ABI: OreDepositPod align");
+static_assert(sizeof(OreDigPlanPod) == 12, "ABI: OreDigPlanPod");
+static_assert(alignof(OreDigPlanPod) == 4, "ABI: OreDigPlanPod align");
+
+// NodeRegInfoPod (F01 step 6 / F05): the C++ mirror in factory_bridge.h must
+// match the Rust #[repr(C)] layout (guarded by node_reg_info_pod_layout on
+// the Rust side).
+static_assert(sizeof(NodeRegInfoPod) == 16, "ABI: NodeRegInfoPod");
+static_assert(alignof(NodeRegInfoPod) == 4, "ABI: NodeRegInfoPod align");
+
+// Craft PODs (F06/6.5): the C++ mirrors in craft_registration.h must match the
+// Rust #[repr(C)] layout (guarded by craft_pod_layout on the Rust side).
+static_assert(sizeof(CraftInputPod) == 16, "ABI: CraftInputPod");
+static_assert(alignof(CraftInputPod) == 8, "ABI: CraftInputPod align");
+static_assert(offsetof(CraftInputPod, name) == 0, "ABI: CraftInputPod::name");
+static_assert(offsetof(CraftInputPod, count) == 8, "ABI: CraftInputPod::count");
+static_assert(sizeof(CraftDefPod) == 24, "ABI: CraftDefPod");
+static_assert(alignof(CraftDefPod) == 8, "ABI: CraftDefPod align");
+static_assert(offsetof(CraftDefPod, output) == 0, "ABI: CraftDefPod::output");
+static_assert(offsetof(CraftDefPod, inputs) == 8, "ABI: CraftDefPod::inputs");
+static_assert(offsetof(CraftDefPod, output_count) == 16,
+		"ABI: CraftDefPod::output_count");
+static_assert(offsetof(CraftDefPod, input_count) == 18,
+		"ABI: CraftDefPod::input_count");
+
 // === Bridge : cycle de vie et mapping ======================================
 
 TEST_CASE("Factuanti: le bridge initialise le core Rust", "[factuanti]")
@@ -210,58 +238,160 @@ TEST_CASE("Factuanti: placement — buildable_to target resolution (F01)", "[fac
 	CHECK(reject == factuanti::PlaceReject::NotBuildable);
 }
 
-// === F06 player crafts: the Rust core emits validated craft definitions =====
+// === F06/6.5 player crafts: the Rust core emits validated craft definitions ==
 // The full CraftDefManager + getCraftResult path needs the F09 stock-client
 // harness (an IGameDef); this test verifies the Rust content, validation and
-// the POD ABI at the FFI boundary.
+// the multi-input POD ABI at the FFI boundary.
 
-static std::vector<std::string> g_craft_test_outputs;
-static std::vector<std::string> g_craft_test_inputs;
-static std::vector<uint16_t> g_craft_test_input_counts;
-static std::vector<uint16_t> g_craft_test_output_counts;
+struct CraftTestEntry {
+	std::string output;
+	uint16_t output_count;
+	std::vector<std::pair<std::string, uint16_t>> inputs;
+};
+
+static std::vector<CraftTestEntry> g_craft_test_entries;
 
 extern "C" void factuanti_test_craft_callback(const CraftDefPod *pod)
 {
-	if (!pod || !pod->output || !pod->input)
+	if (!pod || !pod->output || !pod->inputs || pod->input_count == 0)
 		return;
 	// Copy the strings: the POD pointers are only valid during the call.
-	g_craft_test_outputs.emplace_back(pod->output);
-	g_craft_test_inputs.emplace_back(pod->input);
-	g_craft_test_input_counts.push_back(pod->input_count);
-	g_craft_test_output_counts.push_back(pod->output_count);
+	CraftTestEntry entry;
+	entry.output = pod->output;
+	entry.output_count = pod->output_count;
+	for (uint16_t i = 0; i < pod->input_count; i++) {
+		const CraftInputPod &in = pod->inputs[i];
+		if (!in.name)
+			return;
+		entry.inputs.emplace_back(in.name, in.count);
+	}
+	g_craft_test_entries.emplace_back(std::move(entry));
 }
 
-TEST_CASE("Factuanti: FFI — player crafts (F06)", "[factuanti]")
+TEST_CASE("Factuanti: FFI — player crafts (F06/6.5)", "[factuanti]")
 {
-	g_craft_test_outputs.clear();
-	g_craft_test_inputs.clear();
-	g_craft_test_input_counts.clear();
-	g_craft_test_output_counts.clear();
+	g_craft_test_entries.clear();
 
 	const uint32_t count = factory_register_crafts(factuanti_test_craft_callback);
-	CHECK(count == 4);
-	CHECK(g_craft_test_outputs.size() == 4);
+	// Rust validation passed before emission, so every craft is registered.
+	CHECK(count == g_craft_test_entries.size());
+	// 4 bootstrap + 2 components + 8 steam/iron + 8 electricity + 2 oil/nuclear.
+	CHECK(count == 24);
 
-	// Every Tier-1 craft: a single stone input within the 3×3 grid.
-	for (size_t i = 0; i < g_craft_test_outputs.size(); i++) {
-		CHECK(g_craft_test_inputs[i] == "factuanti:stone");
-		CHECK(g_craft_test_input_counts[i] >= 1);
-		CHECK(g_craft_test_input_counts[i] <= 9);
-		CHECK(g_craft_test_output_counts[i] == 1);
+	for (const auto &e : g_craft_test_entries) {
+		CHECK(e.output_count >= 1);
+		CHECK(!e.inputs.empty());
+		uint32_t slots = 0;
+		for (const auto &[name, cnt] : e.inputs) {
+			CHECK(!name.empty());
+			CHECK(cnt >= 1);
+			slots += cnt;
+		}
+		// Every craft fits the 3×3 player grid (total per-slot entries).
+		CHECK(slots >= 1);
+		CHECK(slots <= 9);
 	}
 
-	// The four Tier-1 outputs are each present exactly once.
-	auto count_of = [&](const std::string &name) {
-		uint32_t n = 0;
-		for (const auto &o : g_craft_test_outputs)
-			if (o == name)
-				n++;
-		return n;
+	auto find = [&](const std::string &name) -> const CraftTestEntry * {
+		for (const auto &e : g_craft_test_entries)
+			if (e.output == name)
+				return &e;
+		return nullptr;
 	};
-	CHECK(count_of("factuanti:furnace_mk1") == 1);
-	CHECK(count_of("factuanti:chest") == 1);
-	CHECK(count_of("factuanti:generator_coal") == 1);
-	CHECK(count_of("factuanti:purifier_mk1") == 1);
+
+	// The Tier-1 bootstrap is unchanged: a single stone input within the grid.
+	for (const char *name : {"factuanti:furnace_mk1", "factuanti:chest",
+	         "factuanti:generator_coal", "factuanti:purifier_mk1"}) {
+		const auto *e = find(name);
+		REQUIRE(e != nullptr);
+		CHECK(e->inputs.size() == 1);
+		CHECK(e->inputs[0].first == "factuanti:stone");
+		CHECK(e->inputs[0].second >= 1);
+		CHECK(e->inputs[0].second <= 9);
+		CHECK(e->output_count == 1);
+	}
+
+	// The cycle-breaking first assembler is multi-input and must NOT require
+	// electronics (circuit board / processor are assembler machine outputs).
+	const auto *assembler = find("factuanti:assembler_mk1");
+	REQUIRE(assembler != nullptr);
+	CHECK(assembler->inputs.size() >= 2);
+	for (const auto &[name, cnt] : assembler->inputs) {
+		CHECK(name != "factuanti:circuit_board");
+		CHECK(name != "factuanti:processor");
+	}
+
+	// A representative spread of progression machines + components is craftable.
+	for (const char *name : {"factuanti:miner_mk1", "factuanti:boiler",
+	         "factuanti:pump", "factuanti:pipe", "factuanti:steam_turbine",
+	         "factuanti:electric_furnace", "factuanti:mixer",
+	         "factuanti:refinery", "factuanti:enricher", "factuanti:battery",
+ 	         "factuanti:wind_turbine", "factuanti:gear", "factuanti:wire"}) {
+		CHECK(find(name) != nullptr);
+	}
+}
+
+// === F02 generic command transport: dispatch a /factuanti_* command via FFI ===
+// The full chat -> handleChat -> showFormspec path needs the F09 stock-client
+// harness; this test verifies the Rust dispatch + the response ABI at the FFI
+// boundary (the same layer the C++ transport consumes).
+
+struct CommandTestResult {
+	std::string chat;
+	std::string formspec;
+	std::string formname;
+	bool chat_set = false;
+	bool formspec_set = false;
+};
+
+static void factuanti_test_command_callback(void *user_data, const char *chat,
+		const char *formspec, const char *formname)
+{
+	auto *r = static_cast<CommandTestResult *>(user_data);
+	if (chat) {
+		r->chat = chat;
+		r->chat_set = true;
+	}
+	if (formspec) {
+		r->formspec = formspec;
+		r->formspec_set = true;
+	}
+	if (formname)
+		r->formname = formname;
+}
+
+TEST_CASE("Factuanti: FFI — generic command transport (F02)", "[factuanti]")
+{
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	// /factuanti_tech: a read-only tech-tree formspec, no chat line.
+	CommandTestResult tech;
+	CHECK(factory_dispatch_command(handle, "factuanti_tech", "", 1, &tech,
+			factuanti_test_command_callback));
+	CHECK(tech.formspec_set);
+	CHECK(!tech.chat_set);
+	CHECK(tech.formspec.find("Progression") != std::string::npos);
+	CHECK(tech.formspec.find("Coal Discovery") != std::string::npos);
+	CHECK(tech.formspec.find("Moon Shot") != std::string::npos);
+	CHECK(tech.formname == "factuanti tech");
+	// Read-only view: no mutating controls a client could submit.
+	CHECK(tech.formspec.find("button[") == std::string::npos);
+	CHECK(tech.formspec.find("list[") == std::string::npos);
+
+	// An unregistered command returns a typed chat error and no formspec.
+	CommandTestResult unknown;
+	CHECK(factory_dispatch_command(handle, "factuanti_nope", "", 1, &unknown,
+			factuanti_test_command_callback));
+	CHECK(unknown.chat_set);
+	CHECK(unknown.chat.find("Unknown Factuanti command") != std::string::npos);
+	CHECK(!unknown.formspec_set);
+
+	// A null callback is refused without touching the simulation.
+	CHECK(!factory_dispatch_command(handle, "factuanti_tech", "", 1, nullptr,
+			nullptr));
+
+	factory_destroy(handle);
 }
 
 // === FFI simulation : cycle complet sans environnement ======================
@@ -1027,6 +1157,80 @@ TEST_CASE("Factuanti: item brut selon la pureté du gisement", "[factuanti]")
 	CHECK(factuanti::isOreNodeName("factuanti:ore_iron"));
 	CHECK(!factuanti::isOreNodeName("factuanti:stone"));
 	CHECK(!factuanti::isOreNodeName("factuanti:ore_"));
+}
+
+// F07/6b.2 — conservative manual digging planner through the Rust FFI bridge.
+// The decision rules themselves are unit-tested in Rust (content/ores.rs);
+// this verifies the C++<->Rust boundary returns the correct plan and raw item
+// names. decision codes: 0 = NotAnOre, 1 = Extract, 2 = RefuseInventoryFull,
+// 3 = RefusedEmpty (see OreDigPlanPod in ore_registration.h).
+TEST_CASE("Factuanti: FFI — conservative manual digging plan (F07/6b.2)",
+		"[factuanti]")
+{
+	// The unit count is owned by the Rust content authority.
+	CHECK(factory_ore_manual_dig_units() == 1);
+
+	// A non-deposit node never uses the conservative path.
+	{
+		const OreDigPlanPod plan = factory_plan_manual_dig(100, 50,
+				"factuanti:stone", true);
+		CHECK(plan.decision == 0); // NotAnOre
+	}
+
+	// An initialized-zero counter is exhausted: refuse, mutate nothing.
+	{
+		const OreDigPlanPod plan = factory_plan_manual_dig(0, 50,
+				"factuanti:ore_coal", true);
+		CHECK(plan.decision == 3); // RefusedEmpty
+		CHECK(plan.exhausts == false);
+	}
+
+	// The full yield does not fit: refuse before any mutation.
+	{
+		const OreDigPlanPod plan = factory_plan_manual_dig(100, 50,
+				"factuanti:ore_coal", false);
+		CHECK(plan.decision == 2); // RefuseInventoryFull
+		CHECK(plan.new_remaining == 0); // untouched
+		CHECK(plan.exhausts == false);
+	}
+
+	// Partial extraction: one unit withdrawn, node kept.
+	{
+		const OreDigPlanPod plan = factory_plan_manual_dig(100, 75,
+				"factuanti:ore_iron", true);
+		CHECK(plan.decision == 1); // Extract
+		CHECK(plan.new_remaining == 99);
+		CHECK(plan.exhausts == false);
+	}
+
+	// Exhaustion: the last unit withdraws and the node becomes stone.
+	{
+		const OreDigPlanPod plan = factory_plan_manual_dig(1, 100,
+				"factuanti:ore_uranium", true);
+		CHECK(plan.decision == 1); // Extract
+		CHECK(plan.new_remaining == 0);
+		CHECK(plan.exhausts == true);
+	}
+
+	// A deposit without a raw mapping is refused rather than guessed.
+	{
+		const OreDigPlanPod plan = factory_plan_manual_dig(10, 50,
+				"factuanti:ore_future", true);
+		CHECK(plan.decision == 3); // RefusedEmpty
+	}
+
+	// The raw item name (separate FFI string query) maps every grade.
+	{
+		auto raw = [](const char *ore, uint8_t purity) {
+			const char *s = factory_ore_raw_item_name(ore, purity);
+			return s ? std::string(s) : std::string();
+		};
+		CHECK(raw("factuanti:ore_coal", 25) == "factuanti:raw_coal_impure");
+		CHECK(raw("factuanti:ore_coal", 50) == "factuanti:raw_coal_normal");
+		CHECK(raw("factuanti:ore_coal", 75) == "factuanti:raw_coal_rich");
+		CHECK(raw("factuanti:ore_coal", 100) == "factuanti:raw_coal_pure");
+		CHECK(raw("factuanti:ore_future", 50).empty());
+	}
 }
 
 TEST_CASE("Factuanti: registerOreDeposits (mapgen C++)", "[factuanti]")

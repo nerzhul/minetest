@@ -10,124 +10,134 @@ the options in this older phase document. See `factuanti-11-approved-roadmap.md`
 `factuanti-11b-implementation-content.md` (F10–F19) and
 `factuanti-11c-implementation-world-systems.md` (F20–F25). The sections below retain the
 phase-level acceptance criteria; the guides own the exact ABI, transaction and test steps.
-Concurrent working-tree changes are marked present-to-verify, not assumed complete.
 
-## P0 — Integration blockers
+## Landed since the last audit (do not redo)
 
-### 6.1 Native node placement
+These phase items are implemented and covered by the executed suites (Rust now 193; C++ 36
+`[factuanti]` cases, of which 3 are unexecuted — last recorded run 30 cases/368 assertions). They are kept here only as acceptance evidence, not as
+remaining work:
 
-Node items set `node_placement_prediction`, but `INTERACT_PLACE` only calls Lua
-`ScriptApiItem::item_OnPlace`. C++-registered nodes have no Lua `on_place` callback while Lua
-is idle, so the client predicts a placement that the server reverts.
+- **6.1 Native node placement (F01 core).** `src/factuanti/placement.cpp` is the native
+  `INTERACT_PLACE` fallback: engine-equivalent `buildable_to`/`under`/`above` resolution,
+  protection check, client-formula `param2`, placement through `addNodeWithEvent` (simulation
+  hooks fire), exactly-one-item consumption on success, and honest prediction from readback.
+  It consumes the Rust `factory_node_placeable` exact-name registry. Unit tests cover the
+  `param2` formula and the buildable-target resolution. Remaining F01 guide work (real
+  packet-handler tests, batch/CAS/journal integration, idempotent registration proof) is owned
+  by F01/F04/F08, not by this phase.
+- **6.2 Unified item registry (F03 core).** Node-backed items are derived from the Rust node
+  defs with `stack_max` and explicit `item_ref`; `get_item_definitions` emits plain items only,
+  so node and item registration are disjoint and no `ItemDefinition` is registered twice. The
+  additive `factory_item_id_space()`/`buildItemMaps()` sparse mapping is retained.
+- **6.4 Coal-generator fuel (F05/6.4).** The free-power bypass is removed: the coal generator
+  is a fuel-driven dynamic power node that starts at zero. Rust tests prove an unfueled
+  generator produces no EU, accrues no production counter and cannot fire the Electrification
+  milestone, while a fueled one reaches it exactly once.
+- **6.5 Tier-1 crafting bootstrap (F06 partial).** `content/crafts.rs` + `craft_registration.cpp`
+  register the validated stone bootstrap (furnace, chest, generator, purifier) through the stock
+  `CraftDefManager` before `initHashes`.
 
-The Rust foundation now exists: `content/node_defs.rs` classifies all 37 current nodes by exact
-name and its three direct tests pass in the 71/71 Rust suite. `factory_node_placeable()` and
-`factory_node_machine_type()` are exposed in `ffi.rs`, but no C++ caller consumes them and the
-old C++ classification remains active. Reuse this registry; do not recreate it. The native
-placement adapter, prediction handling and real-path tests below remain missing.
+## P0 — Integration blockers (remaining)
 
-Required outcome:
+### 6.2 Sparse item ID mapping — real-path verification
 
-- Add a native fallback when Lua does not handle placement: validate distance, privileges,
-  protection, the pointed position, target replaceability and the wielded node item.
-- Consume exactly one item and use `addNodeWithEvent` so the existing simulation hooks fire.
-- Correct client prediction on every rejection path.
-- Test real `INTERACT_PLACE` requests for a belt, drill and boiler, including stack decrement
-  and exactly-once machine registration.
+The unified registry and the additive ID-space mapping are in place and representative
+high/sparse-ID round-trips pass. Remaining:
 
-References: `src/network/serverpackethandler.cpp` (`INTERACT_PLACE`),
-`src/script/cpp_api/s_item.cpp` (`item_OnPlace`), `src/factuanti/node_registration.cpp`,
-`factory_rust/src/content/node_defs.rs`, `factory_rust/src/ffi.rs` (existing but unwired
-classification foundation); detailed steps: F01 in guide 11a.
+- Extend the executed checks to **every** remaining node-backed ID and prove each actual
+  `ItemDefinition.stack_max` equals `factory_item_stack_max(id)` for every registered entry,
+  not a sample (F03 done criteria).
+- Verify drill targeting, formspec inventory sync and the authoritative cycle-commit path
+  (`applyCycleComplete`) with raw ore and gangue, including IDs 201/259/260, through the real
+  server adapter path — not only direct Rust/FFI calls.
 
-### 6.2 Sparse item ID mapping
+References: `factory_rust/src/ffi.rs`, `src/factuanti/factory_bridge.cpp` (`buildItemMaps`),
+`factory_rust/src/content/items.rs`; detailed steps: roadmap F03/F04 in guide 11a.
 
-The dirty working tree contains an additive `ItemRegistry::id_space()` and
-`factory_item_id_space()`; `FactoryBridge::buildItemMaps()` iterates that ID space, while
-`factory_item_count()` deliberately remains the registry entry count. The executed C++ suite
-verified round-trips for oil/rocket IDs 90/91/100/104 and raw/gangue IDs 201/259/260. This proves
-the representative `FactoryBridge` mappings, not the complete real-server path. F03 additionally
-owns the unified registry for node-backed items, sorted dropdown mapping and one stack-limit source.
+### 6.3 Boiler placement — real-path proof
 
-Remaining required outcome:
+The boiler dual classification (machine **and** fluid node) is encoded and unit-tested in the
+Rust `NodeRegistry`. Remaining: prove through the real `MEET_ADDNODE` path that exactly one
+machine and exactly one fluid node are created, with idempotent metadata creation and working
+coal consumption (place the node through the C++ hook, insert raw coal, boil water, power a
+consumer through the turbine). Direct Rust tests are not evidence that the in-game path works.
+Detailed steps: roadmap F05 in guide 11a.
 
-- Extend the executed checks to every remaining node-backed ID. Retain the additive API as a
-  transitional adapter or supersede it through F03's unified Rust registry; remove obsolete C++
-  mapping in the same change and never run two mapping authorities.
-- Verify drill targeting, formspec inventory sync and `applyCycleComplete`/the authoritative
-  cycle-commit path with raw ore and gangue, including IDs 201/259/260, through the real server
-  adapter path.
+## P1 — Survival acquisition and progression (remaining)
 
-References: `factory_rust/src/ffi.rs` (`factory_item_count`, `factory_item_id_space`),
-`src/factuanti/factory_bridge.cpp` (`buildItemMaps`), `factory_rust/src/content/items.rs`;
-detailed steps: roadmap F03/F04 in guide 11a.
+### 6.5 Native crafting — complete the survival set
 
-### 6.3 Boiler placement
+**Craft set: LANDED (registered, not yet unlock-gated).** `content/crafts.rs` now owns the full
+player-craft set — 24 shapeless crafts: the Tier-1 stone bootstrap (furnace_mk1, chest,
+generator_coal, purifier_mk1), the component hand-crafts (gear, wire), and every progression
+machine (miner_mk1/drill, belt_mk1, boiler, pump, pipe, steam_turbine, power_pole, tank,
+electric_furnace, assembler_mk1, mixer, battery, wind_turbine, sorter, merger, splitter,
+refinery, enricher). `CraftDef` is multi-input (`inputs: Vec<(name, count)>`); the
+`CraftDefPod`/`CraftInputPod` ABI (Rust `types.rs` + the `craft_registration.h` mirror, locked by
+`craft_pod_layout` and the C++ static_asserts) carries an input array, and the C++ adapter expands
+each pair into per-slot recipe entries (Luanti shapeless matches per slot; the total must be ≤ 9 =
+the 3×3 grid). `validate_crafts` resolves every name through the F03 unified item registry, bounds
+the grid, rejects zero counts and duplicate outputs, and the acquisition-graph tests prove no
+player-craft cycle and that the first assembler requires no electronics (circuit_board/processor
+are assembler *machine* outputs per F11). Counts are tunable balance (F06 non-goal: final
+balance); several guide-era counts were fitted to the 9-slot grid.
 
-The boiler simulation and raw-coal fuel table exist. The dirty working tree already sets
-`group_factory_machine = 1` while retaining `group_factory_fluid = 1`; this dual registration
-is **present-to-verify**. The real `MEET_ADDNODE` path must still be proven to create exactly
-one machine and exactly one fluid node, with idempotent metadata creation.
+Remaining: the real craft action's typed Rust veto before `a->apply` (F02/F06 — the crafts are
+registered but **not** unlock-gated yet), `SURVIVAL.md`, and machine-internal recipe-chain
+completion (F11). `solar_panel` is obtained via the assembler machine recipe (F11), not a player
+craft.
 
-Required outcome:
-
-- Keep the boiler on the normal machine placement path without duplicate machine/fluid
-  registration or duplicate inventory lists.
-- Add an integration test that places the node through the C++ hook, inserts raw coal, boils
-  water and powers a consumer through the turbine.
-- Keep the direct Rust tests, but do not use them as evidence that the in-game path works.
-
-Reference: `factory_rust/src/nodes.rs` (`factuanti:boiler`), `src/server.cpp`
-(`onMapEditEvent`); detailed steps: roadmap F05 in guide 11a.
-
-### 6.4 Remove the free-power progression bypass
-
-`generator_coal` currently produces 100 EU/tick without consuming fuel. The approved F05 design
-keeps it as a fueled Tier-1 power bridge: its power node starts at zero, fuel is consumed through
-the native inventory/sync path and EU is counted only when actually produced. F10 gates its
-craft/placement behind coal discovery; F05 does not create a second progression system.
-
-Add tests proving that an unfueled generator produces zero EU, cannot unlock the electrification
-milestone and cannot accrue production counters, while a fueled generator works through the real
-hook. Detailed constants and steps: F05 in guide 11a.
-
-## P1 — Survival acquisition and progression
-
-### 6.5 Native crafting
-
-Register crafts from Rust through the existing C++ `CraftDefManager`; this uses the stock
-crafting inventory and protocol and does not require Lua or client changes.
-
-Required content:
-
-- Starting tools and basic machines needed to leave Tier 0.
-- Every machine required by the intended progression, including boiler, purifier, mixer,
-  refinery and enricher.
-- Battery and wind turbine recipes and their explicit node/item registry entries; F25 later
-  assigns wind to `PowerNodeType::Wind = 5` without changing the survival craft path.
-- Clear output items for node-backed machines through F03's unified registry, avoiding duplicate
-  C++ item registration.
-
-Acceptance: a new survival player can reach steam EU without `/give`, creative inventory or
-manual FFI calls.
-
-References: `src/craftdef.h`, `src/server.cpp:3495`, `src/inventorymanager.cpp:1020`.
+References: `factory_rust/src/content/crafts.rs`, `src/factuanti/craft_registration.cpp`,
+`factory_rust/src/types.rs` (`CraftDefPod`/`CraftInputPod`); detailed steps: roadmap F06/F11 in
+guide 11a/11b.
 
 ### 6.6 Enforce progression
 
-Milestones currently broadcast chat messages, but item tiers and unlock lists are not consumed.
+**F10 Rust rule engine + data model: LANDED (staged, tested).** `content/progression.rs` owns
+the tier-ceiling rule engine — `tech_ceiling` (max `unlocks_up_to_tier` over completed
+milestones; order-independent per rule M1), `item_unlocked` (U1), `recipe_items_unlocked` (U2),
+`node_placeable` (U3). The dead per-item `MilestoneUnlocks.items` list is replaced by a single
+`unlocks_up_to_tier` ceiling (M0=1, M1=2, M2=2, M3=3, M4=3, M5=4, M6=4); M5/M6 use inert
+functional sinks (F18/F19 fire them from committed results) instead of placeholder nodes.
+`FactorySim` exposes `tech_ceiling` / `is_item_unlocked` / `is_recipe_unlocked`. Tested (ceiling
+max + order independence, U1/U2/U3 tier boundaries, fresh-world lock, milestone-driven rise);
+the rule engine and query methods are transitional `#[allow(dead_code)]` until the adapter wires
+them.
 
-Required outcome:
+**Node `unlock_tier` mapping: LANDED (staged, tested).** Every player-placeable node now carries
+an `unlock_tier` (F10 rule U3): tier 0 = passive basics (chest, belt_mk1, power_pole); tier 1 =
+steam/iron era (generator_coal, steam_turbine, furnace_mk1, purifier_mk1, miner_mk1, boiler, pump,
+pipe, tank); tier 2 = electricity/solar/construction (solar_panel, wind_turbine, battery,
+electric_furnace, assembler_mk1, mixer, sorter, merger, splitter); tier 3 = oil/nuclear
+(refinery, enricher). Ore deposits and terrain are mapgen-placed and keep tier 0 (U3 never gates
+them). The guide anchors are honored (turbine=1, solar/wind/battery=2, reactor=3 when F18 lands);
+the rest follow the tech era + milestone reachability. `node_placeable` (U3) is tested against the
+real tiers (fresh-world lock, M1 turbine at ceiling 1, M3 solar at ceiling 2, tier-3 at ceiling 3)
+and the mapping is locked by `node_unlock_tier_table_is_stable`. The field is transitional
+`#[allow(dead_code)]` until placement enforcement wires it.
 
-- Gate craft availability, machine placement and recipe selection on completed milestones.
-- Filter the formspec recipe list with the same server-side rule; never rely only on hiding UI.
-- Evaluate milestones in a defined order and add a test where a later condition is satisfied
-  before an earlier one.
-- Keep nuclear and Moon milestones unreachable until their real Phase 6c nodes exist; do not
-  add placeholder nodes solely to make the counters fire.
+**Read-only tech-tree view + `/factuanti_tech`: LANDED (tested).**
+`ui/formspec.rs::build_tech_tree_formspec` renders the milestone tech tree (name + description +
+the tier each unlocks) and the current ceiling from the F10 rule engine, consuming the
+previously-dead `Milestone.name`/`description` content. It emits only `label`s (no
+buttons/lists/fields), so a client cannot submit progression state; `FactorySim::is_milestone_completed`
+drives the per-milestone mark. It is reachable in-game through the **F02 generic command
+transport**: `Server::handleChat` intercepts `/factuanti_tech` (every-player, no privilege gate),
+`FactoryBridge::dispatchCommand` calls `factory_dispatch_command`, and the Rust `command.rs`
+handler registry dispatches to the view, shown via the stock `TOCLIENT_SHOW_FORMSPEC` path. Tested
+at the Rust level (command dispatch, read-only, no-mutation) and at the FFI level (response ABI).
+The unlock-filtered machine recipe list (step 3) is deferred with enforcement, since filtering
+changes live formspec behaviour.
 
-References: `factory_rust/src/content/progression.rs`,
-`factory_rust/src/sim/mod.rs` (`set_machine_recipe`, `check_milestones`),
+**Enforcement (refuse locked content before mutation): NOT DONE — blocked.** The F02 generic
+command transport + `/factuanti_tech` have landed (above), so the read-only view is reachable; what
+remains for enforcement is F02's typed event forwarding for placement/craft, F06 (the
+craft-rejection path), F08 (progression snapshot/journal persistence), a gating test strategy
+(enforcement changes behaviour the current sim tests assume unlocked), and C++
+craft/placement/recipe/formspec wiring. Filter the formspec recipe list with the same server-side
+rule; never rely only on hiding UI.
+
+References: `factory_rust/src/content/progression.rs`, `factory_rust/src/sim/mod.rs`,
 `factory_rust/src/ui/formspec.rs`.
 
 ## P1 — Incomplete production chains
@@ -156,22 +166,26 @@ new alternative in this phase document.
   and tests; it is not a single per-network allowance.
 - Recheck solar output against the final day/night and weather curve in F14/F25.
 - Every referenced texture must exist and every obtainable item must have a usable display
-  name. The gangue PNG is present in the dirty working tree and must be validated, not reported
-  as missing.
+  name. The gangue PNG is committed and must be validated through the engine decoder and a
+  stock-client render, not reported as missing.
 
 ## Exit criteria for the remaining Phase 6 work
 
 - [x] Representative high and sparse IDs 90/91/100/104/201/259/260 round-trip through Rust and
       C++ without truncation in the executed tests.
-- [ ] Every unified node-backed ID and the drill/formspec/cycle-commit paths use the same mapping
-      through the real server adapter.
-- [ ] Server-confirmed placement consumes exactly one item and never leaves a reverted prediction.
+- [x] Node-backed items derive from the Rust node defs; node and plain registration are
+      disjoint and no item is registered twice (F03 core landed).
+- [x] Server-confirmed native placement consumes exactly one item and reverts an unmatched
+      prediction (F01 core landed; real packet-handler tests remain under F01/F09).
+- [x] The coal generator cannot bypass fuel or milestone progression (fueled-generator Rust
+      tests landed).
+- [ ] Every unified node-backed ID and the drill/formspec/cycle-commit paths use the same
+      mapping through the real server adapter.
+- [ ] The real placement hook registers the boiler exactly once and coal is consumed in game.
 - [ ] A stock-client survival player can mine, craft, place a drill and purifier, fuel a boiler
       and power a machine without admin items.
-- [ ] The real placement hook registers the boiler exactly once and coal is consumed in game.
 - [ ] Every required machine has a survival acquisition path.
 - [ ] Locked crafts, placements and recipes are rejected server-side, not merely hidden.
-- [ ] The coal generator cannot bypass fuel or milestone progression.
 - [ ] Concrete works with the documented aggregate and fluid rules.
 - [ ] Oil and nuclear milestones reference only content that exists and is obtainable.
 - [ ] Rust tests and C++ integration tests covering these paths pass.

@@ -36,13 +36,22 @@ pub enum MilestoneCondition {
     ProducePower(u64),
     /// The player built a node type.
     BuildMachine(&'static str), // node name
+    /// F10 functional sink (guide 11b): F18 reports actual committed reactor
+    /// EU production. Never matches the current event tracking, so it stays
+    /// inert until F18 lands — no placeholder reactor node is referenced.
+    ReactorPower,
+    /// F10 functional sink: F19 reports actual committed rocket launch. Inert
+    /// until F19 lands — no placeholder rocket node is referenced.
+    RocketLaunched,
 }
 
 pub struct MilestoneUnlocks {
-    // Items unlocked by the milestone. Not consumed yet (recipes are not
-    // gated); kept as the tech-tree definition.
-    #[allow(dead_code)]
-    pub items: &'static [u16],
+    /// Highest item tier this milestone unlocks (rule U1). The progression
+    /// ceiling is the maximum `unlocks_up_to_tier` over completed milestones
+    /// (rule M1 makes completion order irrelevant). Replaces the former
+    /// per-item unlock list, which named only concentrate ids and would have
+    /// permanently locked every raw ore (guide 11b §0.5).
+    pub unlocks_up_to_tier: u8,
     /// Message shown to the player (broadcast in chat by the C++).
     /// Stable null-terminated `CStr` (see message_cstrs()).
     pub message: &'static CStr,
@@ -88,6 +97,9 @@ fn message_cstrs() -> &'static [&'static CStr] {
 
 pub fn load_milestones() -> Vec<Milestone> {
     let msgs = message_cstrs();
+    // Ceiling table (guide 11b §F10): each milestone raises the progression
+    // ceiling to `unlocks_up_to_tier`. The ceiling is the max over completed
+    // milestones, so completion order is irrelevant (rule M1).
     vec![
         Milestone {
             id: 0,
@@ -95,7 +107,7 @@ pub fn load_milestones() -> Vec<Milestone> {
             description: "Discover a coal deposit underground",
             condition: MilestoneCondition::DiscoverOre(2), // coal
             unlock: MilestoneUnlocks {
-                items: &[10, 11, 12, 20, 21, 22, 23, 24, 25], // Tier 1 items
+                unlocks_up_to_tier: 1, // tier 1: iron/copper/limestone + raw ores
                 message: msgs[0],
             },
         },
@@ -105,7 +117,7 @@ pub fn load_milestones() -> Vec<Milestone> {
             description: "Build a boiler and steam turbine",
             condition: MilestoneCondition::BuildMachine("factuanti:steam_turbine"),
             unlock: MilestoneUnlocks {
-                items: &[26, 30, 31, 32, 33, 34], // steel, limestone, silica
+                unlocks_up_to_tier: 2,
                 message: msgs[1],
             },
         },
@@ -115,7 +127,7 @@ pub fn load_milestones() -> Vec<Milestone> {
             description: "Produce 10,000 EU total",
             condition: MilestoneCondition::ProducePower(10_000),
             unlock: MilestoneUnlocks {
-                items: &[35, 36, 40, 41, 50, 51, 60, 61], // silicon, circuits, silver, solar
+                unlocks_up_to_tier: 2,
                 message: msgs[2],
             },
         },
@@ -125,7 +137,7 @@ pub fn load_milestones() -> Vec<Milestone> {
             description: "Build a solar panel",
             condition: MilestoneCondition::BuildMachine("factuanti:solar_panel"),
             unlock: MilestoneUnlocks {
-                items: &[70, 71, 72, 73, 74], // gold and advanced electronics
+                unlocks_up_to_tier: 3,
                 message: msgs[3],
             },
         },
@@ -135,29 +147,157 @@ pub fn load_milestones() -> Vec<Milestone> {
             description: "Produce a processor",
             condition: MilestoneCondition::ProduceItem(73, 1), // processor
             unlock: MilestoneUnlocks {
-                items: &[80, 81, 82, 83, 90, 91], // uranium and oil
+                unlocks_up_to_tier: 3,
                 message: msgs[4],
             },
         },
         Milestone {
             id: 5,
             name: "Nuclear Power",
-            description: "Build a nuclear reactor",
-            condition: MilestoneCondition::BuildMachine("factuanti:nuclear_reactor"),
+            description: "Reactor EU online (F18 functional sink)",
+            // F10: inert functional sink — F18 reports actual committed reactor
+            // EU production. No placeholder reactor node is referenced.
+            condition: MilestoneCondition::ReactorPower,
             unlock: MilestoneUnlocks {
-                items: &[100, 101, 102, 103, 104], // rocket parts
+                unlocks_up_to_tier: 4,
                 message: msgs[5],
             },
         },
         Milestone {
             id: 6,
             name: "Moon Shot",
-            description: "Launch the rocket",
-            condition: MilestoneCondition::BuildMachine("factuanti:rocket_launched"),
+            description: "Rocket launched (F19 functional sink)",
+            // F10: inert functional sink — F19 reports actual committed rocket
+            // launch. No placeholder rocket node is referenced.
+            condition: MilestoneCondition::RocketLaunched,
             unlock: MilestoneUnlocks {
-                items: &[],
+                unlocks_up_to_tier: 4,
                 message: msgs[6],
             },
         },
     ]
+}
+
+// === Progression rules (F10, guide 11b) =====================================
+//
+// Pure functions over the ceiling + content tiers: the single Rust rule engine
+// for unlocks (rules U1/U2/U3). They are STAGED ahead of enforcement — the
+// C++ adapter that refuses locked crafts/placements/recipes before mutation is
+// a follow-up needing F02 (command adapter), F08 (persistence) and the node
+// `unlock_tier` balance. Until it wires these in they are unreferenced, so they
+// carry a transitional `#[allow(dead_code)]` (the NodeRegistry pattern), to be
+// removed once enforcement lands.
+
+/// The progression ceiling: the maximum `unlocks_up_to_tier` over completed
+/// milestones (0 if none). The maximum makes completion order irrelevant
+/// (rule M1) — completing M3 before M1 still yields ceiling 3.
+#[allow(dead_code)] // F10: staged for enforcement (see section note above).
+pub fn tech_ceiling(completed: &std::collections::HashSet<u8>) -> u8 {
+    load_milestones()
+        .iter()
+        .filter(|m| completed.contains(&m.id))
+        .map(|m| m.unlock.unlocks_up_to_tier)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Rule U1: an item is unlocked iff its tier is 0 (always available) or
+/// `<= ceiling`. The tier is resolved through the F03 unified registry, never a
+/// local map. An unknown id fails closed (locked).
+#[allow(dead_code)] // F10: staged for enforcement.
+pub fn item_unlocked(item_id: u16, ceiling: u8) -> bool {
+    match crate::content::item_registry().get(item_id) {
+        Some(item) => item.tier == 0 || item.tier <= ceiling,
+        None => false,
+    }
+}
+
+/// Rule U3: a node is placeable iff its `unlock_tier` is 0 (always placeable)
+/// or `<= ceiling`.
+#[allow(dead_code)] // F10: staged for enforcement (needs node unlock_tier).
+pub fn node_placeable(unlock_tier: u8, ceiling: u8) -> bool {
+    unlock_tier == 0 || unlock_tier <= ceiling
+}
+
+/// Rule U2 (item part): a recipe is unlocked iff every used item input/output
+/// is unlocked (rule U1). Fluid requirements (water/steam once their pump/
+/// boiler is unlocked) are the caller's concern — the F11 fluid network carries
+/// them; this covers the item slots only.
+#[allow(dead_code)] // F10: staged for enforcement.
+pub fn recipe_items_unlocked(item_ids: &[u16], ceiling: u8) -> bool {
+    item_ids.iter().all(|&id| item_unlocked(id, ceiling))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn completed(ids: &[u8]) -> std::collections::HashSet<u8> {
+        ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn tech_ceiling_is_max_and_order_independent() {
+        // No milestones -> ceiling 0.
+        assert_eq!(tech_ceiling(&completed(&[])), 0);
+        // M0 raises the ceiling to 1.
+        assert_eq!(tech_ceiling(&completed(&[0])), 1);
+        // The ceiling is the MAX over completed milestones (rule M1 makes the
+        // completion order irrelevant).
+        assert_eq!(tech_ceiling(&completed(&[0, 1])), 2);
+        assert_eq!(tech_ceiling(&completed(&[1, 2])), 2);
+        // Out-of-order: M3 alone (ceiling 3) wins even without M0-M2.
+        assert_eq!(tech_ceiling(&completed(&[3])), 3);
+        assert_eq!(tech_ceiling(&completed(&[0, 1, 2, 3, 4])), 3);
+        // M5/M6 would raise it to 4, but they are inert sinks in F10; this
+        // checks the ceiling math for a synthetically completed sink.
+        assert_eq!(tech_ceiling(&completed(&[5])), 4);
+    }
+
+    #[test]
+    fn rule_u1_item_unlocked_tier_boundaries() {
+        // coal (2) is tier 0 -> always unlocked, even at ceiling 0.
+        assert!(item_unlocked(2, 0));
+        // iron_ore (10) is tier 1 -> locked at ceiling 0, unlocked at >= 1.
+        assert!(!item_unlocked(10, 0));
+        assert!(item_unlocked(10, 1));
+        assert!(item_unlocked(10, 4));
+        // An unknown id fails closed (locked), never a fabricated unlock.
+        assert!(!item_unlocked(60000, 4));
+    }
+
+    #[test]
+    fn rule_u3_node_placeable_tier_boundaries() {
+        // Tier 0 is always placeable.
+        assert!(node_placeable(0, 0));
+        // Tier N is placeable iff N <= ceiling.
+        assert!(!node_placeable(1, 0));
+        assert!(node_placeable(1, 1));
+        assert!(!node_placeable(2, 1));
+        assert!(node_placeable(2, 2));
+    }
+
+    #[test]
+    fn rule_u2_recipe_items_unlocked() {
+        // coal (tier 0) + iron_ore (tier 1): locked at ceiling 0, open at >= 1.
+        assert!(!recipe_items_unlocked(&[2, 10], 0));
+        assert!(recipe_items_unlocked(&[2, 10], 1));
+        // An empty recipe (no item slots) is trivially unlocked.
+        assert!(recipe_items_unlocked(&[], 0));
+    }
+
+    #[test]
+    fn milestone_ids_ceilings_and_sinks_are_stable() {
+        let ms = load_milestones();
+        assert_eq!(ms.len(), 7, "milestone IDs 0-6 stay stable");
+        let ceilings: Vec<u8> = ms.iter().map(|m| m.unlock.unlocks_up_to_tier).collect();
+        // Guide 11b ceiling table: M0=1, M1=2, M2=2, M3=3, M4=3, M5=4, M6=4.
+        assert_eq!(ceilings, vec![1, 2, 2, 3, 3, 4, 4]);
+        // M5/M6 are inert functional sinks — no placeholder node conditions.
+        assert!(matches!(ms[5].condition, MilestoneCondition::ReactorPower));
+        assert!(matches!(
+            ms[6].condition,
+            MilestoneCondition::RocketLaunched
+        ));
+    }
 }

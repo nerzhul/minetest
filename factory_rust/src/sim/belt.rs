@@ -14,7 +14,7 @@
 
 use super::delta::{BeltItem, DeltaPayload, DeltaType, InventoryPayload, SimDelta};
 use super::logistics::LogisticsNode;
-use super::machine::{ItemStack, Machine, MAX_STACK_SIZE};
+use super::machine::{stack_limit, ItemStack, Machine};
 use super::{BeltDirection, BlockPos};
 use crossbeam::queue::SegQueue;
 use std::collections::HashMap;
@@ -216,7 +216,10 @@ pub fn insert_into_machine_input(machine: &mut Machine, item_id: u16, count: u16
     for (idx, slot) in machine.input.iter().enumerate() {
         if slot.item_id == item_id {
             let total = slot.count as u32 + count as u32;
-            if total <= MAX_STACK_SIZE as u32 {
+            // Cap at the item's real registry limit (F03/6b.3), not the old
+            // hardcoded 99. An unknown id yields limit 0, so the merge is
+            // refused (fail closed) rather than fabricating a ceiling.
+            if total <= stack_limit(item_id) {
                 machine.input[idx].count = total as u16;
                 return Some(idx as u8);
             }

@@ -92,6 +92,44 @@ pub fn build_node_formspec(sim: &FactorySim, pos: BlockPos, node_name: &str) -> 
     Some(build_container_formspec(info, pos))
 }
 
+/// Read-only progression view (F10 step 7): the milestone tech tree and the
+/// current ceiling. Reached by the `/factuanti_tech` command through the F02
+/// generic command transport (`command.rs` → `factory_dispatch_command`); it
+/// emits only `label`s — no `button`, `list` or other field — so a client
+/// cannot submit progression state through it. The milestone `name`/`description`
+/// content (reserved for this UI) is consumed here; the ceiling comes from the
+/// F10 rule engine via `FactorySim`.
+pub fn build_tech_tree_formspec(sim: &FactorySim) -> String {
+    use crate::content::progression::load_milestones;
+    let milestones = load_milestones();
+    let ceiling = sim.tech_ceiling();
+
+    // One two-line block per milestone: "<mark> <name> — unlocks tier N", then
+    // the description. The milestone count is content-stable, so the rows are
+    // laid out at a fixed pitch.
+    let row_h = 0.9f32;
+    let height = 1.0 + row_h * milestones.len() as f32;
+    let mut fs = format!("size[9,{height:.2}]label[0,0;Progression — tech ceiling {ceiling}]");
+    let mut y = 0.7f32;
+    for m in &milestones {
+        let mark = if sim.is_milestone_completed(m.id) {
+            "✓"
+        } else {
+            "·"
+        };
+        let name = escape(m.name);
+        let tier = m.unlock.unlocks_up_to_tier;
+        let desc = escape(m.description);
+        let desc_y = y + 0.4;
+        fs.push_str(&format!(
+            "label[0,{y:.2};{mark} {name} — unlocks tier {tier}]"
+        ));
+        fs.push_str(&format!("label[0.4,{desc_y:.2};{desc}]"));
+        y += row_h;
+    }
+    fs
+}
+
 /// Formspec of a machine (furnace, miner, assembler) or a generator.
 fn build_machine_formspec(
     sim: &FactorySim,
@@ -703,5 +741,71 @@ mod tests {
     fn formspec_escapes_special_chars() {
         // The title/description go through escape() — direct test
         assert_eq!(escape("a[b]c;d,e\\f"), "a\\[b\\]c\\;d\\,e\\\\f");
+    }
+
+    // === F10 tech-tree view (step 7): read-only progression formspec.
+
+    #[test]
+    fn tech_tree_formspec_fresh_world_is_locked() {
+        let sim = FactorySim::new(2);
+        let fs = build_tech_tree_formspec(&sim);
+        // Fresh world: ceiling 0, every milestone pending.
+        assert!(fs.contains("tech ceiling 0"), "ceiling: {}", fs);
+        assert!(fs.contains("size["), "size: {}", fs);
+        // All seven milestone names are listed.
+        for name in [
+            "Coal Discovery",
+            "Steam Power",
+            "Electrification",
+            "Renewable Energy",
+            "Advanced Electronics",
+            "Nuclear Power",
+            "Moon Shot",
+        ] {
+            assert!(fs.contains(name), "missing milestone {name}: {}", fs);
+        }
+        assert!(fs.contains("· Coal Discovery"), "M0 pending: {}", fs);
+        assert!(
+            !fs.contains('✓'),
+            "no milestone is completed in a fresh world: {}",
+            fs
+        );
+        // Each milestone states the tier it unlocks (M0=1 .. M5/M6=4).
+        assert!(fs.contains("unlocks tier 1"), "M0 tier: {}", fs);
+        assert!(fs.contains("unlocks tier 4"), "M5/M6 tier: {}", fs);
+    }
+
+    #[test]
+    fn tech_tree_formspec_tracks_milestone_completion() {
+        let mut sim = FactorySim::new(2);
+        // Mine coal (base id 2) -> M0 DiscoverOre(2) -> ceiling 1.
+        // check_milestones runs inside poll_deltas, so drain deltas after the
+        // tick for the milestone to register.
+        sim.note_ore_mined(2);
+        sim.tick_blocking();
+        let mut buffer = vec![crate::sim::delta::SimDelta::dummy(); 64];
+        let _ = sim.poll_deltas(&mut buffer);
+        let fs = build_tech_tree_formspec(&sim);
+        assert!(fs.contains("tech ceiling 1"), "ceiling rose: {}", fs);
+        assert!(fs.contains("✓ Coal Discovery"), "M0 completed: {}", fs);
+        // Later milestones stay pending.
+        assert!(fs.contains("· Steam Power"), "M1 still pending: {}", fs);
+        assert!(fs.contains("· Moon Shot"), "M6 still pending: {}", fs);
+    }
+
+    #[test]
+    fn tech_tree_formspec_is_read_only() {
+        let sim = FactorySim::new(2);
+        let fs = build_tech_tree_formspec(&sim);
+        // A read-only view emits no mutating controls: no buttons, lists,
+        // textlists, fields or dropdowns a client could submit progression
+        // state through.
+        for forbidden in ["button[", "list[", "textlist[", "field[", "dropdown["] {
+            assert!(
+                !fs.contains(forbidden),
+                "read-only view must not contain {forbidden}: {}",
+                fs
+            );
+        }
     }
 }

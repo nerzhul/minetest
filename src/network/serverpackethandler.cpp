@@ -1187,13 +1187,26 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 			const bool dig_handled =
 					m_script->node_on_dig(p_under, n, playersao);
 #ifdef BUILD_FACTUANTI_RUST
-			// Factuanti (phase 6) : minage défaut côté moteur pour les
-			// nodes factory — enregistrés depuis Rust, ils n'ont aucun
-			// callback Lua on_dig : sans ceci, les miner ne retirait
-			// rien. Retire le node + donne le drop + jalon découverte.
+			// Factuanti: engine-side default dig for factory nodes. These
+			// are registered from Rust and have no Lua on_dig callback, so
+			// without this the miner would remove nothing. Ore deposits
+			// follow the conservative F07 rule (one unit, node kept until
+			// exhausted); the refusal below leaves everything unchanged.
 			if (!dig_handled && m_factory_bridge && m_env) {
-				factuanti::digFactuantiNode(m_env, playersao, p_under,
-						m_factory_bridge.get());
+				const factuanti::FactuantiDigResult dig_result =
+						factuanti::digFactuantiNode(m_env, playersao,
+								p_under, m_factory_bridge.get());
+				if (dig_result ==
+						factuanti::FactuantiDigResult::RefusedInventoryFull) {
+					// The full yield does not fit: nothing was mutated, so
+					// tell the player and resync the inventory. The ore node
+					// is kept, so the prediction fixup below reverts the
+					// client's (wrong) removal prediction honestly.
+					SendChatMessage(peer_id, ChatMessage(
+							CHATMESSAGE_TYPE_SYSTEM,
+							L"Inventory full — ore deposit left unchanged."));
+					SendInventory(player, true);
+				}
 			}
 #endif
 		}

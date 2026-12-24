@@ -1,9 +1,15 @@
 # Factuanti — Approved Rust-first Roadmap (F01–F25)
 
 **Status:** IN PROGRESS
-**Scope authority:** approved features and architecture; no listed feature is claimed complete. F01's
-exact-name Rust classification foundation has passing direct tests but is not wired into C++; other
-dirty WIP remains present-to-verify.
+**Scope authority:** approved features and architecture; no listed feature is claimed complete.
+As of the 2026-12-24 audit the F01/F03/F05/F06 cores, the F04 step-1a TickGuard, the F10 rule
+engine + tech-tree view, the F02 command transport and the F07 deposit rules have landed, and the
+F08 persistence *foundation* (codecs/framing/sections/atomic replacement) is staged in the working
+tree — all still uncommitted WIP, and no feature has completed its full real-adapter +
+stock-client acceptance. Dirty working-tree additions are present-to-verify: complete their tests,
+then retain them as transitional adapters or supersede them through the Rust-first design.
+**Execution order:** the launchable, dependency-ranked work packages are in
+`factuanti-12-prioritized-backlog.md`; this roadmap remains the scope/dependency authority.
 **External constraint:** stock Luanti client, unchanged network protocol and packet layouts, no
 game Lua mods.
 

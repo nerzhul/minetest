@@ -356,10 +356,12 @@ void FactoryBridge::applyCycleComplete(const SimDeltaPod &delta,
 		applyMinerOreDepletion(env, pos);
 }
 
-// Phase 6b : décrémente l'unité restante du gisement sous une foreuse et
-// le remplace par de la pierre quand il est épuisé. La source de vérité
-// (ore_remaining) vit dans la meta du node — décrémentée en miroir de la
-// simulation Rust à chaque cycle de minage terminé.
+// F07/6b: decrement the native ore counter under the drill and, when the
+// deposit is exhausted, replace the node with stone and clear the drill. The
+// node metadata (ore_remaining) is the single storage-of-record counter; this
+// adapter is the only native decrementer on the drill path. A successful
+// extraction reports discovery with the deposit's base resource id (never the
+// raw grade id); refusals and the exhausted deposit report nothing.
 void FactoryBridge::applyMinerOreDepletion(ServerEnvironment *env,
 		v3s16 machine_pos)
 {
@@ -381,9 +383,19 @@ void FactoryBridge::applyMinerOreDepletion(ServerEnvironment *env,
 	remaining--;
 	metaSetInt(*meta, "ore_remaining", remaining);
 
+	// F07/6b.4: a successful drill extraction records discovery with the
+	// deposit's base resource id. noteOreMined is idempotent, so firing it on
+	// every cycle triggers the DiscoverOre milestone exactly once.
+	if (const NodeFactuantiInfo *ore_info = getNodeFactuantiInfo(ore_name)) {
+		if (ore_info->drop_item_id > 0)
+			noteOreMined((uint16_t)ore_info->drop_item_id);
+	}
+
 	if (remaining == 0) {
-		// Gisement épuisé : le node devient de la pierre normale et sa
-		// meta est retirée (un node posé plus tard repartira neuf).
+		// Exhausted deposit: the node becomes normal stone and its metadata
+		// is removed (a node placed here later starts fresh). Clear the drill
+		// target so its derived mirror stops at zero and it cannot keep
+		// producing from the now-stone node.
 		const content_t stone_id = nodedef->getId("factuanti:stone");
 		if (stone_id != CONTENT_IGNORE) {
 			map.setNode(ore_pos, MapNode(stone_id));
@@ -393,6 +405,10 @@ void FactoryBridge::applyMinerOreDepletion(ServerEnvironment *env,
 						MOD_REASON_SET_NODE);
 		}
 		map.removeNodeMetadata(ore_pos);
+
+		if (m_handle)
+			factory_set_miner_target(m_handle, machine_pos.X, machine_pos.Y,
+					machine_pos.Z, 0, 0, 0);
 	}
 
 	MapEditEvent event;
@@ -752,54 +768,138 @@ std::vector<std::string> FactoryBridge::drainMilestoneMessages()
 	return messages;
 }
 
-// === Phase 6 : minage défaut côté moteur ====================================
+// === Engine-side default digging (phase 6 / F07) ============================
 
-bool digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger, v3s16 pos,
-		FactoryBridge *bridge)
+// OreDigPlanPod.decision codes — mirror the Rust OreDigDecision enum
+// (content/ores.rs) returned by factory_plan_manual_dig.
+enum : uint8_t {
+	ORE_DIG_NOT_AN_ORE = 0,
+	ORE_DIG_EXTRACT = 1,
+	ORE_DIG_REFUSE_INVENTORY_FULL = 2,
+	ORE_DIG_REFUSED_EMPTY = 3,
+};
+
+FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
+		v3s16 pos, FactoryBridge *bridge)
 {
 	if (!env || !digger)
-		return false;
+		return FactuantiDigResult::NotFactuanti;
 
 	ServerMap &map = env->getServerMap();
 
-	// Le node est-il un node Factuanti ? (infos enregistrées depuis Rust)
+	// Is this a Factuanti node? (info registered from Rust)
 	MapNode node = map.getNode(pos);
 	const NodeDefManager *ndef = env->getGameDef()->getNodeDefManager();
 	const std::string name = ndef->get(node).name;
 	const NodeFactuantiInfo *info = getNodeFactuantiInfo(name);
 	if (!info)
-		return false; // node non-Factuanti : comportement inchangé
+		return FactuantiDigResult::NotFactuanti; // non-Factuanti: unchanged
 
 	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
 
-	// Retire le node (dispatch MEET_REMOVENODE → nettoyage simulation
-	// Rust : machines/belts/logistics/power/fluides).
-	//
-	// Phase 6b : les gisements dropent la variante brute correspondant à
-	// leur pureté (meta ore_purity), initialisée de façon déterministe si
-	// absente. La meta est lue AVANT le retrait puis retirée avec le node
-	// (un node posé plus tard à cette position repartira d'un gisement
-	// neuf).
-	std::string drop_name;
-	const bool is_ore = isOreNodeName(name);
-	if (is_ore) {
+	// --- Ore deposits: conservative F07/6b.2 extraction ---------------------
+	// One manual dig withdraws exactly MANUAL_DIG_UNITS deposit units, yields
+	// one raw item of the deposit's purity grade and keeps the node until the
+	// native counter reaches zero. The full yield is preflighted against the
+	// player inventory before any mutation; a refusal never drops a leftover
+	// and never decrements first.
+	if (isOreNodeName(name)) {
+		// First dig initializes the deposit metadata (deterministic purity,
+		// max and remaining) from the world seed and position.
 		ensureOreMetadata(map, pos, name, itemdef);
 		NodeMetadata *ore_meta = map.getNodeMetadata(pos);
-		const u8 purity = (ore_meta && ore_meta->contains("ore_purity")) ?
+		if (!ore_meta)
+			return FactuantiDigResult::RefusedEmpty;
+
+		const s32 remaining = metaGetInt(*ore_meta, "ore_remaining");
+		const u8 purity = ore_meta->contains("ore_purity") ?
 				(u8)metaGetInt(*ore_meta, "ore_purity") : 50;
-		drop_name = oreNameToRawItemName(name, purity);
+		const std::string drop_name = oreNameToRawItemName(name, purity);
+
+		// Preflight the complete yield against the player main inventory.
+		// Non-mutating: roomForItem only checks. The unit count comes from
+		// the Rust content authority.
+		const s32 dig_units = factory_ore_manual_dig_units();
+		bool inventory_fits = false;
+		if (!drop_name.empty() && itemdef->isKnown(drop_name)) {
+			Inventory *inv = digger->getInventory();
+			InventoryList *main = inv ? inv->getList("main") : nullptr;
+			if (main) {
+				const ItemStack yield_stack(drop_name, dig_units, 0, itemdef);
+				inventory_fits = main->roomForItem(yield_stack);
+			}
+		}
+
+		// The conservative plan is computed by the Rust authority.
+		const OreDigPlanPod plan = factory_plan_manual_dig(remaining, purity,
+				name.c_str(), inventory_fits);
+
+		if (plan.decision == ORE_DIG_REFUSE_INVENTORY_FULL)
+			return FactuantiDigResult::RefusedInventoryFull;
+		if (plan.decision == ORE_DIG_REFUSED_EMPTY)
+			return FactuantiDigResult::RefusedEmpty;
+		// Otherwise Extract (NotAnOre is impossible inside isOreNodeName).
+
+		// Decrement the authoritative native counter, then give the raw grade
+		// item (the preflight guaranteed it fits, so no leftover is lost).
+		metaSetInt(*ore_meta, "ore_remaining", plan.new_remaining);
+
+		Inventory *inv = digger->getInventory();
+		if (inv) {
+			const ItemStack yield_stack(drop_name, dig_units, 0, itemdef);
+			inv->addItem("main", yield_stack);
+		}
+
+		// DiscoverOre milestone: the deposit's BASE resource item
+		// (info->drop_item_id), not the raw grade — every purity grade
+		// triggers the same milestone.
+		if (info->drop_item_id > 0 && bridge)
+			bridge->noteOreMined((uint16_t)info->drop_item_id);
+
+		if (plan.exhausts) {
+			// Counter reached zero: the node becomes normal stone and its
+			// metadata is removed (a node placed here later starts fresh).
+			const content_t stone_id = ndef->getId("factuanti:stone");
+			if (stone_id != CONTENT_IGNORE) {
+				map.setNode(pos, MapNode(stone_id));
+				if (MapBlock *block =
+						map.getBlockNoCreateNoEx(getNodeBlockPos(pos)))
+					block->raiseModified(MOD_STATE_WRITE_NEEDED,
+							MOD_REASON_SET_NODE);
+			}
+			map.removeNodeMetadata(pos);
+		} else {
+			// Keep the node; notify persistence and the client of the new
+			// counter so the depletion state stays visible.
+			MapEditEvent event;
+			event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
+			event.setPositionModified(pos);
+			map.dispatchEvent(event);
+		}
+
+		// Re-sync any drill above this deposit so its derived mirror matches
+		// the native counter (or clears when the deposit became stone). This
+		// prevents a drill from over-extracting a deposit the player has been
+		// digging. No-op (and no generation bump) when no miner is above.
+		if (bridge) {
+			const v3s16 above(pos.X, pos.Y + 1, pos.Z);
+			const std::string above_name = ndef->get(map.getNode(above)).name;
+			if (machineTypeFromNodeName(above_name) == MTP_MINER)
+				bridge->updateMinerTarget(env, above);
+		}
+
+		return FactuantiDigResult::OreExtracted;
 	}
 
+	// --- Non-ore Factuanti nodes: remove-and-drop dig -----------------------
+	// removeNodeWithEvent dispatches MEET_REMOVENODE -> Rust simulation
+	// cleanup (machines/belts/logistics/power/fluids).
 	map.removeNodeWithEvent(pos);
 
-	if (is_ore)
-		map.removeNodeMetadata(pos);
-
-	// Drop donné directement au joueur (les entités d'items monde
-	// viendraient plus tard ; inventaire plein : avertissement).
-	if (drop_name.empty() && info->drop_item_id == -1) {
-		drop_name = name; // le node lui-même (item du node)
-	} else if (drop_name.empty() && info->drop_item_id > 0 && bridge) {
+	std::string drop_name;
+	if (info->drop_item_id == -1) {
+		drop_name = name; // the node itself (the node's item)
+	} else if (info->drop_item_id > 0 && bridge) {
 		drop_name = bridge->itemIdToName(info->drop_item_id);
 	}
 
@@ -814,17 +914,12 @@ bool digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger, v3s16 pos,
 						<< drop_name << " lost" << std::endl;
 			}
 		}
-		// Jalon DiscoverOre (minerai miné) — l'item de BASE du gisement
-		// (info->drop_item_id), pas la variante brute : tous les grades de
-		// pureté déclenchent le même jalon.
-		if (info->drop_item_id > 0 && bridge)
-			bridge->noteOreMined(info->drop_item_id);
 	} else if (!drop_name.empty()) {
 		warningstream << "Factuanti: dig drop '" << drop_name
 				<< "' is not a known item" << std::endl;
 	}
 
-	return true;
+	return FactuantiDigResult::Dug;
 }
 
 // === Phase 5 : formspecs UI =================================================
@@ -856,6 +951,32 @@ bool FactoryBridge::syncMachineInventories(v3s16 pos,
 		return false;
 	return factory_sync_machine_inventories(m_handle, pos.X, pos.Y, pos.Z,
 			input, n_in, output, n_out);
+}
+
+// === Phase 5c : transport de commandes générique (F02) =====================
+
+// Trampoline : copie les chaînes du callback Rust dans le CommandResult de
+// l'appelant. Les pointeurs ne sont valides que pendant l'appel synchrone.
+static void commandResponseTrampoline(void *user_data, const char *chat,
+		const char *formspec, const char *formname)
+{
+	auto *result = static_cast<CommandResult *>(user_data);
+	if (chat)
+		result->chat = chat;
+	if (formspec)
+		result->formspec = formspec;
+	if (formname)
+		result->formname = formname;
+}
+
+bool FactoryBridge::dispatchCommand(const std::string &command,
+		const std::string &args, uint32_t peer_id, CommandResult &out) const
+{
+	if (!m_handle)
+		return false;
+	out = CommandResult();
+	return factory_dispatch_command(m_handle, command.c_str(), args.c_str(),
+			peer_id, &out, commandResponseTrampoline);
 }
 
 } // namespace factuanti

@@ -128,17 +128,75 @@ Raw purity is encoded in distinct item IDs (`raw_<resource>_<grade>`), so `ItemS
 entries continue to carry only item ID and count. Use `factory_note_ore_mined` for discovery;
 the older planned name `factory_notify_ore_discovered` is not the current API.
 
-## Node classification — dirty WIP, not wired into C++
+## Generic command transport (F02) + feature handlers
+
+| Function | Purpose |
+|---|---|
+| `factory_dispatch_command(handle, command, args, peer_id, user_data, callback)` | Dispatch a `/factuanti_*` command to its registered Rust feature handler; deliver the response — an optional chat line and/or read-only formspec, each null when absent — through `callback`, which copies the strings before returning. Returns false on a null/invalid handle, null command or null callback. |
+
+`CommandResponseCallback` is `void (*)(void *user_data, const char *chat, const char *formspec,
+const char *formname)`. The C++ `FactoryBridge::dispatchCommand` wraps it into a `CommandResult`
+through a trampoline; `Server::handleChat` intercepts `/factuanti_tech` (the F10 step 7 read-only
+progression view), dispatches it and shows the returned formspec via the stock
+`TOCLIENT_SHOW_FORMSPEC` path. The transport is generic — feature owners register handlers in
+`factory_rust/src/command.rs` (`COMMAND_HANDLERS`); F02 owns no game rules and there is no F17
+dispatcher. The privilege query (`command_required_priv`) is staged in Rust without an FFI until a
+priv-gated command lands; `/factuanti_tech` is every-player (no gate).
+
+## Ore deposits — Rust content authority (F07 steps 1–3)
+
+`factory_rust/src/content/ores.rs` is the single authority for the deposit definitions, the
+deterministic purity draw, the raw-item mapping and the conservative manual-dig plan. These are
+static content queries (no simulation handle). The C++ `ore_registration.cpp` is a thin
+native-storage adapter: it registers the Rust definitions with the stock `OreManager`, reads and
+writes the node metadata counter and applies the Rust plans.
+
+| Function | Purpose |
+|---|---|
+| `factory_register_ore_deposits(callback)` | Emit each Rust deposit definition (`OreDepositPod`) to the C++ OreManager registration adapter; returns the count |
+| `factory_compute_ore_purity(seed, x, y, z, name)` | Deterministic purity (25/50/75/100); unknown ore → 50. Byte-for-byte port of the former C++ hash (verified by known-answer vectors) |
+| `factory_ore_raw_item_name(name, purity)` | Raw grade item name (null-terminated, null if unknown); valid until the next call on the same thread |
+| `factory_plan_manual_dig(remaining, purity, name, inventory_fits)` | Conservative manual-dig plan (`OreDigPlanPod`: decision 0/1/2/3, new_remaining, exhausts) |
+| `factory_ore_initial_amount(name)` | Deposit units when freshly generated (0 for an unknown ore) |
+| `factory_ore_manual_dig_units()` | Deposit units withdrawn by one manual dig (tunable content constant, currently 1) |
+| `factory_is_ore_node_name(name)` | True for a Factuanti ore deposit name |
+
+POD ABI mirrors (`OreDepositPod` 32 bytes, `OreDigPlanPod` 12 bytes) are declared in
+`ore_registration.h` and locked by `static_assert`s in `test_factuanti.cpp` plus the Rust
+`pod_layout_matches_cpp_abi` test. The deposit-table order is content ABI: the purity hash mixes
+the deposit index, so reordering re-grades uninitialized deposits.
+
+## Node classification — wired into placement and the map-event adapter
 
 | Function | Purpose |
 |---|---|
 | `factory_node_placeable(name)` | Return exact-name player placeability from `content::node_registry()`; false for unknown names |
 | `factory_node_machine_type(name)` | Return the exact-name Rust machine type, or 255 for a non-machine/unknown name |
+| `factory_node_registration_info(name)` | Return the full logical-registration info for a node (`NodeRegInfoPod`: machine/belt/power/fluid/logistics roles plus the belt-speed and power production/capacity content values). Role fields are 255 when absent; an unregistered name returns all-none/zero |
 
-`factory_rust/src/content/node_defs.rs` covers all 37 current engine nodes and its three registry
-tests pass in the 71/71 Rust suite. These two Rust entry points exist, but there is no C++ mirror,
-caller or FFI-level test yet; `machineTypeFromNodeName` and the C++ map-event branches remain the
-active path. Do not treat this table as completed F01 integration.
+`factory_rust/src/content/node_defs.rs` covers all 37 current engine nodes and its registry
+tests pass. `factory_node_placeable` is consumed by the native `INTERACT_PLACE` fallback
+(`src/factuanti/placement.cpp`); `machineTypeFromNodeName` is a thin wrapper delegating to
+`factory_node_machine_type`.
+
+**F01 step 6 / F05 typed dispatch (landed):** `factory_node_registration_info` is the single
+dispatch authority for `Server::onMapEditEvent`. Every role branch (machine / belt / power / fluid
+/ logistics) dispatches on the Rust `NodeRegInfoPod` roles instead of C++ `factory_*` group
+lookups, and forwards the Rust exact-name types and content values (belt speed, power
+production/capacity) instead of C++ name substrings and hardcoded constants (solar 30, wind 40,
+battery 10000, belt 8). The `param2` extraction and the forwarding calls (`onMachinePlaced` /
+`onBeltPlaced` / `onPowerNodePlaced` / `onFluidNodePlaced` / `onLogisticsPlaced` /
+`createMachineMetadata`) are unchanged. The swap is behaviour-preserving:
+`engine_groups_match_registry_roles` proves the registry roles and the engine `factory_*` groups
+agree for all 37 nodes, and the content values are locked by the `registration_info_*` tests +
+the `NodeRegInfoPod` ABI `static_assert`.
+
+Remaining F01/F05 work: the real packet-handler / batch/CAS / idempotent-registration proofs
+(F04/F08/F09). The typed dispatch has landed, but the map-event path still has no direct unit test
+(the `[factuanti]` suite is FFI-level), so its acceptance needs the F09 stock-client harness. The
+ore branch's former `find("miner")` name-substring pre-filter is removed (the authoritative
+`machineTypeFromNodeName == MTP_MINER` check is the only guard), so the map-event path no longer
+classifies by name substring. Do not treat this as completed F01 integration.
 
 ## Formspecs
 
@@ -181,10 +239,10 @@ The roadmap reserves future internal delta values `MinerExtractRequest = 10` (F0
 `TransferIntent = 11` (F12/F24), with 12 as the next unassigned value. They become current only
 when both mirrors, the union and compiler-confirmed size assertions are updated.
 
-`CyclePayload` and `CyclePayloadPod` currently carry two input slots and two output slots.
-Unused slots have item ID and count zero. F11 plans a four-input/four-output internal boundary
-with fluid requirements separate; this is not the current layout and does not change the
-network protocol.
+`CyclePayload` and `CyclePayloadPod` carry four input slots and four output slots (F11
+transitional boundary); unused slots have item ID and count zero. Fluid requirements are not part
+of this payload; F11 plans a type-safe fluid boundary and F21 the wave-2 fluid-network API. This
+is the current layout and does not change the network protocol.
 
 ## Approved future work — not current API
 
@@ -196,6 +254,12 @@ revisions. The approved designs are:
 | F04/F07/F08 | `factuanti-11a-implementation-foundation.md` | Write transactions, generation boundaries, miner permit/grant and the versioned snapshot plus bounded journal |
 | F11/F12/F17/F18/F19 | `factuanti-11b-implementation-content.md` | Recipe capacity, shared transfer intents, stats, reactor and rocket/victory interfaces |
 | F20–F25 | `factuanti-11c-implementation-world-systems.md` | Oil, terrain, scanner, abstract logistics and global weather interfaces |
+
+F10's progression rule engine (tier ceilings, rules U1/U2/U3/M1, the inert M5/M6 sinks and the
+`FactorySim` unlock queries) has landed Rust-internally in `content/progression.rs`; it has no
+FFI/C++ mirror yet. The enforcement FFI (command adapter, craft/placement/inventory vetoes,
+persistence) arrives with F02/F06/F08 and will be tabled here only when its Rust entry point,
+C++ mirror, POD assertions and tests land together.
 
 Add each new function to the current-API tables only when its Rust entry point, C++ mirror,
 POD assertions and tests land together.

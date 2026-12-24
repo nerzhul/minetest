@@ -492,6 +492,106 @@ fn purifier_count_aware_no_truncation() {
     );
 }
 
+// === 6b.3 / F03: every stack limit comes from the registry ==================
+// The fabricated MAX_STACK_SIZE = 99 fallback is gone: stack_limit returns the
+// registry ceiling, or 0 (reject) for an id the content never registered.
+
+#[test]
+fn stack_limit_unknown_id_is_zero() {
+    // id_space() = max registered id + 1, so it is guaranteed unregistered.
+    let space = crate::content::item_registry().id_space();
+    assert_eq!(
+        stack_limit(space as u16),
+        0,
+        "an unregistered id must yield 0 (reject), never a fabricated 99"
+    );
+    // A registered raw item keeps its real high registry limit (not 99).
+    assert!(
+        stack_limit(ITEM_RAW_COAL_IMPURE) > 99,
+        "raw coal must use the registry ceiling (999), not the old 99"
+    );
+}
+
+#[test]
+fn machine_put_input_rejects_unknown_id() {
+    // F03/6b.3: an id absent from the registry is rejected (limit 0), not
+    // stored as a 0-count stack nor silently capped at 99.
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+    let unknown = crate::content::item_registry().id_space() as u16;
+    assert!(!sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: unknown,
+            count: 5
+        },
+        0
+    ));
+    let machine = sim.get_machine(p).unwrap();
+    assert!(
+        machine.input[0].is_empty(),
+        "rejected input leaves the slot empty"
+    );
+}
+
+#[test]
+fn belt_merge_uses_registry_limit_not_hardcoded_99() {
+    // 6b.3: the belt -> machine input merge caps at the item's real registry
+    // limit (raw coal = 999), not the old hardcoded MAX_STACK_SIZE = 99.
+    let bp = BlockPos { x: 0, y: 0, z: 0 };
+    let mut machine = super::machine::Machine::new(bp, MachineType::Furnace);
+    // Fill every input slot so the empty-slot branch cannot fire and the merge
+    // branch is the only path. Each slot holds 95 raw coal.
+    for slot in machine.input.iter_mut() {
+        *slot = ItemStack {
+            item_id: ITEM_RAW_COAL_IMPURE,
+            count: 95,
+        };
+    }
+    // Merging 10 more -> 105 in the first slot: allowed under the 999 registry
+    // limit, rejected under the old 99 ceiling.
+    let merged = super::belt::insert_into_machine_input(&mut machine, ITEM_RAW_COAL_IMPURE, 10);
+    assert_eq!(
+        merged,
+        Some(0),
+        "merge must succeed under the registry limit"
+    );
+    assert_eq!(
+        machine.input[0].count, 105,
+        "merged count uses the registry cap"
+    );
+}
+
+#[test]
+fn all_recipe_items_are_registered() {
+    // F03/6b.3 precondition guard: every recipe slot a machine can actually
+    // consume or produce references a registered item (RecipeBuilder turns an
+    // unknown name into an EMPTY slot), so the machine machinery never calls
+    // stack_limit with an unknown id. This is what makes removing the
+    // fabricated MAX_STACK_SIZE fallback safe.
+    let recipes = super::recipe::RecipeRegistry::new();
+    let mut checked = 0usize;
+    for recipe in recipes.all() {
+        for slot in recipe.inputs.iter().chain(recipe.outputs.iter()) {
+            if !slot.is_used() {
+                continue;
+            }
+            assert!(
+                stack_limit(slot.item) > 0,
+                "recipe {} references unregistered item id {}",
+                recipe.id,
+                slot.item
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 0,
+        "expected the recipe registry to have used slots"
+    );
+}
+
 #[test]
 fn delta_sequence_is_ordered() {
     // Séquence attendue pour un cycle de furnace :
@@ -775,12 +875,17 @@ fn backpressure_item_not_lost_when_target_full() {
     sim.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
     sim.add_machine(bp(2, 0, 0), MachineType::Furnace);
 
-    // Remplir l'input de la furnace (4 slots × 99, items bidon id 9)
+    // Fill the furnace input with a REGISTERED item that differs from the belt
+    // ore (iron ingot != iron ore), so the incoming iron ore finds neither an
+    // empty slot nor a matching stack to merge into -> the transfer is refused
+    // (backpressure) and the item must bounce, never be lost.
+    // (6b.3/F03: an unregistered filler id is now rejected by machine_put_input,
+    // so the filler must be a real registry item.)
     for slot in 0..4u8 {
         assert!(sim.machine_put_input(
             bp(2, 0, 0),
             ItemStack {
-                item_id: 9,
+                item_id: ITEM_IRON_INGOT,
                 count: 99
             },
             slot,
@@ -1863,6 +1968,34 @@ fn milestone_produce_power_fires() {
     );
     // Once only (no spam every tick)
     assert_eq!(milestone_ids.iter().filter(|&&id| id == 2).count(), 1);
+}
+
+#[test]
+fn progression_queries_fresh_world_locked() {
+    let sim = sim_with_threads();
+    // Fresh world: no milestones -> ceiling 0.
+    assert_eq!(sim.tech_ceiling(), 0);
+    // coal (2) is tier 0 -> always unlocked; iron_ore (10) is tier 1 -> locked.
+    assert!(sim.is_item_unlocked(2));
+    assert!(!sim.is_item_unlocked(10));
+    // recipe 0 (iron_ore -> iron_ingot, tier 1) is locked at ceiling 0.
+    assert!(!sim.is_recipe_unlocked(0));
+}
+
+#[test]
+fn progression_queries_track_milestone_ceiling() {
+    let mut sim = sim_with_threads();
+    assert!(!sim.is_item_unlocked(10)); // ceiling 0: iron_ore locked
+                                        // Mine coal (base id 2) -> M0 DiscoverOre(2) -> ceiling 1. check_milestones
+                                        // runs inside poll_deltas.
+    sim.note_ore_mined(2);
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+    let _ = sim.poll_deltas(&mut buffer);
+    assert_eq!(sim.tech_ceiling(), 1);
+    // iron_ore (tier 1) and recipe 0 are now unlocked at ceiling 1.
+    assert!(sim.is_item_unlocked(10));
+    assert!(sim.is_recipe_unlocked(0));
 }
 
 #[test]

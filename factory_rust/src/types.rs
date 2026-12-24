@@ -135,19 +135,109 @@ pub struct ItemDefPod {
     pub item_type: u8,
 }
 
-/// Transitional startup registration boundary for player crafts (F06).
-/// A shapeless craft with a single input type; the C++ adapter expands it
-/// into `input_count` per-slot recipe entries (Luanti shapeless crafting
-/// matches per slot, max 9 = the 3×3 grid). Generalize when shaped or
-/// multi-input crafts are added.
+/// One input item of a multi-input shapeless craft (F06/6.5): a name plus the
+/// number of per-slot entries it contributes.
+///
+/// # Safety
+/// `name` must be a valid null-terminated string for the duration of the
+/// registration callback; the C++ copies it before returning.
+#[repr(C)]
+pub struct CraftInputPod {
+    /// Input item/node name (null-terminated).
+    pub name: *const c_char,
+    /// Number of per-slot entries for this input. The sum of the counts across
+    /// all inputs of a craft must be ≤ 9 (the 3×3 player grid).
+    pub count: u16,
+}
+
+/// Transitional startup registration boundary for player crafts (F06/6.5).
+/// A shapeless craft with one or more input types; the C++ adapter expands
+/// each `inputs[i]` into `inputs[i].count` per-slot recipe entries (Luanti
+/// shapeless crafting matches per slot, total ≤ 9 = the 3×3 grid). The arrays
+/// and strings are owned by the Rust caller and stay valid for the synchronous
+/// registration callback.
+///
+/// # Safety
+/// `output` must be a valid null-terminated string and `inputs` must point to
+/// an array of `input_count` `CraftInputPod` elements (each with a valid
+/// null-terminated `name`), all for the duration of the registration callback;
+/// the C++ copies them before returning.
 #[repr(C)]
 pub struct CraftDefPod {
     /// Output item/node name (null-terminated).
     pub output: *const c_char,
-    /// Input item/node name (null-terminated).
-    pub input: *const c_char,
+    /// Array of `input_count` input descriptors.
+    pub inputs: *const CraftInputPod,
     /// Output count.
     pub output_count: u16,
-    /// Number of input slots (each holds one `input` item); ≤ 9.
+    /// Number of distinct input types.
     pub input_count: u16,
+}
+
+/// Ore deposit definition emitted to the C++ OreManager registration adapter
+/// (F07 step 3). Rust owns the deposit content; C++ only registers it with the
+/// stock `OreManager` and stores the native metadata counter.
+///
+/// # Safety
+/// `node_name` must be a valid null-terminated string for the duration of the
+/// registration callback; the C++ copies it before returning.
+#[repr(C)]
+pub struct OreDepositPod {
+    /// Exact node name (e.g. "factuanti:ore_coal").
+    pub node_name: *const c_char,
+    /// Minimum generation Y (inclusive).
+    pub y_min: i16,
+    /// Maximum generation Y (inclusive).
+    pub y_max: i16,
+    /// OreScatter cluster scarcity.
+    pub clust_scarcity: u32,
+    /// OreScatter nodes per cluster.
+    pub clust_num_ores: i16,
+    /// OreScatter cluster edge length.
+    pub clust_size: i16,
+    /// Deposit units when freshly generated.
+    pub initial_amount: u32,
+    /// Draw weights of the four purity grades (impure/normal/rich/pure).
+    pub purity_weights: [u8; 4],
+}
+
+/// Result of planning a conservative manual dig (F07/6b.2), returned as a POD.
+/// `decision` maps to the C++ `FactuantiOreDigDecision` enum:
+/// 0 = NotAnOre, 1 = Extract, 2 = RefuseInventoryFull, 3 = RefusedEmpty. The
+/// raw drop item name is fetched separately via `factory_ore_raw_item_name`
+/// (string lifetime), so this POD stays pure scalar data.
+#[repr(C)]
+pub struct OreDigPlanPod {
+    /// Decision code (see above).
+    pub decision: u8,
+    /// Counter after the dig (Extract only).
+    pub new_remaining: i32,
+    /// `new_remaining == 0` -> the node becomes stone.
+    pub exhausts: bool,
+}
+
+/// Logical registration info for a node (F01 step 6 / F05), returned as a POD
+/// by `factory_node_registration_info`. Mirrors `content::node_defs::NodeRegInfo`.
+/// Role fields use 255 as the "none" sentinel (matching
+/// `factory_node_machine_type`); the C++ map-event adapter forwards these
+/// instead of deriving power/fluid/logistics types from name substrings or
+/// hardcoding the belt-speed / power production / capacity content values.
+#[repr(C)]
+pub struct NodeRegInfoPod {
+    /// MachineType value, or 255 when the node is not a machine.
+    pub machine_type: u8,
+    /// True when the node is a belt (param2 carries the travel direction).
+    pub is_belt: bool,
+    /// Belt transport speed (content value; 0 for a non-belt).
+    pub belt_speed: u8,
+    /// PowerNodeType value, or 255 when the node is not a power node.
+    pub power_type: u8,
+    /// Base power production (EU/tick) for a generator power node.
+    pub power_production: u32,
+    /// Storage capacity (EU) for a battery power node.
+    pub power_capacity: u32,
+    /// FluidNodeType value, or 255 when the node is not a fluid node.
+    pub fluid_type: u8,
+    /// LogisticsType value, or 255 when the node is not a logistics node.
+    pub logistics_type: u8,
 }

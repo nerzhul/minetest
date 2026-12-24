@@ -4,13 +4,12 @@
 **Revision:** r7 — aligned with the approved `factuanti-11-approved-roadmap.md`, its resolved contracts and the final cross-guide review.
 **Scope:** exactly F20–F25: oil-field biome/liquid nodes, pumping/finite oil/fluid safety/
 refining, gangue terrain, geological scanner, abstract logistics and global weather.
-**Verification status:** this audit ran the direct Rust suite (**71/71 passed**) and the current
-C++ `[factuanti]` suite (**26 test cases, 313 assertions passed**). `content/node_defs.rs` now
-exists for F01 exact-name classification of the
-current 37 nodes, with three passing direct tests; F03/F20–F25 fields and content referenced below
-remain planned extensions. Every C++ adapter, integration, crash-recovery, scale and stock-client
-criterion below remains unexecuted until its evidence exists. Other dirty source additions are
-**present-to-verify WIP**, never completed integration.
+**Verification status:** as of the 2026-12-24 audit the direct Rust suite is **193/193 passed** and
+the C++ `[factuanti]` suite has **36 test cases** (3 unexecuted; last recorded run 30/368). No F20–F25
+feature has started; none of the content referenced below exists yet. `content/node_defs.rs` exists
+for F01 exact-name classification of the current 37 nodes. Every C++ adapter, integration,
+crash-recovery, scale and stock-client criterion below remains unexecuted until its evidence
+exists. Other dirty source additions are **present-to-verify WIP**, never completed integration.
 **External constraints:** unmodified stock Luanti client, unchanged protocol/packet layouts and
 idle game Lua are mandatory. Repository documentation stays English.
 **Authority:** Rust owns all Factuanti rules, simulation and Factuanti save format. Stock C++
@@ -2245,10 +2244,11 @@ floats and calls existing setters. No custom skybox texture or packet is added.
 
 ## Remaining uncertainties and verification limits
 
-- **Verification:** this audit ran the direct Rust suite (**71/71 passed**) and the current C++
-  `[factuanti]` suite (**26 cases/313 assertions passed**). The F01 node-classification registry
-  has direct test evidence but no C++ consumer. Real registration, emerge, adapter,
-  crash/recovery, scale and stock-client criteria above remain unexecuted. Other dirty source and
+- **Verification:** as of the 2026-12-24 audit the direct Rust suite is **193/193 passed** and the
+  C++ `[factuanti]` suite has **36 cases** (3 unexecuted; last recorded run 30/368). The F01
+  node-classification registry now has a C++ consumer (the `Server::onMapEditEvent` reginfo
+  dispatch), but real registration, emerge, adapter, crash/recovery, scale and stock-client
+  criteria above remain unexecuted. Other dirty source and
   the untracked gangue PNG are present-to-verify WIP, never completed integration.
 - **Tuning:** biome weights/depths, reservoir amounts/rates, recipe counts, landfill/scanner rates,
   weather epoch/weights/solar factors/cloud presentation and particle budgets are explicitly labeled

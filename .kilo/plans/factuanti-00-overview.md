@@ -56,47 +56,71 @@ the exact implementation steps.
 | 4b — Fluids and heat | **DONE** | `sim/fluid.rs`: pipes, pumps, boilers, turbines |
 | 5 — UI and interaction | **DONE** | `ui/formspec.rs`, `formspec_bridge.cpp` |
 | 5b — Advanced logistics | **DONE** | `sim/logistics.rs`: sorters, mergers, splitters |
-| 6 — Game content | **IN PROGRESS** | Item/recipe registries, solar, batteries and milestones exist. Native placement, crafting, progression enforcement and complete chains remain; F01–F19 define the approved work. |
-| 6b — Deposits and purification | **IN PROGRESS** | Eight ore registrations, deterministic purity, raw drops, drills, purification and gangue exist. Representative sparse-ID round-trips pass in C++; boiler dual registration and count-aware stack/output edges still require real-path verification. Deposit authority, digging, UI, integration and real emerge tests remain. |
+| 6 — Game content | **IN PROGRESS** | Native placement (F01 core), the unified item registry (F03 core), the fueled coal generator (F05/6.4), the complete player-craft set (6.5: 24 shapeless crafts over a multi-input boundary), the F10 progression rule engine and the node `unlock_tier` mapping (Rust-internal, staged) have landed. Progression enforcement (F10), the full production chains (F11) and `SURVIVAL.md` remain; F10–F19 define the approved work. |
+| 6b — Deposits and purification | **IN PROGRESS** | Eight ore registrations, deterministic purity, raw drops, drills, purification, gangue and registry-based count-aware output reservation are committed with direct tests. Deposit single-authority, conservative manual digging, drill discovery, UI, real-path integration and real emerge tests remain (F07/F15/F16/F22/F23). |
 | 6c — Multiblocks and rocket | **TO DO** | Rocket items/recipes exist; no multiblock detection, rocket state machine, launch pad, reactor or victory flow. F18/F19 define the approved v1 ending. |
-| 7 — Hardening | **PARTIAL** | FFI `catch_unwind` and small benchmarks exist. F08 persistence, release panic strategy, scale targets, F17 stats and 72 h acceptance remain. |
-| Approved F01–F25 pack | **IN PROGRESS** | F01's exact-name Rust classification foundation exists with direct tests; no feature has completed its real adapter and stock-client acceptance criteria. |
+| 7 — Hardening | **PARTIAL** | FFI `catch_unwind` sites and small benchmarks exist; F04 step 1a landed the RAII `TickGuard` that resets `tick_in_progress` on worker panic. F08 steps 1–2 plus the §4.2 journal anchor, §4.3 snapshot payload + machines/belts-logistics/power/fluid/progression sections, §4.4 native-store canonicalization, §4.5 manifest and the §4.6 prepared + committed record payloads landed the persistence foundation (bounded LE codecs, SHA-256 via the pinned `sha2` crate, §4.2 record framing, the journal anchor, the section-directory snapshot payload, the canonical map/player/item-metadata stores with domain-separated hashes, the durable-hash manifest, the machines/belts-logistics/power/fluid/progression sections and the prepared/committed record payloads) and the snapshot atomic-replacement lifecycle (temp → fsync → validated-primary `.bak` rotation → rename → directory fsync, 32 MiB cap). Release `panic = "unwind"`, worker `catch_unwind`, the F08 remaining section codecs (statistics/next-intent) / journal writer / FFI `factory_batch_*` / recovery / compaction, scale targets, F17 stats and 72 h acceptance remain. |
+| Approved F01–F25 pack | **IN PROGRESS** | F01 (native placement adapter), F03 (unified registry), F05 (fueled generator), F06 (Tier-1 crafts, extended to the full 6.5 craft set), F04 step 1a (TickGuard), the F10 progression rule engine + node `unlock_tier` mapping + read-only tech-tree view, the F02 generic command transport (`/factuanti_tech`) and the F08 persistence foundation (bounded LE codecs, SHA-256, §4.2 record framing + journal anchor, §4.4 native-store canonicalization, §4.5 manifest, snapshot atomic replacement) have landed with tests. No feature has yet completed its full real-adapter + stock-client acceptance (batch/CAS/journal, F02 formspec hardening, F09 harness) — those are owned by F04/F08/F02/F09. |
 
-**Verification:** this audit ran `cargo test --manifest-path factory_rust/Cargo.toml`: **71/71 tests passed**.
-The current C++ binary also passed `[factuanti]`: **26 test cases, 313 assertions**. Neither suite
-exercises the complete stock-client path or the remaining real packet-handler scenarios.
+**Verification (audit 2026-12-24):** `cargo test --manifest-path factory_rust/Cargo.toml`:
+**193/193 tests passed** (the tree grew from the previous 96-test audit with the F07 `content/ores.rs`
+rules, the F08 persistence foundation incl. the machines/belts-logistics/power/fluid/progression
+section codecs, and the F02 command transport; `cargo build --all-targets` is warning-free). The
+working tree also carries **uncommitted WIP** on top of the four Factuanti commits: the F01 step-6
+reginfo dispatch, the F02 `/factuanti_tech` transport, the F07 conservative digging, the F08
+persistence foundation and the tech-tree view.
+The C++ `[factuanti]` suite now has **36 test cases** in `src/test/test_factuanti.cpp`, of which
+three (player crafts F06/6.5, generic command transport F02, conservative manual digging F07/6b.2)
+have **never been executed** — no prebuilt C++ binary exists. The last recorded C++ run was
+**30 cases / 368 assertions passed**. Neither suite exercises the complete stock-client path or
+the remaining real packet-handler scenarios.
+
+**Tree is in flux:** the F08 persistence work was being edited during this audit and the tree
+changed under the audit (96 → 178 → 193 tests). Before starting any new work package, re-run both
+suites and refresh the numbers here (backlog WP0).
 
 ## Immediate priority: a playable survival vertical slice
 
 Do not start Phase 6c before these blockers are resolved:
 
-1. **Restore native node placement.** `INTERACT_PLACE` only calls Lua `item_OnPlace`; nodes
-   registered from C++ have no Lua `on_place` callback while Lua is idle. The client predicts
-   placement and the server then reverts it. The exact-name Rust registry and two classification
-   FFI queries now exist and their registry tests pass, but no C++ path consumes them. Reuse that
-   foundation in a thin native adapter fallback: the engine validates security and native
-   placement, Rust supplies content/progression rules, and the adapter consumes the wielded item
-   through `addNodeWithEvent`, as already done for digging
-   (`src/network/serverpackethandler.cpp`, `src/script/cpp_api/s_item.cpp`).
-2. **Finish the unified registry and real-path ID integration.** The additive
-   `factory_item_id_space()`/`FactoryBridge::buildItemMaps()` path and the representative high-ID
-   C++ round-trip checks now pass. Complete F03's remaining node-backed IDs, sorted dropdown
-   mapping and C++/Rust stack-limit unification; verify drill targeting, formspec sync and cycle
-   completion with raw ore/gangue through the real server path. Verify the existing `stack_limit()`
-   WIP rather than recreating any of it.
-3. **Verify the boiler dual-registration WIP.** The dirty tree already sets
-   `factuanti:boiler` `group_factory_machine = 1` while retaining its fluid group. Prove through
-   the real placement hook that exactly one machine and one fluid node are created, with
-   idempotent metadata and working coal consumption; direct Rust tests are insufficient.
-4. **Add a survival acquisition path.** Register native crafts through the existing
-   `CraftDefManager`, including machines, batteries and wind turbines. At present there is no
-   crafting system and no battery/wind recipe.
-5. **Harden formspec submission.** The Factuanti branch validates the last shown form name but
-   does not re-check distance or privileges. Add those checks and emit a `formspec_version`
-   clamped to the client's announced version before using modern formspec elements.
-6. **Test with a stock client.** Verify manual mining, placement, crafting, belt transport,
-   purification, boiler fuel, turbine EU and inventory persistence through the real C++ hooks,
-   not only direct Rust method calls.
+1. **Native node placement — LANDED (F01 core).** `src/factuanti/placement.cpp` is the native
+   `INTERACT_PLACE` fallback: engine-equivalent `buildable_to`/`under`/`above` rules, protection,
+   client-formula `param2`, placement via `addNodeWithEvent` (simulation hooks fire), exactly-one
+   item consumption and honest prediction from readback. It consumes the Rust
+   `factory_node_placeable` exact-name registry. Remaining F01 work (real packet-handler tests,
+   batch/CAS/journal, idempotent-registration proof) is owned by F01/F04/F08/F09.
+ 2. **Unified registry — LANDED (F03 core + the 6b.3 fallback removal); real-path ID verification remains.** Node-backed items
+    derive from the Rust node defs with `stack_max` and explicit `item_ref`; node and plain
+    registration are disjoint. The additive `factory_item_id_space()`/`buildItemMaps()` sparse
+    mapping is retained. The unknown-id `MAX_STACK_SIZE` fallback is **removed**: `stack_limit()`
+    returns the registry ceiling or 0 (reject), and the belt merge / `machine_put_input` reject
+    unknown ids (6b.3, Rust-tested). Remaining: extend round-trip checks to every node-backed ID,
+    prove every `ItemDefinition.stack_max` equals the registry limit, verify drill targeting /
+    formspec sync / `applyCycleComplete` with raw ore and gangue through the real server path, and
+    the F04 batch/CAS transaction work (F03/F04).
+3. **Boiler dual registration — Rust side LANDED.** The boiler machine **and** fluid classification
+   is encoded and unit-tested in the Rust `NodeRegistry`. Remaining: prove through the real
+   `MEET_ADDNODE` path that exactly one machine and one fluid node are created, with idempotent
+   metadata and working coal consumption (F05 integration test).
+4. **Survival acquisition — full craft set LANDED (F06 partial, not unlock-gated).** `content/crafts.rs` +
+   `craft_registration.cpp` register the complete player-craft set (24 shapeless crafts: Tier-1 stone
+   bootstrap, gear/wire components, every progression machine) through the stock `CraftDefManager`
+   with the multi-input `CraftDefPod` ABI. Remaining: the real craft-action Rust veto (F02/F06),
+   unlock gating (F10), the survival acquisition stock-client proof and `SURVIVAL.md` (F06/F11).
+5. **Harden formspec submission (F02 — remaining).** The Factuanti branch validates the last shown
+   form name but does not re-check distance or privileges. Add those checks and emit a
+   `formspec_version` clamped to the client's announced version before using modern formspec
+   elements; add the pre-apply inventory veto.
+6. **Test with a stock client (F09 — remaining).** Verify manual mining, placement, crafting, belt
+   transport, purification, boiler fuel, turbine EU and inventory persistence through the real C++
+   hooks, not only direct Rust method calls.
+7. **Deposit authority and conservative digging (F07 — steps 1–3 LANDED, full target remaining, P0).**
+   Rust `content/ores.rs` owns the eight deposit definitions, the deterministic purity hash, the
+   raw-item mapping and the conservative 1-unit manual-dig planner (full-inventory refusal before
+   mutation); `ore_registration.cpp` is the thin native adapter; drill discovery by base resource id
+   and clear-drill-on-exhaustion are wired (WIP, Rust-tested). Remaining: the shared single-counter
+   model (remove the per-miner authoritative decrement), the `OreIdentity` resolver and the two-miner
+   test — all gated on the F04/F08 atomic CAS / batch / journal plumbing.
 
 ## Remaining phases
 
@@ -108,9 +132,11 @@ Do not start Phase 6c before these blockers are resolved:
 | 6c — Rocket | `factuanti-07c-phase-6c-rocket.md` | Phase acceptance for F18/F19 and the v1 victory ending |
 | 7 — Hardening | `factuanti-08-phase-7.md` | F08/F02/F17 references plus release, scale and soak acceptance |
 
-**Recommended order:** follow roadmap waves 0–5: correctness foundation → survival and
-persistence → exploration/world systems → factory depth/operability → nuclear and rocket →
-scale and soak. Do not postpone persistence until after long playtests.
+**Recommended order:** follow the prioritized backlog `factuanti-12-prioritized-backlog.md`
+(WP0 tree stabilization → WP1–WP4 launchable foundation → gated waves), which maps roadmap waves
+0–5 onto launchable work packages: correctness foundation → survival and persistence →
+exploration/world systems → factory depth/operability → nuclear and rocket → scale and soak. Do not
+postpone persistence until after long playtests.
 
 ## Target architecture
 
@@ -212,23 +238,24 @@ Target production chains:
 
 | Area | Current reality |
 |---|---|
-| Node classification | Rust exact-name classification covers all 37 current nodes and its three direct tests pass. C++ still uses substring/group branches; the two new FFI queries have no consumer. |
-| Player placement | `INTERACT_PLACE` has no native Factuanti fallback. With Lua idle, C++-registered nodes cannot be placed even though the client predicts them. |
-| Formspec submission | The last shown form name is checked, but distance/privileges are not revalidated; no `formspec_version` tag is emitted, so parsing defaults to version 1. |
-| Item IDs | `factory_item_id_space()`/`buildItemMaps()` and representative high-ID C++ round-trips pass in the executed suite. Unified node-backed IDs, dropdown mapping, stack-limit unification and real server-path integration remain F03 work. |
-| Boiler | Dirty WIP sets the machine group while retaining the fluid group. Exactly-once real-hook registration, metadata idempotence and in-game coal consumption still require integration proof. |
-| Crafting and tiers | No native craft registration exists. Item tiers and milestone unlocks are informational; recipes and machines are not gated. |
-| Coal generator | It produces 100 EU/tick without fuel consumption, bypassing the intended steam progression. |
-| Recipes | Bounded 2-input/2-output recipes work. Fluid inputs are not consumed, several recipes remain simplified, stone-aggregate concrete is absent, and oil/nuclear chains lack sources or consumers. |
-| Mapgen | `flat` calls `placeAllOres` when `MG_ORES` is enabled, but no end-to-end generation test exists. Limestone uses scatter, not horizontal strata. |
-| Deposits | Metadata is initialized lazily. Each miner keeps its own remaining counter, so multiple miners can desynchronize a shared deposit. Manual digging removes the whole deposit for one item. |
-| UI and art | Purity is not displayed, intermediate depletion textures and uranium glow are absent. `factuanti_item_gangue.png` exists as an untracked 16×16 PNG and needs engine/stock-client validation. |
-| Inventory capacity | Dirty WIP adds registry-based `stack_limit()` and count-aware output reservation with direct Rust tests. The 71/71 Rust and general 26-case C++ suites pass, but these full-output edges still lack real C++ bridge/stock-client integration and commit-time revalidation. |
-| Renewable energy | Solar uses the day/night cycle and batteries store EU. Wind is fixed at 40 EU/tick; weather/altitude are absent. The 100 EU/tick battery cap is per network, not per battery. |
-| Persistence and panics | Native inventories and ore metadata persist, but Rust progress, belts and networks are not restored. Release uses `panic = "abort"`, limiting the value of `catch_unwind`. |
+| Node classification | The Rust exact-name `NodeRegistry` covers all 37 current nodes and is consumed by the native placement fallback (`factory_node_placeable`), by `machineTypeFromNodeName` (a thin wrapper over `factory_node_machine_type`), and — since the F01 step 6 / F05 surgical rewiring — by `Server::onMapEditEvent` via `factory_node_registration_info`: the belt/power/fluid/logistics branches forward Rust exact-name types and content values (belt speed, power production/capacity) instead of C++ name substrings + hardcoded constants, and the ore branch's `find("miner")` pre-filter is removed (the authoritative `machineTypeFromNodeName == MTP_MINER` check is the only guard). Dispatch is now reginfo-driven (the C++ `factory_*` group lookups are gone); forwarding is unchanged, so the swap is behaviour-preserving (locked by `engine_groups_match_registry_roles` + the Rust tests + ABI static_asserts). Remaining F01/F05 work: the F04/F08/F09 real-path proofs — the typed dispatch has landed, but the map-event path still has no direct unit test, so acceptance needs the F09 stock-client harness. |
+| Player placement | `INTERACT_PLACE` has the native Factuanti fallback (`placement.cpp`): engine-equivalent rules, `addNodeWithEvent`, one-item consumption and honest prediction. Real packet-handler tests, batch/CAS and idempotent-registration proof remain (F01/F04/F08). |
+| Formspec submission | The last shown form name is checked, but distance/privileges are not revalidated; no `formspec_version` tag is emitted, so parsing defaults to version 1. F02 owns the hardening. |
+| Item IDs | The unified Rust registry derives node-backed items from node defs (disjoint node/plain registration, single `stack_max` source) and the additive sparse ID-space mapping is retained. The unknown-id `MAX_STACK_SIZE` fallback is removed (6b.3): `stack_limit()` returns the registry ceiling or 0 (reject). Remaining: every-entry/real-server-path verification and the F04 batch/CAS transaction work (F03/F04). |
+| Boiler | The machine **and** fluid dual classification is encoded and unit-tested in the Rust `NodeRegistry`. Exactly-once real-hook registration, metadata idempotence and in-game coal consumption still require integration proof (F05). |
+| Crafting and tiers | The complete player-craft set is registered through `CraftDefManager` (6.5: 24 shapeless crafts — Tier-1 stone bootstrap, gear/wire components, and every progression machine; multi-input `CraftDef`/`CraftDefPod` ABI; acquisition-graph acyclicity + assembler-no-electronics tested; counts tunable, fitted to the 9-slot grid). The F10 rule engine + node `unlock_tier` mapping have landed Rust-internally (staged `#[allow(dead_code)]`): ceiling table, U1/U2/U3/M1, inert M5/M6 sinks, `FactorySim` unlock queries, and the 23 placeable nodes tiered 0–3 (ore/terrain mapgen-only). Crafts are registered but **not** unlock-gated; enforcement needs the F02/F06/F08 wiring + a gating test strategy, and the real craft-action veto + `SURVIVAL.md` remain (F06/F02). |
+| Coal generator | It is a fuel-driven dynamic power node: unfueled it produces zero EU and cannot fire milestones (Rust tests landed). |
+| Recipes | The cycle FFI is a transitional 4-input/4-output payload. Fluid inputs are not consumed, several recipes remain simplified, stone-aggregate concrete is absent, and oil/nuclear chains lack sources or consumers (F11/F18/F20/F21). |
+| Mapgen | `flat` calls `placeAllOres` when `MG_ORES` is enabled, but no end-to-end generation test exists. Limestone uses scatter, not horizontal strata (F15). |
+| Deposits | The deposit content and rules (definitions, deterministic purity hash, raw-item mapping, manual-dig planner) now live in Rust `content/ores.rs` (F07 steps 1–3); C++ `ore_registration.cpp` is a thin native-storage adapter. Metadata is still initialized lazily and each miner keeps its own remaining mirror, so the shared-counter / CAS model (F04/F07 full target) remains. Conservative manual digging (one unit, node kept until zero, full-inventory refusal before mutation), drill discovery by base resource id and clear-drill-on-exhaustion have landed. |
+| UI and art | Purity is not displayed, intermediate depletion textures and uranium glow are absent (F16). `factuanti_item_gangue.png` is committed and needs engine/stock-client validation (F06/F16). |
+| Inventory capacity | Registry-based `stack_limit()` and count-aware output reservation are committed with direct Rust tests, and the unknown-id 99 fallback is **removed** (6b.3): `stack_limit()` returns the registry ceiling or 0 (reject), the belt merge and `machine_put_input` reject unknown ids, and `all_recipe_items_are_registered` guards the precondition. These full-output edges still lack real C++ bridge/stock-client integration and the F08 commit-time revalidation (F03/F04). |
+| Renewable energy | Solar uses the day/night cycle and batteries store EU. Wind is fixed at 40 EU/tick; weather/altitude are absent (F25). The 100 EU/tick battery cap is per network, not per battery. |
+| Persistence and panics | Native inventories and ore metadata persist, but Rust progress, belts and networks are not restored yet: the F08 snapshot/journal *foundation* (codecs, framing, sections, atomic replacement) has landed, but there is no journal writer, `factory_batch_*` FFI, C++ persistence adapter, recovery or compaction, so no end-to-end save/restore exists (F08). F04 step 1a landed the RAII `TickGuard` worker-panic reset; release still uses `panic = "abort"` and the worker `catch_unwind`/release-unwind work remains (F04/Phase 7). |
 
 ## References
 
+- **Prioritized launchable backlog (start here): `factuanti-12-prioritized-backlog.md`**
 - Approved scope and delivery waves: `factuanti-11-approved-roadmap.md`
 - Detailed foundation guide (F01–F09): `factuanti-11a-implementation-foundation.md`
 - Detailed content/endgame guide (F10–F19): `factuanti-11b-implementation-content.md`

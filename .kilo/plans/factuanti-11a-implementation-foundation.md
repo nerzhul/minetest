@@ -1,10 +1,25 @@
 # Factuanti — Rust-first Foundation Implementation Guide (F01–F09)
 
-**Status:** IN PROGRESS; F01's Rust classification foundation exists, but no F01–F09 feature is complete.
+**Status:** IN PROGRESS; no F01–F09 feature has completed its full real-adapter + stock-client acceptance, but the F01/F03/F05/F06 cores, F04 step 1a, the F02 command transport, the F07 deposit rules and the F08 persistence *foundation* have landed (see the status banner below).
 **Authority:** `factuanti-11-approved-roadmap.md` is the approved scope authority. This guide covers exactly F01–F09. Later feature IDs appear only as interface and dependency constraints.
 **Evidence convention:** “Current evidence” describes the source snapshot inspected for this revision. “Present-to-verify WIP” describes dirty working-tree work that must be inspected and tested, not completed integration. “Target” symbols are proposed implementation interfaces, not claims about the current tree. Tuning values and unexecuted tests are labeled.
 
-This audit ran `cargo test --manifest-path factory_rust/Cargo.toml`: **71/71 direct Rust tests passed**, including the three new `content::node_defs` tests. The current C++ binary also passed `[factuanti]`: **26 test cases, 313 assertions**. These suites do not prove the complete stock-client path, real packet-handler scenarios, journal recovery, or scale targets.
+> **Status banner (audit 2026-12-24).** The per-feature “Current evidence” blocks below are
+> earlier snapshots and are **stale** where noted. Landed since those snapshots (uncommitted WIP on
+> top of the four Factuanti commits, Rust suite now **193/193**, C++ suite **36 cases** of which
+> three are unexecuted): F01 native placement (`src/factuanti/placement.cpp`) **and** the F01 step-6
+> reginfo dispatch (`factory_node_registration_info` is now the single `Server::onMapEditEvent`
+> classification authority — the C++ group/substring branches are gone); F03 unified registry +
+> unknown-id fallback removal; F05 fueled coal generator; F06 full 24-craft player set; F04 step-1a
+> RAII `TickGuard`; F02 generic command transport + `/factuanti_tech` read-only tech tree; F07
+> steps 1–3 (`content/ores.rs` rules + conservative manual digging + drill discovery); and the F08
+> persistence foundation (`sim/persistence.rs` + `sim/persistence/*`: bounded LE codecs, §4.2
+> framing, snapshot payload, journal anchor, prepared/committed payloads, native-store
+> canonicalization, manifest, machines/belts-logistics/power/fluid/progression sections, atomic
+> snapshot replacement). **Still missing for F08:** the remaining section codecs (statistics/
+> next-intent), the append-only journal writer, the `factory_batch_*` FFI, the C++
+> `NativePersistenceAdapter`, `recovery.rs`/`migrate.rs`, compaction/checkpoint, and every
+> crash-point test. Execution order is in `factuanti-12-prioritized-backlog.md`.
 
 ## 0. Common authority, storage, and transaction contracts
 
@@ -113,7 +128,7 @@ Recipe and wave boundaries are also binding: F11 supplies wave-1 item recipes an
 ### 0.6 Present-to-verify WIP and source notes
 
 - `factory_rust/src/content/node_defs.rs` now implements exact-name classification, placeability
-  and param2 roles for all 37 current nodes. Its three direct tests pass in the 71/71 Rust suite.
+  and param2 roles for all 37 current nodes. Its three direct tests pass in the 193/193 Rust suite.
   `factory_node_placeable()` and `factory_node_machine_type()` exist in `ffi.rs`, but no C++
   mirror or caller consumes them; the old C++ classification remains active. This is implemented
   Rust foundation work, not completed F01 integration.
@@ -137,13 +152,13 @@ Recipe and wave boundaries are also binding: F11 supplies wave-1 item recipes an
 
 **Current evidence:**
 
-- `Server::handleCommand_Interact` in `src/network/serverpackethandler.cpp` handles `INTERACT_PLACE` through `m_script->item_OnPlace(...)`; with idle Lua and C++-registered nodes there is no native Factuanti fallback. Privilege and distance checks already run before the action switch and must remain in the engine security adapter.
+- **Stale (landed):** `Server::handleCommand_Interact` now has a native Factuanti fallback in `src/factuanti/placement.cpp` for `INTERACT_PLACE`: engine-equivalent `buildable_to`/`under`/`above` rules, protection, client-formula `param2`, placement via `addNodeWithEvent`, exactly-one-item consumption and honest prediction from readback. Privilege and distance checks still run before the action switch in the engine security adapter and must remain there. The remaining F01 work is the batch/CAS/journal integration and the real packet-handler/stock-client proofs (F04/F08/F09), not the fallback itself.
 - The same handler currently calls `fixupNodePrediction(..., !had_prediction)`, so a predicted placement is treated as wrong even when it matches. `Server::fixupNodePrediction` re-sends affected node/metadata state when prediction is not successful.
 - `Game::nodePlacement` in `src/client/game.cpp` and `core.item_place_node` in `builtin/game/item.lua` define the engine rules to mirror at the adapter boundary: node item and pointed node, loaded `under`/`above`, `buildable_to`/`place_to`, protection, param2, attached-node check where applicable, native add, then one-item consumption. The Lua file is reference evidence only; it remains idle.
 - `Map::addNodeWithEvent` returns bool and dispatches `MEET_ADDNODE` through `Server::onMapEditEvent`; both the bool and the actual event result must be checked before item consumption. Facedir prediction uses the client formula; belts/logistics consume `param2 & 0x07`.
 - No current Factuanti content has been identified as requiring an `attached_node` check. Therefore no current node needs that branch; if future Rust content adds the group, implement the real walkable-attachment check with that content. Do not add a comment in place of the required check.
-- `machineTypeFromNodeName` and `Server::onMapEditEvent` still use C++ substrings/group branches for power/fluid/logistics defaults. Those are duplicate game-classification paths to delete, not interfaces to extend.
-- `factory_rust/src/content/node_defs.rs` now implements the exact Rust `NodeRegistry` for all 37 current nodes, with placeability, logical roles and param2 metadata. Its three direct tests pass in the 71/71 suite. `factory_node_placeable()` and `factory_node_machine_type()` exist, but no C++ caller consumes them.
+- **Stale (landed, F01 step 6):** `Server::onMapEditEvent` no longer uses C++ substrings/group branches. The single dispatch authority is now the Rust `factory_node_registration_info` (`NodeRegInfoPod`): the belt/power/fluid/logistics branches forward Rust exact-name types and content values (belt speed, power production/capacity) and the ore branch's `find("miner")` pre-filter is removed (`machineTypeFromNodeName == MTP_MINER`, a thin wrapper over `factory_node_machine_type`, is the only guard). The swap is behaviour-preserving, locked by `engine_groups_match_registry_roles` + Rust tests + ABI static_asserts. The typed dispatch has landed, but the map-event path still has no direct unit test, so acceptance needs the F09 stock-client harness.
+- `factory_rust/src/content/node_defs.rs` implements the exact Rust `NodeRegistry` for all 37 current nodes, with placeability, logical roles and param2 metadata; its direct tests are in the 193/193 suite. `factory_node_placeable()`, `factory_node_machine_type()` and `factory_node_registration_info()` are all consumed by the native placement fallback and the `Server::onMapEditEvent` reginfo dispatch.
 
 **Target:** consume the existing Rust `NodeRegistry` classification and placeability through a thin native placement/CAS adapter; one drained-batch transaction for combined map/player/Rust changes; actual readback determines registration and prediction success.
 
@@ -212,7 +227,7 @@ Roadmap register: F01 has no content prerequisite. Implementation ordering uses 
 
 - [ ] Real stock-client placement mirrors engine security/placement rules and consumes one item only after `addNodeWithEvent` bool **and** actual event result succeed.
 - [ ] `prediction_success` compares actual node name and param2 with prediction on every predicted path; fixup occurs exactly once.
-- [x] Rust exact-name enumeration covers all 37 current nodes with no unknown/default classification; three direct tests pass in the 71/71 suite. Repeat the enumeration when content adds nodes.
+- [x] Rust exact-name enumeration covers all 37 current nodes with no unknown/default classification; three direct tests pass in the 193/193 suite. Repeat the enumeration when content adds nodes.
 - [ ] Actual events register once, including chunk indexes, with one batch generation owner.
 - [ ] Placement uses canonical map/player preimages, dry-run, prepared/commit records, and grouped per-database saves when Rust state changes; crash recovery cannot duplicate an item or node.
 - [ ] Old C++ classification/registration paths and dead FFI/POD/assertions are deleted, with callers, tests, and any required saved-data migration updated in the same change.
@@ -408,7 +423,7 @@ F03 has no roadmap prerequisite. F04/F05/F06/F07/F08 consume it directly; F11 wa
 
 **Current evidence / present-to-verify WIP:**
 
-- The dirty WIP adds registry-based `stack_limit(item_id)`, count-aware `find_output_slot`, multi-output `reserved` simulation, and direct tests including `purifier_count_aware_no_truncation`, `furnace_output_full_state`, and `purifier_output_full_preserves_input`. This audit ran the direct Rust suite: 71/71 tests passed. This work is **present-to-verify**, not real bridge or stock-client integration.
+- The dirty WIP adds registry-based `stack_limit(item_id)`, count-aware `find_output_slot`, multi-output `reserved` simulation, and direct tests including `purifier_count_aware_no_truncation`, `furnace_output_full_state`, and `purifier_output_full_preserves_input`. This audit ran the direct Rust suite: 193/193 tests passed. This work is **present-to-verify**, not real bridge or stock-client integration.
 - Unknown IDs still fall back to `MAX_STACK_SIZE = 99`; `produce_to_output` still clamps with `.min(limit)`. Workers still mutate machine state and consume/produce before an authoritative native commit. Real C++ bridge/stock-client and commit-time revalidation remain unverified.
 - `TickResults` currently carries generation and machine/belt/logistics snapshots but no deltas. Workers push deltas directly into the shared `delta_queue`; `poll_deltas` drains that queue before `apply_results` drops stale results when `current_generation` changed. A stale delta can therefore reach native state after its snapshot was rejected.
 - C++ `applyCycleComplete`, `applyInventory`, `consumeInputStack`, and `produceOutputStack` mirror Rust mutations and can log leftovers as lost. These are replacement targets, not a second transaction implementation to preserve.
@@ -848,8 +863,8 @@ F07 needs F03 and F04; F08 design starts with F01/F07 state shapes and owns nati
 
 **Current evidence:**
 
-- `FactorySim` currently has no Rust serialize/restore or journal. Native map/player/metadata saves exist, but current ore metadata and C++ mirror state reflect the old architecture and require explicit legacy reconciliation rather than being treated as a new Rust authority.
-- No current `factuanti_sim.dat`/`factuanti_journal.log` implementation was found in the inspected Rust/C++ Factuanti paths. The target files and symbols below are therefore new work, not existing APIs.
+- **Stale (landed, F08 foundation):** the Rust persistence *substrate* now exists in `factory_rust/src/sim/persistence.rs` + `sim/persistence/*` (~2,900 lines, uncommitted WIP, 193/193 suite): bounded little-endian codecs with typed `PersistenceError` (no panic/clamp), SHA-256 via the pinned `sha2` crate, the §4.2 128-byte record header/trailer framing + chain, the §4.3 snapshot payload + section directory, the journal anchor, the §4.6 prepared/committed record payloads, the §4.4 canonical map/player/item-metadata native-store images with domain-separated hashes, the §4.5 durable-hash manifest, the machines/belts-logistics/power/fluid/progression section codecs, and the snapshot atomic-replacement lifecycle (temp → fsync → validated-primary `.bak` rotation → rename → directory fsync, 32 MiB cap). **Still missing:** the remaining section codecs (statistics/next-intent), the append-only journal writer, the `factory_batch_prepare/commit/recover_locked` FFI, the C++ `NativePersistenceAdapter` (`src/factuanti/persistence.cpp`), `recovery.rs`/`migrate.rs`, compaction/checkpoint, per-database grouped saves, and every crash-point/retention/I-O test. There is still **no end-to-end save/restore**: nothing writes `<world>/factuanti_sim.dat`/`factuanti_journal.log` and `FactorySim` has no serialize/restore wiring yet.
+- Native map/player/metadata saves exist, but current ore metadata and C++ mirror state reflect the old architecture and require explicit legacy reconciliation rather than being treated as a new Rust authority.
 - Native finite ore counters currently live in node metadata, while Rust miners also keep per-miner remaining values. F07 removes the latter authority; F08 must not reintroduce it in the Rust snapshot/journal. Restore and reconciliation preserve all-required-fields-absent as `Uninitialized`, complete valid initialized fields as native-wins, and partial/contradictory present fields as corrupt rather than completing or clamping them.
 - `loadGameConfAndInitWorld` in `src/content/subgames.cpp` creates `world.mt` and `map_meta.txt` when absent and knows whether the world existed before creation. This can supply evidence for distinguishing a legitimate new world from an existing/unmarked world, but origin evidence is not a second save authority and must be tested for main-menu and dedicated-server creation.
 - Current Rust release panic is abort; F04 changes it to unwind with FFI/Rayon containment. Persistence readers must return typed errors for every invalid input rather than relying on panic behavior.
@@ -1202,13 +1217,13 @@ F08 needs F03 and starts its design with F01/F07 state shapes. F04 owns the batc
 
 **Objective:** prove the Rust-first implementation through (Tier 1) real server packet handlers and native adapters in process, (Tier 2) the real protocol stack with a separate test-only driver **and** an unmodified stock client connected simultaneously, and (Tier 3) human input-driven acceptance with the stock client. Include replacement/deletion, real bridge, journal crash/recovery, world-migration, retention, and I/O evidence—not just direct Rust calls.
 
-**Non-goals:** modifying the client/protocol; game Lua mods or Tier-2b client modding; a production runtime scenario hook; replacing Rust/C++ unit suites; claiming that protocol coexistence proves human input-driven play; counting present-to-verify WIP or the verified 71/71 direct Rust tests as real bridge/stock-client acceptance.
+**Non-goals:** modifying the client/protocol; game Lua mods or Tier-2b client modding; a production runtime scenario hook; replacing Rust/C++ unit suites; claiming that protocol coexistence proves human input-driven play; counting present-to-verify WIP or the verified 193/193 direct Rust tests as real bridge/stock-client acceptance.
 
 ### 2. Current evidence versus target
 
 **Current evidence:**
 
-- This audit ran the Rust suite (**71/71 tests passed**) and the current C++ `[factuanti]` suite (**26 test cases, 313 assertions passed**). Existing Rust tests call simulation methods directly and C++ tests exercise bridge/FFI paths; neither alone drives all real packet handlers or a stock client. No stock-client scenario was run.
+- This audit ran the Rust suite (**193/193 tests passed**) and the current C++ `[factuanti]` suite (**36 test cases (3 unexecuted); last recorded run 30 cases/368 assertions passed**). Existing Rust tests call simulation methods directly and C++ tests exercise bridge/FFI paths; neither alone drives all real packet handlers or a stock client. No stock-client scenario was run.
 - `util/test_multiplayer.sh` already demonstrates real server/headless-client launch, sentinel files, and log checks. Its Lua helper mod is unavailable because Lua remains idle; only the launch/sentinel pattern is reused.
 - The project produces separate `factuanti` client and `factuantiserver` binaries. No stock-client scenario harness currently exists.
 - Real handlers under test include interact, inventory action, inventory fields, and node metadata fields. New tests must assert typed adapter calls, pre-apply veto ordering, canonical snapshots/CAS, actual native/durable results, journal records, and outgoing stock packets.
@@ -1227,7 +1242,7 @@ F08 needs F03 and starts its design with F01/F07 state shapes. F04 owns the batc
 | `util/test_multiplayer.sh` | launch/sentinel pattern | Reference only; do not reintroduce its Lua helper mod. |
 | `.github/workflows/linux.yml` | CI job | Run Tiers 1–2, crash/recovery scenarios, replacement/deletion audits, and production symbol checks. |
 | `games/factuanti/SURVIVAL.md` (F06) | Tier-3 checklist | Human input-driven acceptance and migration/recovery checks. |
-| `factory_rust/src/sim/tests.rs` | direct Rust suite | Retain the verified 71/71 baseline and add rule/codec tests; do not present it as stock-client proof. |
+| `factory_rust/src/sim/tests.rs` | direct Rust suite | Retain the verified 193/193 baseline and add rule/codec tests; do not present it as stock-client proof. |
 
 ### 4. Data and ABI changes
 
@@ -1271,7 +1286,7 @@ The per-feature sections define detailed acceptance cases; Tier 1 consolidates t
 
 The image suite decodes the real gangue PNG and rejects corrupt controls; Tier 2 checks for decoder/missing-texture errors and Tier 3 confirms the visible icon. Replacement audits fail if an obsolete C++ authority path or non-locked guarded FFI remains. Persistence scenarios verify physical files and hashes after baseline/prepare/each database save/before-after commit/checkpoint-truncation/recovery, not merely Rust return codes.
 
-Record direct Rust results separately as **71/71 verified in this audit**, the current C++ `[factuanti]` suite separately as **26 cases/313 assertions passed**, real packet-handler/Tier-2 protocol results separately, Tier-3 human acceptance separately, and scale/soak results separately. Never convert an unexecuted target into a checked done criterion.
+Record direct Rust results separately as **193/193 verified in this audit**, the current C++ `[factuanti]` suite separately as **36 cases (3 unexecuted), last recorded 30/368**, real packet-handler/Tier-2 protocol results separately, Tier-3 human acceptance separately, and scale/soak results separately. Never convert an unexecuted target into a checked done criterion.
 
 ### 7. Edge cases, security, persistence, bandwidth
 
@@ -1291,7 +1306,7 @@ F09 starts with F01 and expands continuously with every feature. Wave 0 implemen
 - [ ] Tier 2 runs the unmodified stock client alongside the driver over the real protocol stack, with claims limited to scenario protocol behavior and stock-client coexistence/packet acceptance.
 - [ ] Tier 3 has a completed human input-driven run recorded before release, including survival, full-inventory refusal without initialization, first-use inspection/extraction and read-only absent-deposit restart checks when the owning features are available, migration, corruption/newer recovery, and journal crash points.
 - [ ] F08 physical format/recovery/retention tests and measured I/O targets are reported separately; scale and 72-hour soak results are not inferred from micro-benchmarks.
-- [ ] Direct Rust evidence is labeled **71/71 verified in this audit** and the current C++ suite as **26 cases/313 assertions passed**, with neither presented as stock-client proof; no real packet-handler, crash, scale, or soak target is marked executed without recorded evidence.
+- [ ] Direct Rust evidence is labeled **193/193 verified in this audit** and the current C++ suite as **36 cases (3 unexecuted), last recorded 30/368**, with neither presented as stock-client proof; no real packet-handler, crash, scale, or soak target is marked executed without recorded evidence.
 - [ ] No client binary, network protocol, or game-Lua change was required for any tier.
 
 ---
@@ -1335,7 +1350,7 @@ Arrows show selected ordering, not shortened later-feature dependencies. The roa
 ## Remaining uncertainties (labeled; core decisions resolved)
 
 1. **Tuning values:** later craft costs beyond the labeled Tier-1 bootstrap (F06), `GEN_HEAT_PER_TICK`/`EU_PER_HEAT` (F05), production operation cap/group window within the 8 MiB/50 ms caps (F04/F08), and content stack limits (F03). Manual digging is fixed at exactly 1 unit by the roadmap, not an open tuning choice. The 60 s checkpoint interval and all byte/latency caps are fixed roadmap requirements, not optional tuning.
-2. **Unexecuted tests:** this audit ran the direct Rust suite (71/71 passed) and the current C++ `[factuanti]` suite (26 cases/313 assertions passed); no stock-client scenario was run. The executed C++ suite does not cover every adapter path. All remaining C++ adapter, stock-client, journal crash/recovery, retention, I/O, scale, and 72-hour soak criteria stay planned until recorded evidence exists.
+2. **Unexecuted tests:** this audit ran the direct Rust suite (193/193 passed) and the current C++ `[factuanti]` suite (36 cases (3 unexecuted), last recorded 30/368); no stock-client scenario was run. The executed C++ suite does not cover every adapter path. All remaining C++ adapter, stock-client, journal crash/recovery, retention, I/O, scale, and 72-hour soak criteria stay planned until recorded evidence exists.
 3. **New node-backed IDs:** exact constants from 300 upward are assigned during F03 implementation under this guide's allocation convention and then frozen. Existing IDs, including node-backed 60/61, are fixed. Any different saved-ID decision requires explicit F08 migration.
 4. **Source line numbers and target APIs:** source references are snapshots and drift; symbol names are authoritative. Re-grep before implementation, especially in the dirty WIP. All `factory_batch_*`/`NativeBatchAdapter`/new module names labeled target are proposed interfaces, not current evidence.
 5. **Concurrent-WIP snapshot:** the F01 node registry/classification FFI is direct-tested but unwired (§0.6). Representative additive `factory_item_id_space()`/`buildItemMaps` C++ checks pass; `stack_limit(item_id)`, count-aware multi-output reservation and boiler `group_factory_machine = 1` remain present-to-verify for their real paths. Unknown-ID 99 fallbacks, `.min(limit)` clamps, worker-side authoritative consumption, and C++ game drivers still require the replacements above. Real server/stock-client/commit-time integration is unverified. New non-English source comments, including those in `src/factuanti/factory_bridge.h`, must be translated before commit.

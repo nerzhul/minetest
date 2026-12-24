@@ -23,6 +23,9 @@ pub mod logistics;
 mod machine;
 pub mod power;
 mod recipe;
+// F08 persistence foundation (step 1): bounded LE codecs, SHA-256 and the
+// §4.2 common record framing. Staged ahead of the snapshot/journal codecs.
+mod persistence;
 
 pub use belt::*;
 pub use delta::*;
@@ -289,9 +292,15 @@ impl FactorySim {
             return false;
         }
         let existing = machine.input[idx];
-        // Phase 6b.3: cap at the item registry's real stack limit (not the
-        // old hardcoded 99), consistent with the output side.
+        // Phase 6b.3 / F03: cap at the item registry's real stack limit (not
+        // the old hardcoded 99), consistent with the output side. A limit of 0
+        // means the id is absent from the registry (a content bug): reject the
+        // insertion rather than fabricating a ceiling or storing a 0-count
+        // stack.
         let limit = stack_limit(item.item_id);
+        if limit == 0 {
+            return false;
+        }
         if existing.is_empty() {
             let mut stack = item;
             stack.count = (stack.count as u32).min(limit) as u16;
@@ -763,6 +772,10 @@ impl FactorySim {
                 }
                 MilestoneCondition::ProducePower(eu) => self.total_eu_produced >= eu,
                 MilestoneCondition::BuildMachine(name) => self.built_machines.contains(name),
+                // F10 functional sinks: inert until F18 (committed reactor EU)
+                // and F19 (committed rocket launch) report actual results, so
+                // ceiling 4 stays unreachable in F10. No placeholder nodes.
+                MilestoneCondition::ReactorPower | MilestoneCondition::RocketLaunched => false,
             };
 
             if reached {
@@ -773,6 +786,55 @@ impl FactorySim {
                 ));
             }
         }
+    }
+
+    // === F10 progression queries (rule-engine interface) ====================
+    //
+    // Thin wrappers over the content::progression rule engine bound to this
+    // sim's completed-milestone state. These are the Rust side the C++ adapter
+    // will call to refuse locked content. They are STAGED ahead of enforcement
+    // (which also needs F02, F08 and the node `unlock_tier` balance), so they
+    // carry a transitional `#[allow(dead_code)]` (the NodeRegistry pattern),
+    // removed once the adapter wires them.
+
+    /// The current progression ceiling: the maximum `unlocks_up_to_tier` over
+    /// completed milestones (0 if none). Rule M1 makes this order-independent.
+    /// Consumed by the read-only tech-tree view and, later, enforcement.
+    pub fn tech_ceiling(&self) -> u8 {
+        crate::content::progression::tech_ceiling(&self.completed_milestones)
+    }
+
+    /// Whether a specific milestone has been completed. Drives the read-only
+    /// tech-tree view (F10 step 7, via `build_tech_tree_formspec`) and, later,
+    /// enforcement.
+    pub fn is_milestone_completed(&self, milestone_id: u8) -> bool {
+        self.completed_milestones.contains(&milestone_id)
+    }
+
+    /// Rule U1: is this item unlocked at the current ceiling? (tier 0 items and
+    /// `tier <= ceiling` are unlocked; unknown ids fail closed.)
+    #[allow(dead_code)] // F10: staged for enforcement.
+    pub fn is_item_unlocked(&self, item_id: u16) -> bool {
+        crate::content::progression::item_unlocked(item_id, self.tech_ceiling())
+    }
+
+    /// Rule U2 (item part): is this recipe unlocked at the current ceiling?
+    /// Every used item input/output must be unlocked; fluid requirements are
+    /// the F11 fluid network's concern.
+    #[allow(dead_code)] // F10: staged for enforcement.
+    pub fn is_recipe_unlocked(&self, recipe_id: u16) -> bool {
+        let Some(recipe) = self.recipes.get(recipe_id) else {
+            return false;
+        };
+        let ceiling = self.tech_ceiling();
+        let ids: Vec<u16> = recipe
+            .inputs
+            .iter()
+            .chain(recipe.outputs.iter())
+            .filter(|s| s.is_used())
+            .map(|s| s.item)
+            .collect();
+        crate::content::progression::recipe_items_unlocked(&ids, ceiling)
     }
 
     // UI accessors (phase 5: formspecs)

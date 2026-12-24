@@ -104,21 +104,21 @@ pub struct Machine {
     pub miner_ore_purity: u8,
 }
 
-/// Fallback stack ceiling for item ids absent from the registry. The real
-/// per-item ceiling comes from the registry (stack_limit below); raw and
-/// concentrate items allow 999, so this 99 default only applies to unknown
-/// ids.
-pub const MAX_STACK_SIZE: u16 = 99;
-
-/// Per-item stack ceiling from the item registry (phase 6b.3). The registry
-/// allows up to 999 for raw/concentrate items, so the old hardcoded
-/// MAX_STACK_SIZE=99 truncated legitimate outputs and capped inputs at an
-/// arbitrary value. Falls back to MAX_STACK_SIZE for unknown ids.
+/// Per-item stack ceiling from the item registry (phase 6b.3 / F03). The
+/// registry is the single source of truth: raw and concentrate items allow up
+/// to 999, so the old hardcoded `MAX_STACK_SIZE = 99` fallback truncated
+/// legitimate outputs and capped inputs at an arbitrary value.
+///
+/// Returns `0` for an id absent from the registry. `0` is never a valid limit
+/// (valid limits are `1..=65535`), so every caller treats it as "reject" and
+/// must never fabricate a ceiling (F03 §5). Machine output/input paths reach
+/// this only for ids the content did not register, which are content bugs to
+/// fail closed on rather than silently cap.
 pub fn stack_limit(item_id: u16) -> u32 {
     crate::content::item_registry()
         .get(item_id)
         .map(|i| i.stack_max)
-        .unwrap_or(MAX_STACK_SIZE as u32)
+        .unwrap_or(0)
 }
 
 /// Ore mining cycle: 60 ticks (3 seconds at 20 TPS).

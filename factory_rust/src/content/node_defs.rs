@@ -35,8 +35,19 @@ pub struct NodeDef {
     pub machine: Option<MachineType>,
     /// Belt role: carries items, param2 holds the travel direction.
     pub belt: bool,
+    /// Belt transport speed (items/tick equivalent). Content value; 0 for a
+    /// non-belt. Owned by Rust so the C++ map-event adapter forwards it
+    /// instead of hardcoding it (F01 step 6 / F05).
+    pub belt_speed: u8,
     /// Power-node role, if any.
     pub power: Option<PowerNodeType>,
+    /// Base power production (EU/tick) for a generator power node (solar at
+    /// zenith, wind average). 0 for non-generators. Content value owned by
+    /// Rust (F01 step 6 / F05).
+    pub power_production: u32,
+    /// Storage capacity (EU) for a battery power node. 0 for non-storage.
+    /// Content value owned by Rust (F01 step 6 / F05).
+    pub power_capacity: u32,
     /// Fluid-node role, if any.
     pub fluid: Option<FluidNodeType>,
     /// Logistics role, if any.
@@ -52,6 +63,14 @@ pub struct NodeDef {
     /// container nodes). Terrain and ore are mapgen-placed, not player-
     /// placeable in survival.
     pub placeable: bool,
+    /// F10 progression tier (rule U3): a player-placeable node requires
+    /// `unlock_tier <= ceiling` to place, where the ceiling is the maximum
+    /// `unlocks_up_to_tier` over completed milestones (0 in a fresh world).
+    /// Tier 0 is always placeable. Only meaningful for placeable nodes; ore
+    /// and terrain are mapgen-placed and keep the default 0. Content/balance
+    /// value (guide 11b §F10); staged for the placement-enforcement wiring.
+    #[allow(dead_code)] // F10: staged for enforcement (consumed by tests today).
+    pub unlock_tier: u8,
     /// True when param2 (& 0x07) carries a facedir/direction (belts and
     /// logistics nodes orient; machines and static nodes do not today).
     pub param2_facedir: bool,
@@ -70,13 +89,17 @@ impl NodeDef {
             name,
             machine: None,
             belt: false,
+            belt_speed: 0,
             power: None,
+            power_production: 0,
+            power_capacity: 0,
             fluid: None,
             logistics: None,
             ore: false,
             terrain: false,
             container: false,
             placeable: false,
+            unlock_tier: 0,
             param2_facedir: false,
             // F03: every node has a native item stack limit (engine
             // registration); 99 matches the current C++ node-item limit.
@@ -124,16 +147,19 @@ impl NodeRegistry {
             d.placeable = true;
             d
         }
-        fn belt(name: &'static str) -> NodeDef {
+        fn belt(name: &'static str, speed: u8) -> NodeDef {
             let mut d = NodeDef::new(name);
             d.belt = true;
+            d.belt_speed = speed;
             d.placeable = true;
             d.param2_facedir = true;
             d
         }
-        fn power(name: &'static str, p: PowerNodeType) -> NodeDef {
+        fn power(name: &'static str, p: PowerNodeType, production: u32, capacity: u32) -> NodeDef {
             let mut d = NodeDef::new(name);
             d.power = Some(p);
+            d.power_production = production;
+            d.power_capacity = capacity;
             d.placeable = true;
             d
         }
@@ -190,12 +216,20 @@ impl NodeRegistry {
                 d
             },
             // Belts.
-            belt("factuanti:belt_mk1"),
-            // Power nodes.
-            power("factuanti:power_pole", PowerNodeType::Pole),
-            power("factuanti:solar_panel", PowerNodeType::DynamicGenerator),
-            power("factuanti:wind_turbine", PowerNodeType::Generator),
-            power("factuanti:battery", PowerNodeType::Storage),
+            belt("factuanti:belt_mk1", 8),
+            // Power nodes. Production/capacity are the content values the C++
+            // map-event adapter used to hardcode (solar 30 EU/tick at zenith,
+            // wind 40 average, battery 10000 EU); they now live here so the
+            // adapter forwards Rust's values (F01 step 6 / F05).
+            power("factuanti:power_pole", PowerNodeType::Pole, 0, 0),
+            power(
+                "factuanti:solar_panel",
+                PowerNodeType::DynamicGenerator,
+                30,
+                0,
+            ),
+            power("factuanti:wind_turbine", PowerNodeType::Generator, 40, 0),
+            power("factuanti:battery", PowerNodeType::Storage, 0, 10000),
             // Fluid nodes.
             fluid("factuanti:pipe", FluidNodeType::Pipe),
             fluid("factuanti:pump", FluidNodeType::Pump),
@@ -263,6 +297,46 @@ impl NodeRegistry {
             }
         }
 
+        // F10 progression tiers (guide 11b §F10, rule U3) for the 23
+        // player-placeable nodes. Tier 0 = always placeable (passive basics);
+        // higher tiers gate behind the milestone ceiling. Ore/terrain are
+        // mapgen-placed and keep the default 0 (U3 never gates them).
+        const NODE_UNLOCK_TIERS: &[(&str, u8)] = &[
+            // Tier 0 — passive basics, no power or progress required.
+            ("factuanti:chest", 0),
+            ("factuanti:belt_mk1", 0),
+            ("factuanti:power_pole", 0),
+            // Tier 1 — steam/iron era (unlocked by M0 coal discovery).
+            ("factuanti:generator_coal", 1),
+            ("factuanti:steam_turbine", 1),
+            ("factuanti:furnace_mk1", 1),
+            ("factuanti:purifier_mk1", 1),
+            ("factuanti:miner_mk1", 1),
+            ("factuanti:boiler", 1),
+            ("factuanti:pump", 1),
+            ("factuanti:pipe", 1),
+            ("factuanti:tank", 1),
+            // Tier 2 — electricity/solar/construction era (M2/M3).
+            ("factuanti:solar_panel", 2),
+            ("factuanti:wind_turbine", 2),
+            ("factuanti:battery", 2),
+            ("factuanti:electric_furnace", 2),
+            ("factuanti:assembler_mk1", 2),
+            ("factuanti:mixer", 2),
+            ("factuanti:sorter", 2),
+            ("factuanti:merger", 2),
+            ("factuanti:splitter", 2),
+            // Tier 3 — oil/nuclear era (M4). Reactor core (F18) and the
+            // rocket parts/launch pad (F19) are not present yet.
+            ("factuanti:refinery", 3),
+            ("factuanti:enricher", 3),
+        ];
+        for (name, tier) in NODE_UNLOCK_TIERS {
+            if let Some(d) = nodes.iter_mut().find(|n| n.name == *name) {
+                d.unlock_tier = *tier;
+            }
+        }
+
         NodeRegistry { nodes }
     }
 
@@ -294,6 +368,41 @@ impl NodeRegistry {
     pub fn machine_type(&self, name: &str) -> Option<MachineType> {
         self.get(name).and_then(|n| n.machine)
     }
+
+    /// Full logical-registration info for a node (F01 step 6 / F05): the
+    /// roles and content values the C++ map-event adapter registers with the
+    /// simulation when a node is placed. Exact-name, single source of truth —
+    /// it replaces the C++ name-substring type derivation and the hardcoded
+    /// power/belt content values. None for an unregistered name.
+    pub fn registration_info(&self, name: &str) -> Option<NodeRegInfo> {
+        let n = self.get(name)?;
+        Some(NodeRegInfo {
+            machine: n.machine,
+            belt: n.belt,
+            belt_speed: n.belt_speed,
+            power: n.power,
+            power_production: n.power_production,
+            power_capacity: n.power_capacity,
+            fluid: n.fluid,
+            logistics: n.logistics,
+        })
+    }
+}
+
+/// Logical-registration view of a node (F01 step 6 / F05), consumed by the
+/// C++ map-event adapter through `factory_node_registration_info`. Holds the
+/// factory roles and the content values (belt speed, power production/capacity)
+/// that were previously hardcoded in C++.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeRegInfo {
+    pub machine: Option<MachineType>,
+    pub belt: bool,
+    pub belt_speed: u8,
+    pub power: Option<PowerNodeType>,
+    pub power_production: u32,
+    pub power_capacity: u32,
+    pub fluid: Option<FluidNodeType>,
+    pub logistics: Option<LogisticsType>,
 }
 
 #[cfg(test)]
@@ -332,6 +441,46 @@ mod tests {
         assert_eq!(reg_names.len(), before, "no duplicate node names");
         for name in &reg_names {
             assert!(name.starts_with("factuanti:"), "unnamespaced node: {name}");
+        }
+    }
+
+    /// The engine node groups (`nodes.rs` `group_factory_*`, read by C++ node
+    /// registration and machine_inventory) and the registry roles
+    /// (`node_defs.rs`, behind `registration_info`) are two representations of
+    /// the same logical roles. They must not diverge, or the F01 step 6 typed
+    /// dispatch (which reads `registration_info`) would disagree with the
+    /// group-based paths. This locks the two tables together.
+    #[test]
+    fn engine_groups_match_registry_roles() {
+        let reg = node_registry();
+        for pod in crate::nodes::get_node_definitions() {
+            let name = unsafe { std::ffi::CStr::from_ptr(pod.name) }
+                .to_string_lossy()
+                .into_owned();
+            let Some(def) = reg.get(&name) else {
+                continue; // name coverage: registry_covers_every_engine_node
+            };
+            assert_eq!(
+                pod.group_factory_machine > 0,
+                def.machine.is_some(),
+                "{name}: machine group"
+            );
+            assert_eq!(pod.group_factory_belt > 0, def.belt, "{name}: belt group");
+            assert_eq!(
+                pod.group_factory_power > 0,
+                def.power.is_some(),
+                "{name}: power group"
+            );
+            assert_eq!(
+                pod.group_factory_fluid > 0,
+                def.fluid.is_some(),
+                "{name}: fluid group"
+            );
+            assert_eq!(
+                pod.group_factory_logistics > 0,
+                def.logistics.is_some(),
+                "{name}: logistics group"
+            );
         }
     }
 
@@ -384,5 +533,242 @@ mod tests {
         // machine-ish substring (the old C++ substring bug class).
         assert_eq!(reg.machine_type("factuanti:steam_turbine"), None);
         assert_eq!(reg.machine_type("factuanti:unknown_node"), None);
+    }
+
+    // === registration_info (F01 step 6 / F05): the values the C++ map-event
+    // adapter used to hardcode or derive from name substrings. These lock the
+    // exact content so the surgical C++ rewiring is behaviour-preserving.
+
+    #[test]
+    fn registration_info_power_values() {
+        let reg = node_registry();
+        // Solar: DynamicGenerator, 30 EU/tick at zenith (the old C++ constant).
+        let solar = reg.registration_info("factuanti:solar_panel").unwrap();
+        assert_eq!(solar.power, Some(PowerNodeType::DynamicGenerator));
+        assert_eq!(solar.power_production, 30);
+        assert_eq!(solar.power_capacity, 0);
+        // Wind: static Generator, 40 EU/tick average.
+        let wind = reg.registration_info("factuanti:wind_turbine").unwrap();
+        assert_eq!(wind.power, Some(PowerNodeType::Generator));
+        assert_eq!(wind.power_production, 40);
+        // Battery: Storage, 10000 EU.
+        let battery = reg.registration_info("factuanti:battery").unwrap();
+        assert_eq!(battery.power, Some(PowerNodeType::Storage));
+        assert_eq!(battery.power_capacity, 10000);
+        // Pole: conducts, no production/capacity.
+        let pole = reg.registration_info("factuanti:power_pole").unwrap();
+        assert_eq!(pole.power, Some(PowerNodeType::Pole));
+        assert_eq!(pole.power_production, 0);
+        assert_eq!(pole.power_capacity, 0);
+    }
+
+    #[test]
+    fn registration_info_belt_speed() {
+        let reg = node_registry();
+        let belt = reg.registration_info("factuanti:belt_mk1").unwrap();
+        assert!(belt.belt);
+        assert_eq!(belt.belt_speed, 8, "belt_mk1 speed (the old C++ constant)");
+    }
+
+    #[test]
+    fn registration_info_fluid_and_logistics_types() {
+        let reg = node_registry();
+        assert_eq!(
+            reg.registration_info("factuanti:pump").unwrap().fluid,
+            Some(FluidNodeType::Pump)
+        );
+        assert_eq!(
+            reg.registration_info("factuanti:tank").unwrap().fluid,
+            Some(FluidNodeType::Tank)
+        );
+        assert_eq!(
+            reg.registration_info("factuanti:steam_turbine")
+                .unwrap()
+                .fluid,
+            Some(FluidNodeType::Turbine)
+        );
+        assert_eq!(
+            reg.registration_info("factuanti:pipe").unwrap().fluid,
+            Some(FluidNodeType::Pipe)
+        );
+        // Boiler is machine AND fluid node (dual role).
+        let boiler = reg.registration_info("factuanti:boiler").unwrap();
+        assert_eq!(boiler.machine, Some(MachineType::Boiler));
+        assert_eq!(boiler.fluid, Some(FluidNodeType::Boiler));
+        // Logistics types.
+        assert_eq!(
+            reg.registration_info("factuanti:sorter").unwrap().logistics,
+            Some(LogisticsType::Sorter)
+        );
+        assert_eq!(
+            reg.registration_info("factuanti:merger").unwrap().logistics,
+            Some(LogisticsType::Merger)
+        );
+        assert_eq!(
+            reg.registration_info("factuanti:splitter")
+                .unwrap()
+                .logistics,
+            Some(LogisticsType::Splitter)
+        );
+    }
+
+    #[test]
+    fn registration_info_unknown_is_none() {
+        let reg = node_registry();
+        assert!(reg.registration_info("factuanti:unknown_node").is_none());
+    }
+
+    #[test]
+    fn node_reg_info_pod_layout() {
+        // The C++ mirror (factory_bridge.h NodeRegInfoPod) carries matching
+        // static_asserts; this guards against a layout drift that would
+        // silently misread fields across the FFI boundary.
+        use crate::types::NodeRegInfoPod;
+        assert_eq!(std::mem::size_of::<NodeRegInfoPod>(), 16);
+        assert_eq!(std::mem::align_of::<NodeRegInfoPod>(), 4);
+    }
+
+    // === F10 progression tiers (rule U3): the unlock_tier content values for
+    // the 23 player-placeable nodes. These lock the approved balance mapping
+    // (guide 11b §F10) so a later change cannot silently re-gate content.
+
+    /// The full approved mapping (name -> unlock_tier) for every placeable
+    /// node. Mirrors `NODE_UNLOCK_TIERS` in `load()`; kept separate so the
+    /// stability test compares the built registry against an independent
+    /// copy of the intended content.
+    fn expected_unlock_tiers() -> Vec<(&'static str, u8)> {
+        vec![
+            // Tier 0 — passive basics, no power or progress required.
+            ("factuanti:chest", 0),
+            ("factuanti:belt_mk1", 0),
+            ("factuanti:power_pole", 0),
+            // Tier 1 — steam/iron era (unlocked by M0 coal discovery).
+            ("factuanti:generator_coal", 1),
+            ("factuanti:steam_turbine", 1),
+            ("factuanti:furnace_mk1", 1),
+            ("factuanti:purifier_mk1", 1),
+            ("factuanti:miner_mk1", 1),
+            ("factuanti:boiler", 1),
+            ("factuanti:pump", 1),
+            ("factuanti:pipe", 1),
+            ("factuanti:tank", 1),
+            // Tier 2 — electricity/solar/construction era (M2/M3).
+            ("factuanti:solar_panel", 2),
+            ("factuanti:wind_turbine", 2),
+            ("factuanti:battery", 2),
+            ("factuanti:electric_furnace", 2),
+            ("factuanti:assembler_mk1", 2),
+            ("factuanti:mixer", 2),
+            ("factuanti:sorter", 2),
+            ("factuanti:merger", 2),
+            ("factuanti:splitter", 2),
+            // Tier 3 — oil/nuclear era (M4).
+            ("factuanti:refinery", 3),
+            ("factuanti:enricher", 3),
+        ]
+    }
+
+    #[test]
+    fn node_unlock_tier_table_is_stable() {
+        let reg = node_registry();
+        let expected = expected_unlock_tiers();
+
+        // Every placeable node carries exactly its approved tier, and the
+        // placeable set has no extra/missing member.
+        let mut placeable: Vec<(&str, u8)> = reg
+            .all()
+            .iter()
+            .filter(|n| n.placeable)
+            .map(|n| (n.name, n.unlock_tier))
+            .collect();
+        placeable.sort();
+        let mut expected = expected;
+        expected.sort();
+        assert_eq!(
+            placeable, expected,
+            "placeable node unlock tiers must match the approved F10 mapping"
+        );
+
+        // Non-placeable nodes (ore deposits, terrain) are mapgen-placed; U3
+        // never gates them, so they keep the default tier 0.
+        for n in reg.all() {
+            if !n.placeable {
+                assert_eq!(
+                    n.unlock_tier, 0,
+                    "{} is mapgen-only, its tier must stay 0",
+                    n.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn node_unlock_tiers_are_bounded_and_on_placeable_nodes() {
+        let reg = node_registry();
+        // M5/M6 raise the ceiling to 4, the highest tier any node may use.
+        const MAX_CEILING: u8 = 4;
+        for n in reg.all() {
+            assert!(
+                n.unlock_tier <= MAX_CEILING,
+                "{}: unlock_tier {} exceeds the max milestone ceiling {}",
+                n.name,
+                n.unlock_tier,
+                MAX_CEILING
+            );
+            if n.unlock_tier > 0 {
+                assert!(
+                    n.placeable,
+                    "{}: a non-zero tier implies a player-placeable node",
+                    n.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn node_placeable_respects_unlock_tier() {
+        use crate::content::progression::node_placeable;
+        let reg = node_registry();
+        let chest = reg.get("factuanti:chest").unwrap();
+        let turbine = reg.get("factuanti:steam_turbine").unwrap();
+        let solar = reg.get("factuanti:solar_panel").unwrap();
+        let refinery = reg.get("factuanti:refinery").unwrap();
+
+        // Fresh world (ceiling 0): only tier-0 nodes are placeable.
+        assert!(
+            node_placeable(chest.unlock_tier, 0),
+            "tier 0 is always placeable"
+        );
+        assert!(
+            !node_placeable(turbine.unlock_tier, 0),
+            "tier 1 is locked at ceiling 0"
+        );
+        assert!(
+            !node_placeable(solar.unlock_tier, 0),
+            "tier 2 is locked at ceiling 0"
+        );
+        // After M0 (ceiling 1): tier <= 1 placeable. M1 builds the turbine.
+        assert!(
+            node_placeable(turbine.unlock_tier, 1),
+            "M1 turbine must be reachable at ceiling 1"
+        );
+        assert!(
+            !node_placeable(solar.unlock_tier, 1),
+            "tier 2 is still locked at ceiling 1"
+        );
+        // After M3 (ceiling 2): tier <= 2 placeable. M3 builds the solar panel.
+        assert!(
+            node_placeable(solar.unlock_tier, 2),
+            "M3 solar panel must be reachable at ceiling 2"
+        );
+        assert!(
+            !node_placeable(refinery.unlock_tier, 2),
+            "tier 3 is locked at ceiling 2"
+        );
+        // After M4 (ceiling 3): tier <= 3 placeable.
+        assert!(
+            node_placeable(refinery.unlock_tier, 3),
+            "tier 3 is reachable at ceiling 3"
+        );
     }
 }

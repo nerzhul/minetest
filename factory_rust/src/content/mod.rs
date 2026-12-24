@@ -5,6 +5,7 @@
 pub mod crafts;
 pub mod items;
 pub mod node_defs;
+pub mod ores;
 pub mod progression;
 pub mod recipes;
 

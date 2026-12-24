@@ -1,14 +1,23 @@
 # Factuanti — Implementation Guide 11b: Progression, Content, Factory Depth and Endgame (F10–F19)
 
-**Status:** PLANNED (aligned with the approved `factuanti-11-approved-roadmap.md`).
-No feature in this guide is claimed to be implemented.
+**Status:** PLANNED (aligned with the approved `factuanti-11-approved-roadmap.md`), except the F10
+rule engine, node `unlock_tier` mapping and read-only tech-tree view, which have **landed staged**
+(`#[allow(dead_code)]`, Rust-tested, unwired for enforcement) — see the status banner below.
+No other feature in this guide is claimed to be implemented.
 **Authority:** roadmap §§4–10. Current source evidence is a snapshot; target rules are explicit.
 **External constraints:** stock Luanti client, unchanged network protocol/packet layouts, idle game
 Lua. Rust owns Factuanti rules, simulation and save format. Stock C++ keeps engine security,
 native map/inventory/metadata storage, mapgen execution and stock packets. Factuanti C++ is only
 a thin registration/event/canonical-snapshot/CAS/apply/packet adapter.
-**Evidence status:** this audit ran the direct Rust suite (**71/71 passed**) and the current C++
-`[factuanti]` suite (**26 test cases, 313 assertions passed**).
+
+> **Status banner (audit 2026-12-24).** Rust suite now **193/193**; C++ suite **36 cases** (3
+> unexecuted), last recorded 30/368. Landed since this guide's snapshot (uncommitted WIP): the F10
+> progression rule engine (`content/progression.rs`: `tech_ceiling`, U1/U2/U3, ceiling table
+> M0–M6, inert M5/M6 sinks), the node `unlock_tier` mapping for the 23 placeable nodes, the F10
+> read-only tech-tree view + `/factuanti_tech` via the F02 command transport, the F06 full 24-craft
+> player set, and the F08 persistence foundation. **F10 enforcement (server-side rejection of
+> locked crafts/placements/recipes) is NOT done** and remains the gating work; F11–F19 are
+> untouched. Execution order is in `factuanti-12-prioritized-backlog.md`.
 `content/node_defs.rs` now exists for F01 exact-name classification of the current 37 nodes, with
 three passing direct tests; feature-specific fields and nodes referenced below remain planned
 extensions. Other dirty source and the untracked gangue PNG are **present-to-verify WIP**, never
@@ -454,7 +463,7 @@ The following is current evidence, not target approval. Dirty files are present-
 | `factuanti_item_gangue.png` is an **untracked 16×16 PNG** | `games/factuanti/textures/` and `git status`. **Present-to-verify WIP:** engine decode and stock-client render have not been run. Do not call it missing or add a duplicate; enumerate all textures. |
 | Current `texture:`/`tile("...")` filename audit | A read-only audit of `content/items.rs` and `nodes.rs` found every currently referenced filename present in `games/factuanti/textures/`; this is not an engine decode/render proof or a substitute for dynamic enumeration after new content. F16's medium/low/active and other new variant assets are not yet defined and must be added and validated, not reported as currently missing existing files. |
 | PlayerSAO metadata is not a reliable persistence home | Previous source audit: `PlayerSAO::getStaticData` is fatal and RemotePlayer saving does not serialize SAO metadata. Re-verify before use. F13 clipboard/settings therefore use Rust snapshot/journal state, not SAO metadata. |
-| Direct Rust tests pass **71/71**; the current C++ `[factuanti]` suite passes **26 cases/313 assertions** | Executed in this audit. These suites do not prove WIP compliance, journal recovery, every C++ adapter path, stock-client acceptance or scale targets. |
+| Direct Rust tests pass **193/193**; the current C++ `[factuanti]` suite passes **36 cases (3 unexecuted), last recorded 30/368** | Executed in this audit. These suites do not prove WIP compliance, journal recovery, every C++ adapter path, stock-client acceptance or scale targets. |
 | Release profile currently sets `panic = "abort"`; dev sets unwind | Verified in `factory_rust/Cargo.toml`; current `ffi.rs` comments also describe the old abort behavior. **Present-to-verify WIP:** F04 must change release to unwind, catch every boundary/Rayon worker with RAII reset and replace stale comments/tests before claiming containment. |
 
 ---
@@ -669,7 +678,7 @@ refinery/fuel-filler behavior; this section only consumes its interface in wave 
   consumes/produces at completion; `sim/delta.rs` `CyclePayload` and C++
   `FactoryBridge::applyCycleComplete` mirror a bounded 2x2 mutation. These are replacement paths.
   Dirty WIP `find_output_slot`/`reserved` is a useful **hint only**; its unknown-ID 99 fallback and
-  `.min(limit)` clamps are non-compliant even though the direct Rust tests currently pass 71/71.
+  `.min(limit)` clamps are non-compliant even though the direct Rust tests currently pass 193/193.
 - Native machine/chest inventories are engine map/metadata storage in the target. Rust may keep a
   derived mirror for simulation, but must rebuild/confirm it from canonical native snapshots and
   actual batch results; it must not independently mutate native inventories.
@@ -3149,7 +3158,7 @@ work in its done criteria.
 | 2 — exploration/world systems | **F15**, then F20–F23/F25 in dependency order | Real deterministic emerge/strata; F21 owns the type-safe fluid API; F23/F25 use F02 directly and do not depend on F17; F24 waits for F12. |
 | 3 — factory depth/operability | **F12–F14, F16, F17 and F24**, then remaining F11 fluid-consuming chains | F24 follows F12's shared transfer module; F14 follows F21/F25; fluid recipes follow F21; F17 owns only stats/give/teleport and is complete before F19; real transfer/presentation/command acceptance passes. |
 | 4 — nuclear/space endgame | **F18 then F19**, after survival, persistence, production and oil paths are playable | Multiblocks/reactor work; ordered rocket assembly/countdown/launch persists; F10 nuclear/Moon milestones fire only from functional events; victory uses real F17 stats. |
-| 5 — hardening/scale | Release panic containment, production journal/compaction, reproducible scale benchmarks and 72-hour soak | Executed evidence only. Do not claim 50K/20K, latency, recovery or soak targets from micro-benchmarks or the current 71/71 direct Rust tests. |
+| 5 — hardening/scale | Release panic containment, production journal/compaction, reproducible scale benchmarks and 72-hour soak | Executed evidence only. Do not claim 50K/20K, latency, recovery or soak targets from micro-benchmarks or the current 193/193 direct Rust tests. |
 
 Dependency rules that must remain true after every edit:
 
@@ -3215,8 +3224,8 @@ decrements atomically, with concurrent native-hash revalidation permitting exact
    C++-authoritative instructions. Re-read roadmap §5 and §7–§10 immediately before implementing or
    finishing a feature, then re-grep the actual Rust/C++ source. Current evidence is a snapshot, not
    a reason to preserve legacy game logic.
-2. **Honest WIP status:** this audit ran the direct Rust suite (**71/71 passed**) and the current
-   C++ `[factuanti]` suite (**26 cases/313 assertions passed**). The F01 node-classification
+2. **Honest WIP status:** this audit ran the direct Rust suite (**193/193 passed**) and the current
+   C++ `[factuanti]` suite (**36 cases (3 unexecuted), last recorded 30/368**). The F01 node-classification
    registry has direct test evidence but no C++ consumer. Other dirty Rust/C++ files and the
    untracked gangue PNG are present-to-verify WIP, never completed integration. Do not mark
    journal recovery, every real adapter path, stock-client, scale, latency or 72-hour acceptance

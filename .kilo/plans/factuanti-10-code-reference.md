@@ -22,11 +22,84 @@ path beside it.
   items, registers ore definitions, resolves node names, then initializes mapgens.
 - `src/factuanti/node_registration.cpp`: converts Rust POD definitions into `ContentFeatures`
   and `ItemDefinition`, and registers mapgen aliases.
-- `src/factuanti/ore_registration.cpp`: registers eight `ORE_SCATTER` definitions with the
-  existing `OreManager` and computes deterministic purity/metadata helpers.
-- `factory_rust/src/content/node_defs.rs`: exact-name classification, placeability and param2
-  roles for all 37 current nodes. Its three direct tests pass, but no runtime C++ path consumes
-  the registry or its two new FFI queries yet.
+- `src/factuanti/ore_registration.cpp`: a thin native-storage adapter. The deposit definitions,
+  the deterministic purity hash, the raw-item mapping and the conservative manual-dig plan live in
+  Rust `factory_rust/src/content/ores.rs` (F07 steps 1–3); C++ registers the Rust definitions with
+  the stock `OreManager` (via `factory_register_ore_deposits`), reads/writes the node metadata
+  counter and applies the Rust plans. `isOreNodeName`/`computeOrePurity`/`oreNameToRawItemName`
+  remain only as thin delegating wrappers.
+- `factory_rust/src/content/ores.rs`: the single Rust authority for ore deposit content and rules
+  (definitions, purity, raw-item mapping, manual-dig planner). The purity hash is a byte-for-byte
+  port of the former C++ algorithm (verified by known-answer vectors); the deposit-table order is
+  content ABI (the hash mixes the deposit index).
+- `factory_rust/src/content/node_defs.rs`: exact-name classification, placeability, param2
+  roles and `registration_info()` (logical roles + the belt-speed / power production / capacity
+  content values) for all 37 current nodes. Each player-placeable node also carries its F10
+  `unlock_tier` (tier 0–3 by tech era; ore/terrain are mapgen-only and keep 0), staged
+  `#[allow(dead_code)]` for placement enforcement and tested against rule U3.
+  `factory_node_placeable` is consumed by the native
+  placement fallback (`src/factuanti/placement.cpp`); `machineTypeFromNodeName` is a thin wrapper
+  over `factory_node_machine_type`; `factory_node_registration_info` is the single dispatch
+  authority for `Server::onMapEditEvent` — every role branch (machine/belt/power/fluid/logistics)
+  dispatches on the Rust `NodeRegInfoPod` roles instead of C++ `factory_*` group lookups, and
+  forwards the Rust exact-name types + content values instead of C++ name substrings / hardcoded
+  constants. The swap is behaviour-preserving (`engine_groups_match_registry_roles` locks the two
+  node tables together). The residual F01/F05 work is the F04/F08/F09 real-path proofs (the
+  map-event path still has no direct unit test).
+- `factory_rust/src/content/progression.rs`: the F10 progression rule engine. The milestone
+  ceiling table (`unlocks_up_to_tier`) replaces the former per-item unlock lists (which named only
+  concentrate ids and would have locked every raw ore); rules U1/U2/U3/M1 are single functions
+  (`tech_ceiling`, `item_unlocked`, `node_placeable`, `recipe_items_unlocked`); M5/M6 are inert
+  functional sinks (`ReactorPower`/`RocketLaunched` — no placeholder nodes); and `FactorySim`
+  exposes the unlock query interface (`tech_ceiling`/`is_item_unlocked`/`is_recipe_unlocked`).
+  The node `unlock_tier` mapping and the read-only tech-tree view have landed: `tech_ceiling` and
+  `is_milestone_completed` are consumed by `build_tech_tree_formspec`, reachable in-game through
+  the F02 generic command transport (`/factuanti_tech`, see `command.rs` + the runtime-hooks table).
+  The unlock *enforcement* — `item_unlocked`/`recipe_items_unlocked`/`node_placeable` and the
+  `is_item_unlocked`/`is_recipe_unlocked` queries — stays staged `#[allow(dead_code)]` (the
+  NodeRegistry pattern) until the F02 typed event forwarding, F06 craft veto and F08 persistence
+  wiring refuse locked content before mutation.
+- `factory_rust/src/content/crafts.rs`: the authoritative player-craft set (6.5) — 24 shapeless
+  crafts (Tier-1 stone bootstrap, gear/wire components, every progression machine). `CraftDef` is
+  multi-input (`inputs: Vec<(name, count)>`); `validate_crafts` resolves every name through the F03
+  unified item registry, bounds the 3×3 grid (total ≤ 9 per-slot entries), rejects zero counts and
+  duplicate outputs, and the tests prove acquisition-graph acyclicity plus that the first assembler
+  needs no electronics. `factory_register_crafts` emits the `CraftDefPod`/`CraftInputPod` ABI (Rust
+  `types.rs` + the `craft_registration.h` mirror, locked by static_asserts) and
+  `src/factuanti/craft_registration.cpp` expands each pair into per-slot recipe entries; counts are
+  tunable balance fitted to the grid.
+- `factory_rust/src/sim/persistence.rs` + `persistence/` (F08 steps 1–2 + the §4.2–§4.6 codecs,
+  staged): the persistence foundation. Step 1 (`persistence.rs`) — bounded little-endian
+  `LeWriter`/`LeReader` codecs with typed `PersistenceError`s (no panic, no serde, counts
+  prevalidated against the buffer), `sha256`/`sha256_domain` over the pinned `sha2` 0.10 crate, and
+  the §4.2 common record framing (`RecordHeader` + `encode_record`/`decode_record`: 128-byte header
+  + payload + 32-byte trailer with payload/record hash validation). Step 2
+  (`persistence/platform_fs.rs`, `persistence/snapshot.rs`) — the platform-fs helper (atomic rename
+  + Unix directory fsync) and `write_snapshot_atomic`: temp file → fsync → rotate a *validated*
+  primary to the single `.bak` (never a corrupt one over a valid backup) → rename over the primary
+  → fsync the parent directory, under the §4.1 32 MiB cap, returning typed I/O errors and leaving
+  the previous good state intact on failure. `persistence/manifest.rs` — the §4.5
+  `DurableHashManifest`: canonically sorted `(store_class, key)` entries, bounded decode with
+  entry-count prevalidation, and the domain-separated `manifest_hash`. `persistence/journal.rs` —
+  the §4.2 journal anchor (the type-2 record payload binding a journal chain to its exact snapshot
+  record). `persistence/native_store.rs` — the §4.4 canonical store codecs (`ItemMetadata`,
+  `MapBlockStore`, `PlayerStore`) with key-sorted fields and index-sorted slots, count-prevalidated
+  bounded decode, and the domain-separated `map_hash`/`player_hash`. `persistence/snapshot_payload.rs`
+  — the §4.3 snapshot payload (fixed header + embedded manifest + 8-byte-aligned section directory
+  with ordering/alignment/bounds validation). `persistence/journal.rs` also carries the §4.6
+  prepared (type 3) and committed (type 4) record payloads. `persistence/sections.rs` — the §4.3
+  section codecs for the Rust-owned state: machines (section 1: position/type/state/progress/recipe/
+  inventories/miner target), belts + physical logistics in-transit buffers (section 2; logistics
+  configuration stays native), power (section 3: per-node battery charge; connectivity and
+  production are derived/recomputed), fluid (section 4: fluid type/volume/temperature; node
+  type/capacity/rate are native config) and progression (section 5: completed milestones + counters;
+  the unlock ceiling is derived, never stored). The bounded codec gained `i16` for `BlockPos`.
+  Staged `#![allow(dead_code)]` ahead of the snapshot writer and journal writer that consume it; 70
+  tests cover the SHA-256 vectors, codec bounds, record framing/
+  tamper rejection, the snapshot swap, and the manifest/anchor/store/payload/commit/section
+  round-trips, sorting, domain-separated
+  hashes and
+  rejection.
 
 Registration order matters: ore definitions must be installed before
 `NodeDefManager::runNodeResolveCallbacks()` and `EmergeManager::initMapgens()`.
@@ -36,12 +109,13 @@ Registration order matters: ore definitions must be installed before
 | Concern | Current location and role |
 |---|---|
 | Time, tick and deltas | `Server::AsyncRunStep()` in `src/server.cpp`: sends time of day, requests a Rust tick, applies deltas and broadcasts milestone messages |
-| Simulation map edits | `Server::onMapEditEvent()` in `src/server.cpp`: registers machines, belts, power, fluids, logistics and drill targets |
-| Player node placement | `INTERACT_PLACE` in `src/network/serverpackethandler.cpp`: currently calls only Lua `item_OnPlace`; the native fallback is a P0 blocker. Rust exact-name classification and two FFI queries exist but are not consumed |
+| Simulation map edits | `Server::onMapEditEvent()` in `src/server.cpp`: registers machines, belts, power, fluids, logistics and drill targets. Every role branch dispatches on the Rust `factory_node_registration_info` roles + content values and forwards them (F01 step 6 / F05 typed dispatch); the C++ `factory_*` group lookups are gone, the forwarding calls are unchanged, and `engine_groups_match_registry_roles` locks the dispatch to the registry. |
+| Player node placement | `INTERACT_PLACE` in `src/network/serverpackethandler.cpp`: Lua `item_OnPlace` first, then the native fallback `factuanti::tryNativeNodePlacement` (`src/factuanti/placement.cpp`) places C++-registered Factuanti nodes with engine-equivalent rules, consumes one item and fixes prediction honestly. Real packet-handler tests, batch/CAS and idempotent-registration proof remain (F01/F04/F08). |
 | Manual digging | `Server::handleCommand_Interact()` in `src/network/serverpackethandler.cpp`: falls back to `factuanti::digFactuantiNode()` when Lua does not handle the dig |
 | Formspec opening | Interaction handler in `src/network/serverpackethandler.cpp` and `src/factuanti/formspec_bridge.cpp` |
 | Formspec submission | `Server::handleCommand_InventoryFields()` in `src/network/serverpackethandler.cpp`: checks the last shown form name, but still needs distance/privilege revalidation |
 | Native inventory edits | `nodemeta:<pos>` formspec lists and `TOSERVER_INVENTORY_ACTION`; no custom drag-and-drop protocol |
+| Factuanti commands | `Server::handleChat()` in `src/server.cpp`: intercepts `/factuanti_tech` (read-only progression view, every-player) and the `/giveme` dev command. The tech command dispatches through `FactoryBridge::dispatchCommand` → `factory_dispatch_command` to the Rust `command.rs` feature-handler registry and shows the returned read-only formspec via the stock `TOCLIENT_SHOW_FORMSPEC` path (F02 generic transport / F10 step 7). Feature owners register handlers in `command.rs`; F02 owns no game rules. |
 | Delta application | `FactoryBridge::pollAndApplyDeltas()` and `applyDelta()` in `src/factuanti/factory_bridge.cpp` |
 | Deposit depletion | `FactoryBridge::applyMinerOreDepletion()` in `src/factuanti/factory_bridge.cpp` |
 
@@ -65,7 +139,9 @@ without changing the stock crafting UI.
 
 ### Mapgen
 
-- `src/factuanti/ore_registration.cpp`: ore definitions and deterministic purity.
+- `factory_rust/src/content/ores.rs`: ore deposit definitions and deterministic purity (Rust
+  authority); `src/factuanti/ore_registration.cpp` registers them with the stock `OreManager`
+  through `factory_register_ore_deposits`.
 - `src/mapgen/mapgen.cpp`: default `mg_flags` includes `MG_ORES`.
 - `src/mapgen/mapgen_flat.cpp`: calls `m_emerge->oremgr->placeAllOres(...)` when `MG_ORES` is
   enabled.
@@ -121,7 +197,8 @@ cmake --build /home/nerzhul/Devel/luanti/build -j$(nproc)
 env -u LD_LIBRARY_PATH -u LD_PRELOAD /home/nerzhul/Devel/luanti/bin/factuantiserver --run-tests "[factuanti]"
 ```
 
-The Rust suite was run during the plan audit: 71/71 tests passed. The C++ command above passed:
-26 test cases and 313 assertions. Removing the session's incompatible loader variables was
+The Rust suite was run during the 2026-12-24 audit: 193/193 tests passed. The C++ command above
+last passed (before the three newest test cases were added): 30 test cases and 368 assertions; the
+suite now has 36 cases (3 unexecuted, no prebuilt binary). Removing the session's incompatible loader variables was
 necessary in this environment. These tests do not constitute stock-client, full packet-handler,
 journal-recovery, scale or soak acceptance.

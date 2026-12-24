@@ -230,6 +230,19 @@ bool factory_sync_machine_inventories(FactoryHandle *handle, int16_t x,
 		int16_t y, int16_t z, const SimItemStackPod *input, uint32_t n_in,
 		const SimItemStackPod *output, uint32_t n_out);
 
+// --- Phase 5c : generic command transport (F02) ---
+// Callback delivering a command response; each string is null when absent.
+// The callback copies the strings before returning (they are owned by the
+// synchronous dispatch call).
+typedef void (*CommandResponseCallback)(void *user_data, const char *chat,
+		const char *formspec, const char *formname);
+// Dispatches a /factuanti_* command to its Rust feature handler. The caller
+// enforces the feature-declared privilege first. Returns false on a
+// null/invalid handle, null command or null callback.
+bool factory_dispatch_command(FactoryHandle *handle, const char *command,
+		const char *args, uint32_t peer_id, void *user_data,
+		CommandResponseCallback callback);
+
 // --- Phase 5b : nodes logistiques (trieurs, groupeurs, répartiteurs) ---
 // logistics_type : 0=Sorter, 1=Merger, 2=Splitter. param2 : facedir du
 // node (face AVANT = sortie principale ; trieur/répartiteur : sorties
@@ -285,6 +298,27 @@ uint8_t factory_node_machine_type(const char *name);
 // nodes and leave other items to the Lua path.
 bool factory_node_placeable(const char *name);
 
+/// Logical registration info for a node (F01 step 6 / F05). Mirrors
+/// factory_rust/src/types.rs `NodeRegInfoPod`. Role fields use 255 as the
+/// "none" sentinel (matching factory_node_machine_type); the map-event
+/// adapter forwards these instead of deriving power/fluid/logistics types
+/// from name substrings or hardcoding the belt-speed / power content values.
+struct NodeRegInfoPod {
+	uint8_t machine_type;       ///< MachineType value, or 255.
+	bool is_belt;               ///< True for a belt node (param2 = direction).
+	uint8_t belt_speed;         ///< Belt transport speed (content value).
+	uint8_t power_type;         ///< PowerNodeType value, or 255.
+	uint32_t power_production;  ///< Base power production (EU/tick).
+	uint32_t power_capacity;    ///< Storage capacity (EU).
+	uint8_t fluid_type;         ///< FluidNodeType value, or 255.
+	uint8_t logistics_type;     ///< LogisticsType value, or 255.
+};
+
+/// Full logical registration info for a node by exact name (F01 step 6 /
+/// F05) — the single source the map-event adapter consumes. An unregistered
+/// name returns all roles 255 / values 0.
+NodeRegInfoPod factory_node_registration_info(const char *name);
+
 } // extern "C"
 
 class ServerEnvironment;
@@ -295,6 +329,14 @@ namespace factuanti {
 /// Détermine le type de machine (MTP_*) à partir du nom du node.
 /// Retourne 255 si le nom ne correspond à aucune machine connue.
 uint8_t machineTypeFromNodeName(const std::string &name);
+
+/// La réponse d'une commande Factuanti dispatchée (transport F02) : une ligne
+/// de chat et/ou un formspec en lecture seule. Chaînes vides = absentes.
+struct CommandResult {
+	std::string chat;
+	std::string formspec;
+	std::string formname;
+};
 
 class FactoryBridge {
 public:
@@ -412,6 +454,17 @@ public:
 			uint32_t n_in, const SimItemStackPod *output,
 			uint32_t n_out) const;
 
+	// === Phase 5c : transport de commandes générique (F02) =================
+
+	/// Dispatche une commande `/factuanti_*` vers son handler de feature Rust
+	/// et collecte la réponse (chat / formspec en lecture seule) dans `out`.
+	/// Retourne false si le bridge n'est pas initialisé ou si Rust refuse le
+	/// dispatch. L'appelant applique la réponse via les paquets stock
+	/// (chat / TOCLIENT_SHOW_FORMSPEC) ; la vue est en lecture seule.
+	bool dispatchCommand(const std::string &command,
+			const std::string &args, uint32_t peer_id,
+			CommandResult &out) const;
+
 	/// Un formspec factory ouvert (suivi pour le rafraîchissement périodique).
 	struct OpenFormspec {
 		uint16_t peer_id; // session_t
@@ -473,18 +526,38 @@ private:
 	void applyMinerOreDepletion(ServerEnvironment *env, v3s16 machine_pos);
 };
 
+/// Result of the engine-side default dig for a Factuanti node. The caller
+/// (Server::handleCommand_Interact) uses it to decide whether to send a
+/// refusal chat and inventory sync; node prediction is fixed up from the
+/// actual readback (a kept ore node is not air, so a wrong prediction is
+/// reverted honestly).
+enum class FactuantiDigResult {
+	NotFactuanti,        ///< Not a Factuanti node; engine default dig applies.
+	Dug,                 ///< Non-ore node removed and its drop given.
+	OreExtracted,        ///< Ore: one unit extracted; node kept or stone when exhausted.
+	RefusedInventoryFull,///< Ore: the full yield does not fit; nothing mutated.
+	RefusedEmpty,        ///< Ore: counter at initialized zero; nothing mutated.
+};
+
 /// Minage défaut côté moteur pour un node Factuanti (phase 6) : les nodes
 /// enregistrés depuis Rust n'ont pas de callback Lua on_dig — sans ceci,
-/// les miner un node ne retirait rien. Retire le node (événement
-/// MEET_REMOVENODE → nettoyage simulation) et donne le drop au joueur
-/// (drop_item_id du node : -1 = le node lui-même, >0 = item de
-/// simulation, 0 = rien). Notifie aussi le jalon DiscoverOre.
+/// les miner un node ne retirait rien.
 ///
-/// Retourne false si le node n'est pas un node Factuanti (comportement
-/// inchangé — nada à faire).
+/// Ore deposits follow the conservative F07/6b.2 rule: one manual dig
+/// withdraws exactly one deposit unit (MANUAL_DIG_UNITS), yields one raw item
+/// of the deposit's purity grade, keeps the node until the native counter
+/// reaches zero (then it becomes stone and attached miners are cleared), and
+/// records discovery with the base resource id. When the player inventory
+/// cannot accept the full yield the dig is refused before any mutation
+/// (RefusedInventoryFull) so the caller can send a chat notice; a leftover is
+/// never dropped and the counter is never decremented first.
 ///
-/// Doit être appelé avec l'environnement verrouillé.
-bool digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger, v3s16 pos,
-		FactoryBridge *bridge);
+/// Non-ore Factuanti nodes keep the remove-and-drop behaviour (drop_item_id:
+/// -1 = the node itself, >0 = a simulation item, 0 = nothing).
+///
+/// Retourne NotFactuanti si le node n'est pas un node Factuanti (comportement
+/// inchangé — nada à faire). Doit être appelé avec l'environnement verrouillé.
+FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
+		v3s16 pos, FactoryBridge *bridge);
 
 } // namespace factuanti

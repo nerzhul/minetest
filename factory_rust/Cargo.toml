@@ -9,6 +9,9 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 rayon = "1.10"
 crossbeam = "0.8"
+# F08 persistence: reviewed SHA-256 for snapshot/journal checksums, hash chains
+# and durable-hash manifests (guide 11b §F08 step 1). Pinned via Cargo.lock.
+sha2 = "0.10"
 
 [profile.release]
 panic = "abort"

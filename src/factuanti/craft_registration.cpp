@@ -17,24 +17,37 @@ static u32 g_crafts_registered = 0;
 
 static void craftRegisterCallback(const CraftDefPod *pod)
 {
-	if (!g_craftdef_target || !g_gamedef_target || !pod ||
-			!pod->output || !pod->input) {
+	if (!g_craftdef_target || !g_gamedef_target || !pod || !pod->output ||
+			!pod->inputs || pod->input_count == 0) {
 		errorstream << "Factuanti: invalid craft pod received" << std::endl;
 		return;
 	}
 
-	// Expand the single-input shapeless craft into per-slot entries. Luanti
-	// shapeless crafting matches per slot (the COUNT hash counts filled
-	// slots) and the player grid is 3×3, so the input count must be 1..9.
-	const u32 slot_count = pod->input_count;
-	if (slot_count == 0 || slot_count > 9) {
-		errorstream << "Factuanti: craft '" << pod->output
-				<< "' has an invalid input count (" << slot_count
-				<< "); skipping" << std::endl;
-		return;
+	// Expand the multi-input shapeless craft into per-slot entries: each
+	// inputs[i] contributes inputs[i].count copies of inputs[i].name. Luanti
+	// shapeless crafting matches per slot (the recipe length must equal the
+	// number of filled grid slots) and the player grid is 3×3, so the TOTAL
+	// across all inputs must be 1..9. Rust validates this before emission; the
+	// bounds check here is a defensive guard against a malformed pod.
+	std::vector<std::string> recipe;
+	u32 slot_count = 0;
+	for (u16 i = 0; i < pod->input_count; i++) {
+		const CraftInputPod &in = pod->inputs[i];
+		if (!in.name || in.count == 0) {
+			errorstream << "Factuanti: craft '" << pod->output
+					<< "' has an invalid input at index " << i << "; skipping"
+					<< std::endl;
+			return;
+		}
+		if (slot_count + in.count > 9) {
+			errorstream << "Factuanti: craft '" << pod->output
+					<< "' exceeds the 3x3 grid (" << (slot_count + in.count)
+					<< " slots); skipping" << std::endl;
+			return;
+		}
+		recipe.insert(recipe.end(), in.count, std::string(in.name));
+		slot_count += in.count;
 	}
-
-	std::vector<std::string> recipe(slot_count, std::string(pod->input));
 
 	// Output itemstring; the count is explicit only when > 1 (a bare name
 	// defaults to count 1).

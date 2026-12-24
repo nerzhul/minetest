@@ -1521,102 +1521,58 @@ void Server::onMapEditEvent(const MapEditEvent &event)
 	if (m_factory_bridge && !m_factory_bridge->isApplyingDeltas()) {
 		if (event.type == MEET_ADDNODE) {
 			const ContentFeatures &features = m_nodedef->get(event.n);
-			const auto machine_it = features.groups.find("factory_machine");
-			const bool is_machine = machine_it != features.groups.end()
-					&& machine_it->second > 0;
+			// F01 step 6: the Rust NodeRegistry registration info is the single
+			// dispatch authority for node placement. It replaces the C++ factory
+			// group lookups and the machineTypeFromNodeName call — proven
+			// consistent with the engine groups by
+			// engine_groups_match_registry_roles — so C++ forwards Rust's typed
+			// roles instead of making registration decisions itself.
+			const NodeRegInfoPod reginfo =
+					factory_node_registration_info(features.name.c_str());
+			const bool is_machine = reginfo.machine_type != 255;
 
 			// Jalon BuildMachine (phase 6) : tout node factory posé.
-			const bool is_factory = is_machine
-					|| features.groups.count("factory_belt")
-					|| features.groups.count("factory_power")
-					|| features.groups.count("factory_fluid")
-					|| features.groups.count("factory_logistics");
+			const bool is_factory = is_machine || reginfo.is_belt
+					|| reginfo.power_type != 255 || reginfo.fluid_type != 255
+					|| reginfo.logistics_type != 255;
 			if (is_factory)
 				m_factory_bridge->noteNodeBuilt(features.name);
 
 			if (is_machine) {
-				const uint8_t machine_type =
-						factuanti::machineTypeFromNodeName(features.name);
-				if (machine_type == 255) {
-					warningstream << "Factuanti: unknown machine node '"
-							<< features.name << "' at (" << event.p.X << ","
-							<< event.p.Y << "," << event.p.Z << ")"
-							<< std::endl;
-				} else {
-					m_factory_bridge->onMachinePlaced(event.p, machine_type);
-					factuanti::createMachineMetadata(m_env->getMap(),
-							event.p, features.name, m_itemdef);
-					// Phase 6b: a miner placed over a deposit targets it.
-					if (machine_type == MTP_MINER)
-						m_factory_bridge->updateMinerTarget(m_env, event.p);
-				}
+				m_factory_bridge->onMachinePlaced(event.p, reginfo.machine_type);
+				factuanti::createMachineMetadata(m_env->getMap(),
+						event.p, features.name, m_itemdef);
+				// Phase 6b: a miner placed over a deposit targets it.
+				if (reginfo.machine_type == MTP_MINER)
+					m_factory_bridge->updateMinerTarget(m_env, event.p);
 			}
-			// Belt ? Direction dans param2 (CPT2_FACEDIR), vitesse
-			// belt_mk1 = 8 (lecture depuis meta/groupe : phase ultérieure).
-			const auto belt_it = features.groups.find("factory_belt");
-			if (belt_it != features.groups.end() && belt_it->second > 0) {
+			// Belt: travel direction in param2 (CPT2_FACEDIR); speed from Rust.
+			if (reginfo.is_belt) {
 				const uint8_t direction = event.n.getParam2() & 0x07;
-				const uint8_t speed = 8; // belt_mk1
-				m_factory_bridge->onBeltPlaced(event.p, direction, speed);
+				m_factory_bridge->onBeltPlaced(event.p, direction,
+						reginfo.belt_speed);
 				factuanti::createMachineMetadata(m_env->getMap(),
 						event.p, features.name, m_itemdef);
 			}
-			// Node électrique ? (phase 4, étendu phase 6) — type déduit du
-			// nom : solaire = générateur dynamique (production × cycle
-			// jour/nuit), éolienne = générateur statique 40 EU/tick
-			// (pas de système météo), batterie = stockage 10 000 EU.
-			// Machines/générateurs à charbon couplés par Rust via
-			// add_machine (Consumer/Generator à leur position).
-			const auto power_it = features.groups.find("factory_power");
-			if (power_it != features.groups.end() && power_it->second > 0
-					&& !is_machine) {
-				uint8_t node_type = 0; // Pole par défaut
-				uint32_t production = 0;
-				uint32_t capacity = 0;
-				if (features.name.find("solar") != std::string::npos) {
-					node_type = 4; // DynamicGenerator
-					production = 30; // EU/tick au zénith (ratios du plan)
-				} else if (features.name.find("wind") != std::string::npos) {
-					node_type = 1; // Generator statique
-					production = 40; // EU/tick (moyenne de 20-60 du plan)
-				} else if (features.name.find("battery") != std::string::npos) {
-					node_type = 3; // Storage
-					capacity = 10000; // EU (ratios du plan)
-				}
-				m_factory_bridge->onPowerNodePlaced(event.p, node_type,
-						production, 0, 128, capacity);
+			// Standalone power node (not a machine — coal generators couple
+			// through Rust add_machine). Type + production/capacity from Rust.
+			if (reginfo.power_type != 255 && !is_machine) {
+				m_factory_bridge->onPowerNodePlaced(event.p,
+						reginfo.power_type, reginfo.power_production, 0, 128,
+						reginfo.power_capacity);
 			}
-			// Node de fluide ? (phase 4b) Type déduit du nom du node :
-			// pipe/pump/tank/boiler/turbine/refinery.
-			const auto fluid_it = features.groups.find("factory_fluid");
-			if (fluid_it != features.groups.end() && fluid_it->second > 0) {
-				uint8_t fluid_node_type = 0; // Pipe par défaut
-				if (features.name.find("pump") != std::string::npos)
-					fluid_node_type = 1;
-				else if (features.name.find("tank") != std::string::npos)
-					fluid_node_type = 2;
-				else if (features.name.find("boiler") != std::string::npos)
-					fluid_node_type = 3;
-				else if (features.name.find("turbine") != std::string::npos)
-					fluid_node_type = 4;
-				else if (features.name.find("refinery") != std::string::npos)
-					fluid_node_type = 5;
-				m_factory_bridge->onFluidNodePlaced(event.p, fluid_node_type);
+			// Fluid node: type from Rust (pipe/pump/tank/boiler/turbine).
+			if (reginfo.fluid_type != 255) {
+				m_factory_bridge->onFluidNodePlaced(event.p,
+						reginfo.fluid_type);
 				factuanti::createMachineMetadata(m_env->getMap(),
 						event.p, features.name, m_itemdef);
 			}
-			// Node logistique ? (phase 5b) Type déduit du nom :
-			// sorter/merger/splitter. Direction : param2 (face avant).
-			const auto logi_it = features.groups.find("factory_logistics");
-			if (logi_it != features.groups.end() && logi_it->second > 0) {
-				uint8_t logistics_type = 0; // Sorter par défaut
-				if (features.name.find("merger") != std::string::npos)
-					logistics_type = 1;
-				else if (features.name.find("splitter") != std::string::npos)
-					logistics_type = 2;
+			// Logistics node: type from Rust; direction in param2 (front face).
+			if (reginfo.logistics_type != 255) {
 				const uint8_t param2 = event.n.getParam2() & 0x07;
-				m_factory_bridge->onLogisticsPlaced(event.p, logistics_type,
-						param2);
+				m_factory_bridge->onLogisticsPlaced(event.p,
+						reginfo.logistics_type, param2);
 				factuanti::createMachineMetadata(m_env->getMap(),
 						event.p, features.name, m_itemdef);
 			}
@@ -1626,9 +1582,10 @@ void Server::onMapEditEvent(const MapEditEvent &event)
 				const v3s16 above(event.p.X, event.p.Y + 1, event.p.Z);
 				const std::string above_name = m_nodedef->get(
 						m_env->getMap().getNode(above)).name;
-				if (above_name.find("miner") != std::string::npos &&
-						factuanti::machineTypeFromNodeName(above_name) ==
-								MTP_MINER)
+				// F01 step 6: the exact-name Rust check is authoritative; the
+				// old find("miner") name-substring pre-filter is gone (it only
+				// skipped the FFI call for non-miner names).
+				if (factuanti::machineTypeFromNodeName(above_name) == MTP_MINER)
 					m_factory_bridge->updateMinerTarget(m_env, above);
 			}
 		} else if (event.type == MEET_REMOVENODE) {
@@ -3660,6 +3617,35 @@ std::wstring Server::handleChat(const std::string &name,
 				<< " to " << name << std::endl;
 		return L"-!- Gave " + std::to_wstring(count) + L"x "
 				+ utf8_to_wide(item) + L" to " + utf8_to_wide(name) + L".";
+	}
+
+	// Factuanti: "/factuanti_tech" — the read-only progression tech tree, the
+	// first command through the F02 generic transport (F10 step 7). Available
+	// to every player (no privilege gate, no mutation): the C++ parses the
+	// stock chat command, dispatches it to the Rust feature handler and shows
+	// the returned read-only formspec. Bootstrap admin /give stays separate.
+	if (message.compare(0, 15, "/factuanti_tech") == 0 &&
+			(message.size() == 15 || message[15] == ' ' ||
+					message[15] == '\t')) {
+		if (!player)
+			return L""; // admin chat without player context
+		if (!m_factory_bridge || !m_factory_bridge->isInitialized())
+			return L"-!- /factuanti_tech: the factory core is unavailable.";
+
+		// The view is global read-only state; any trailing arguments are
+		// passed through and ignored by the handler.
+		std::string args =
+				message.size() > 15 ? message.substr(16) : std::string();
+		factuanti::CommandResult result;
+		if (!m_factory_bridge->dispatchCommand("factuanti_tech", args,
+				player->getPeerId(), result)) {
+			return L"-!- /factuanti_tech: command dispatch failed.";
+		}
+		if (!result.formspec.empty())
+			showFormspec(name.c_str(), result.formspec, result.formname);
+		if (!result.chat.empty())
+			return utf8_to_wide(result.chat);
+		return L""; // the read-only formspec is the whole response
 	}
 #endif
 
