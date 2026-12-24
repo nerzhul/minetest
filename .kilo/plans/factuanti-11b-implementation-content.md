@@ -470,6 +470,14 @@ The following is current evidence, not target approval. Dirty files are present-
 
 ## 1. F10 — Team-shared progression, tech tree and server-enforced unlocks
 
+> **Status (2026-12-24):** the rule engine landed staged — `content/progression.rs`
+> (ceiling table M0–M6, U1/U2/U3, inert M5/M6 sinks), node `unlock_tier` mapping (23 placeable
+> nodes), the read-only tech-tree view and `/factuanti_tech` via the F02 command transport (all
+> `#[allow(dead_code)]`). **Enforcement is not done**: server-side rejection of locked
+> crafts/placements/recipes before mutation, the unlock-filtered recipe list, and the progression
+> gating test strategy. Its storage half landed with WP1: the F08 progression section (5) is
+> captured and restored. This is WP5 scope.
+
 **Priority:** P1. **Wave:** 1. **Dependencies:** F02, F06, F08. **No F17 dependency.**
 
 ### Objective and non-goals

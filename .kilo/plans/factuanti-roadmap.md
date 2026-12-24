@@ -95,7 +95,7 @@ remote Moon, or true separate dimension.
 | 6 — Game content | **IN PROGRESS** | Native placement, unified registry, fueled generator, full craft set, F10 rule engine landed; enforcement + real-path proofs remain |
 | 6b — Deposits and purification | **IN PROGRESS** | Ore rules, purity, raw drops, drills, purification, gangue, conservative digging landed; shared-counter/CAS + UI remain |
 | 6c — Multiblocks and rocket | **TO DO** | Rocket items/recipes exist; no multiblock, reactor, launch pad, rocket state machine or victory |
-| 7 — Hardening | **PARTIAL** | FFI `catch_unwind` + benchmarks + TickGuard + F08 foundation landed; release unwind, journal writer, scale, soak remain |
+| 7 — Hardening | **PARTIAL** | FFI `catch_unwind` + benchmarks + TickGuard landed; F08 lifecycle + release unwind + journal writer landed (WP1/WP2); scale, soak and the crash-point suite remain |
 | Approved F01–F25 pack | **IN PROGRESS** | See §4 feature register; no feature has completed full real-adapter + stock-client acceptance |
 
 ### 3.2 Test evidence
@@ -118,46 +118,24 @@ remote Moon, or true separate dimension.
 
 ### 3.3 Landed — do not redo
 
-Six Factuanti commits; the working tree is clean as of WP0 (2026-12-24) — the former uncommitted WIP
-stack is committed in `2f56697cc`. Landed and test-covered:
+Seven Factuanti commits (latest: `03609a559`, 2026-12-24). Landed and test-covered — the details
+live in the git history and the §4 register; do not re-implement or re-litigate:
 
-- **F01 core** native placement (`src/factuanti/placement.cpp`) **and** the F01 step-6 reginfo
-  dispatch (`factory_node_registration_info` is the single `Server::onMapEditEvent` classification
-  authority; C++ group/substring branches and the `find("miner")` pre-filter are gone).
-- **F03 core** unified item registry (node-backed items from node defs, disjoint registration) +
-  unknown-id `MAX_STACK_SIZE` fallback removed (6b.3): `stack_limit()` returns the registry ceiling
-  or 0 (reject).
-- **F05** fueled coal generator (fuel-driven dynamic power node; unfueled = zero EU, no milestone).
-- **F06** full 24-craft player set via `CraftDefManager` (multi-input `CraftDefPod` ABI) —
-  registered, **not** unlock-gated.
-- **F04 step 1a** RAII `TickGuard` (resets `tick_in_progress` on worker panic).
-- **F10** progression rule engine (`content/progression.rs`: ceiling table M0–M6, U1/U2/U3, inert
-  M5/M6 sinks) + node `unlock_tier` mapping (23 placeable nodes) + read-only tech-tree view +
-  `/factuanti_tech` via the F02 command transport — all staged `#[allow(dead_code)]`,
-  **enforcement not done**.
-- **F07 steps 1–3** deposit rules in Rust `content/ores.rs` (8 definitions, deterministic purity
-  hash, raw-item mapping, conservative 1-unit manual-dig planner with full-inventory refusal), drill
-  discovery by base resource id, clear-drill-on-exhaustion.
-- **F08 foundation** (~2,900 lines, `sim/persistence.rs` + `sim/persistence/*`): bounded LE codecs,
-  §4.2 record framing + chain, §4.3 snapshot payload + section directory, journal anchor, §4.6
-  prepared/committed payloads, §4.4 canonical native-store images, §4.5 durable-hash manifest,
-  machines/belts-logistics/power/fluid/progression section codecs, snapshot atomic replacement
-  (temp → fsync → `.bak` rotation → rename → dir fsync, 32 MiB cap).
-
-**Landed 2026-12-24 (WP1) — F08 core + adapter + wiring:** journal writer/scanner/compaction
-(`sim/persistence/journal_file.rs`), snapshot record codec (`snapshot_file.rs`), Rust-delta and
-operation-results codecs (`rust_delta.rs`, `operation_results.rs`), journal store images
-(`native_store.rs`), the §6.1 recovery decision engine (`recovery.rs`, every table row tested),
-the versioned migration chain with synthetic v1→v2 vectors (`migrate.rs`), the
-`PersistenceManager` (retention ≤ 80 MiB accounting, read-only mode, 60 s / 8 MiB checkpoint,
-compaction) (`manager.rs`), `FactorySim` capture/restore wiring + the durable `next_intent_id`,
-the guarded FFI surface (`factory_persistence_*`, `factory_batch_prepare/commit_locked`,
-`factory_prepared_apply/verify_store`, `factory_canonical_store_hash`), the C++
-`NativePersistenceAdapter` (`src/factuanti/persistence.cpp/h`: canonical map-block capture,
-field-scoped postimage apply, grouped per-database save via `ServerMap::saveBlock`, readback
-verification) and the Server wiring (startup recovery with `world.mt`-based world-origin evidence,
-checkpoint in the step loop). A live dedicated-server run proved the full lifecycle: fresh start →
-60 s checkpoint → snapshot + compacted journal → restart loads committed state with no quarantine.
+- **F01** native placement + reginfo dispatch (single `onMapEditEvent` classification authority).
+- **F02 steps 1/2/5** v1 stamping at both send sites, node-form submit revalidation (privilege /
+  distance / existence), typed pre-apply inventory veto (`factory_inventory_edit_veto_locked`)
+  with prediction repair.
+- **F03** unified item registry; unknown-id fallback removed (`stack_limit()` = ceiling or 0).
+- **F04 steps 1+4** RAII `TickGuard`, release `panic="unwind"`, worker `catch_unwind`,
+  generation-safe `TickResults.deltas` publication + queue purge on every generation bump.
+- **F05** fueled coal generator. **F06** full 24-craft set (not unlock-gated).
+- **F07 steps 1–3** deposit rules, drill discovery, clear-on-exhaustion.
+- **F10** progression rule engine + `unlock_tier` mapping + tech-tree view (staged; enforcement pending).
+- **F08 core** persistence lifecycle: codecs/framing, journal writer/scanner/compaction, snapshot
+  codec, §6.1 recovery engine, migration chain, `PersistenceManager` (retention/read-only/
+  checkpoint), `FactorySim` capture/restore + durable `next_intent_id`, guarded FFI batch
+  surface, C++ `NativePersistenceAdapter` + Server wiring; live-server fresh→checkpoint→restart
+  proof recorded (§3.2).
 
 **Not landed (F08 remainder):** native deposit initialization semantics inside batches (F07
 integration: first-use inspection/extraction atomic postimages), the player-store batch path, the
@@ -171,6 +149,7 @@ replacement of the legacy `applyCycleComplete` delta path (F04 — WP2), and the
 ```text
 src/factuanti/                       (thin engine adapters)
 ├── factory_bridge.cpp/h             ├── node_registration.cpp/h
+├── factory_persistence.h            ├── persistence.cpp/h
 ├── ore_registration.cpp/h           ├── formspec_bridge.cpp/h
 ├── machine_inventory.cpp/h          ├── craft_registration.cpp/h
 └── placement.cpp/h
@@ -179,10 +158,12 @@ factory_rust/src/
 ├── ffi.rs  nodes.rs  types.rs  command.rs  lib.rs
 ├── content/{node_defs,items,recipes,crafts,progression,ores,mod}.rs
 ├── sim/{mod,machine,recipe,belt,power,fluid,logistics,delta,tests}.rs
-├── sim/persistence.rs + sim/persistence/{journal,manifest,native_store,
-│        platform_fs,sections,snapshot,snapshot_payload}.rs
+├── sim/persistence.rs + sim/persistence/{journal,journal_file,manifest,manager,
+│        migrate,native_store,operation_results,platform_fs,recovery,rust_delta,
+│        sections,snapshot,snapshot_file,snapshot_payload}.rs
 └── ui/{formspec,mod}.rs
 
+src/test/{test_factuanti.cpp,test_factuanti_e2e.cpp}
 games/factuanti/{game.conf (mg_name = flat), textures/}
 ```
 
@@ -231,13 +212,6 @@ Priority: **P0** correctness/security/survival blocker; **P1** approved gameplay
 Rank = order to attack. **LAUNCHABLE NOW** = entry satisfied by §3.3. Each WP lists remaining scope
 only; the linked guide owns exact steps, tests and done criteria.
 
-### WP0 — Stabilize the tree (prerequisite, small) — DONE 2026-12-24
-Both suites re-run green with current numbers recorded in §3.2: Rust 193/193 + clean
-build/fmt/clippy; C++ `factuantiserver` built (Release) and `[factuanti]` executed for the first
-time — 36/36 cases including the 3 previously unexecuted ones; full engine suite 50/51 passed with
-1 pre-existing engine skip. The WIP stack was already committed (`2f56697cc`); tree clean, no
-further commit decision needed. **Exit met.**
-
 ### WP1 — F08 persistence completion (P0, the big one) — CORE LANDED 2026-12-24
 **Landed (this WP):** statistics + `next_intent_id` section codecs; append-only journal writer
 (16 MiB cap, chain, fsync, tail rules); `factory_batch_prepare/commit_locked` +
@@ -265,7 +239,7 @@ collection in `AsyncRunStep` + replacement of the legacy `applyCycleComplete`/`a
 paths (needs the F09 harness proof); commit-time native CAS revalidation against live engine
 revisions; F02 session forms (owner/kind/nonce), accepted-submit batch integration and the
 obsolete-path deletion; generic chest metadata (F04 step 10); poisoned-lock/invalid-handle/
-deliberate-panic FFI tests (partial: fail-closed veto cases). **Entry:** WP0+WIP1 substrate.
+deliberate-panic FFI tests (partial: fail-closed veto cases). **Entry:** satisfied (WP0 done; WP1 substrate landed).
 **Exit:** 11a F04 §9 + F02 §9.
 
 ### WP3 — F09 Tier-1 e2e harness (P0, proves everything above) — SKELETON LANDED 2026-12-24
@@ -330,23 +304,27 @@ matches, stock clients play throughout). **Exit:** §8.2 wave-5 + final pack acc
 ### Dependency graph
 
 ```text
-WP0 (stabilize)
-  ├─► WP1 (F08 persistence)  ─┐
-  ├─► WP2 (F04 batch/CAS + F02 veto) ─┤  (WP1+WP2 share the drained-batch / factory_batch_* substrate)
-  └─► WP3 (F09 Tier-1 skeleton) ──────┘
+WP0 (stabilize) — DONE
+  ├─► WP1 (F08 persistence) — CORE LANDED; remainder: deposit-init semantics in
+  │     batches, player-store path, legacy importer, crash-point tests, I/O targets ─┐
+  ├─► WP2 (F04 batch/CAS + F02) — steps 1+4 and F02 1/2/5 LANDED; remainder:       ─┤ (WP1+WP2
+  │     SimWriteTransaction, drained-batch live path, commit-time CAS, session forms)─┤ share the
+  └─► WP3 (F09 Tier-1) — SKELETON LANDED; remainder: unexecuted rows, Tier 2/3 ──────┘ substrate)
                  │
-        WP1+WP2 ─┴─► WP4 (F07 full deposits)
-                 ├─► WP5 (F10 enforcement + F11 wave-1)
-                 └───────────────┴─► WP6 (survival vertical slice)
-                                            │
-                              WP6 ─► WP7 (wave 2: F15,F20–F23,F25)
-                              WP7 ─► WP8 (wave 3: F12–F14,F16,F17,F24)
-                              WP8 ─► WP9 (wave 4: F18,F19 = phase 6c)
-                              WP9 ─► WP10 (wave 5: scale + soak + release)
+        WP1+WP2 remainders ─┬─► WP4 (F07 full deposits)
+                 │          ├─► WP5 (F10 enforcement + F11 wave-1)
+                 │          └───────────────┴─► WP6 (survival vertical slice)
+                 │                                     │
+                 │                       WP6 ─► WP7 (wave 2: F15, F20–F23, F25)
+                 │                       WP7 ─► WP8 (wave 3: F12–F14, F16, F17, F24)
+                 │                       WP8 ─► WP9 (wave 4: F18, F19 = phase 6c)
+                 │                       WP9 ─► WP10 (wave 5: scale + soak + release)
 ```
 
-**LAUNCHABLE NOW:** WP0, WP1, WP2, WP3-skeleton. **Recommended first large dev task:** WP0 →
-WP1+WP2 (coordinated) → WP3 skeleton, i.e. the Wave 0/1 correctness-and-persistence foundation.
+**NEXT IN ORDER:** WP1+WP2 remainders (coordinated — they share the drained-batch
+`factory_batch_*` substrate and the lock discipline) → WP3 completion (the unexecuted Tier-1
+rows need the WP1/WP2 remainders plus fault injection) → WP4/WP5 → WP6 → WP7. WP6/WP7 cannot
+produce acceptance evidence before the F09 harness runs the real paths.
 
 ---
 
@@ -649,7 +627,7 @@ modification or second authorization database.
 | Area | Current reality |
 |---|---|
 | Node classification | Rust exact-name `NodeRegistry` covers all 37 current nodes; consumed by the native placement fallback, `machineTypeFromNodeName` and the `Server::onMapEditEvent` reginfo dispatch. The typed dispatch has landed but the map-event path has no direct unit test — acceptance needs the F09 stock-client harness |
-| Formspec submission | The last shown form name is checked, but distance/privileges are not revalidated and no `formspec_version` tag is emitted. F02 owns the hardening |
+| Formspec submission | The last shown form name is checked, submits revalidate privilege/distance/node existence (F02 step 2) and every emitted form carries the v1 stamp (F02 step 1). Remaining: read-only session forms (owner/kind/nonce) and accepted-submit batch integration |
 | Item IDs | Unified Rust registry derives node-backed items; additive sparse ID-space mapping retained; unknown-id fallback removed. Remaining: every-entry/real-server-path verification and the F04 batch/CAS work |
 | Crafting and tiers | Full craft set registered but **not** unlock-gated. F10 rule engine + `unlock_tier` landed Rust-internally (staged `#[allow(dead_code)]`); enforcement needs F02/F06/F08 wiring + a gating test strategy |
 | Recipes | Cycle FFI is a transitional 4-input/4-output payload. Fluid inputs are not consumed; several recipes remain simplified; stone-aggregate concrete is absent; oil/nuclear chains lack sources or consumers (F11/F18/F20/F21) |
@@ -658,7 +636,7 @@ modification or second authorization database.
 | UI and art | Purity is not displayed; intermediate depletion textures and uranium glow are absent (F16). `factuanti_item_gangue.png` is committed and needs engine/stock-client validation |
 | Inventory capacity | Registry-based `stack_limit()` and count-aware reservation committed with direct Rust tests; full-output edges still lack real C++ bridge/stock-client integration and F08 commit-time revalidation |
 | Renewable energy | Solar uses the day/night cycle and batteries store EU. Wind is fixed at 40 EU/tick; weather/altitude absent (F25). The 100 EU/tick battery cap is per network, not per battery |
-| Persistence and panics | Native inventories and ore metadata persist, but Rust progress, belts and networks are not restored yet (F08 foundation landed, no end-to-end save/restore). Release still uses `panic = "abort"`; worker `catch_unwind`/release-unwind remains (F04/Phase 7) |
+| Persistence and panics | The F08 lifecycle is landed end-to-end (snapshot/journal/recovery/adapter/wiring; live-server proof in §3.2): Rust progress, belts and networks restore on restart. Release uses `panic = "unwind"` with worker `catch_unwind` + RAII (F04 step 1) and generation-safe delta publication (step 4). Remaining: `SimWriteTransaction` guard discipline, the drained-batch live path, commit-time CAS and the crash-point suite |
 
 ---
 

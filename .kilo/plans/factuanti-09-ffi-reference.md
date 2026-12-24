@@ -28,9 +28,9 @@ do not preserve dead ABI for its own sake.
 4. While an FFI path exists, shared structs use `#[repr(C)]` and contain POD data only. Update
    both language mirrors and the `static_assert` checks in `src/test/test_factuanti.cpp` together;
    remove them when the path is replaced.
-5. Many entry points use `catch_unwind`, but release currently uses `panic = "abort"`. Phase 7
-   requires release unwinding and an audited catch at every boundary before relying on these
-   guards in production.
+5. Many entry points use `catch_unwind`; release uses `panic = "unwind"` (F04 step 1) with an
+   audited `catch_unwind` at every FFI boundary and an RAII `TickGuard` + `catch_unwind` inside
+   the worker body. Poisoned locks and invalid handles fail closed with explicit errors.
 
 ## Lifecycle, registration and ticking
 
@@ -244,6 +244,42 @@ transitional boundary); unused slots have item ID and count zero. Fluid requirem
 of this payload; F11 plans a type-safe fluid boundary and F21 the wave-2 fluid-network API. This
 is the current layout and does not change the network protocol.
 
+## Persistence, batch boundary and veto (F08/F04/F02 — landed 2026-12-24)
+
+Rust entry points in `factory_rust/src/ffi.rs`, C++ mirrors in
+`src/factuanti/factory_persistence.h` (PODs) and `src/factuanti/factory_bridge.h` (veto), ABI
+static_asserts in `src/test/test_factuanti.cpp`, adapter in `src/factuanti/persistence.cpp/h`.
+Lock order: the simulation mutex first, the persistence mutex second; the provider/applier
+callbacks run inside the locked scope and must not re-enter the FFI. Out-POD buffers point to
+caller-owned memory; pointers inside raw-store PODs must remain valid until the calling FFI
+function returns (member scratch, not stack).
+
+| Function | Purpose |
+|---|---|
+| `factory_persistence_init(handle, world_path)` | Attach the Rust `PersistenceManager` to a world directory |
+| `factory_persistence_recover(handle, origin, provider, user_data, out)` | Startup recovery: §6.1 decision engine; the Loaded plan is applied to the simulation inside the call |
+| `factory_prepared_apply(handle, store_index, applier, user_data, out_hash)` | Apply one roll-forward store postimage; writes the expected postimage hash for readback |
+| `factory_prepared_verify_store(handle, store_index, provider, user_data, out_match)` | Verify one touched store's live canonical hash against its recorded postimage |
+| `factory_persistence_finish_prepared(handle)` | Truncate the non-durable tail + append the sole committed record + apply the Rust delta |
+| `factory_persistence_save_snapshot(handle, out_id)` | Atomic snapshot write (32 MiB cap, `.bak` rotation) |
+| `factory_persistence_maybe_checkpoint(handle)` | 60 s / 8 MiB checkpoint: snapshot + compacted journal with a fresh anchor |
+| `factory_persistence_status(handle, out)` | Read-only flag, quarantine reason, retention bytes, high-waters |
+| `factory_batch_prepare_locked(handle, ops, count, provider, user_data, out)` | Drained-batch prepare: dry-run, canonical pre/postimages, prepared record, apply plan |
+| `factory_batch_commit_locked(handle, batch_id)` | Sole commit/close: committed record + Rust delta + manifest/high-water advance |
+| `factory_canonical_store_hash(class, map_pod, player_pod, out_hash)` | Canonicalize a raw capture + domain-separated §4.4 hash (readback) |
+| `factory_inventory_edit_veto_locked(handle, pod)` | F02 step 5 typed allow/deny for one NODEMETA list (output writes denied) |
+| `factory_item_id_from_name(name)` | Registry id of an item name (0 unknown) — adapter capture path |
+
+Key PODs: `FactoryBatchOpPod`, `FactoryInvWritePod`, `FactoryStoreRefPod`,
+`FactoryBatchPrepareOutPod`, `FactoryRecoverOutPod`, `FactoryPersistenceStatusPod`,
+`FactoryInventoryVetoPod`, the raw-store PODs (`FactoryRawMapBlockPod`, `FactoryRawPlayerPod`,
+`FactoryRawListPod`, `FactoryRawSlotPod`, `FactoryRawMetaPod`, `FactoryRawNodePod`) and the
+`FactoryStoreProviderFn` / `FactoryStoreApplierFn` callbacks.
+
+Store key conventions (adapter-level): map block store key = 12 bytes (3 × i32 LE block
+coords); per-node nodemeta entries inside a block store use
+`pos(12 bytes LE i32×3) || 0x00 || field-or-list name`.
+
 ## Approved future work — not current API
 
 Do not implement the older per-machine save or direct rocket-submit placeholders from previous
@@ -257,9 +293,10 @@ revisions. The approved designs are:
 
 F10's progression rule engine (tier ceilings, rules U1/U2/U3/M1, the inert M5/M6 sinks and the
 `FactorySim` unlock queries) has landed Rust-internally in `content/progression.rs`; it has no
-FFI/C++ mirror yet. The enforcement FFI (command adapter, craft/placement/inventory vetoes,
-persistence) arrives with F02/F06/F08 and will be tabled here only when its Rust entry point,
-C++ mirror, POD assertions and tests land together.
+FFI/C++ mirror yet. The persistence FFI and the F02 inventory-edit veto have landed (tabled
+above); the remaining enforcement FFI (F10 gating vetoes, drained-batch live collection,
+`SimWriteTransaction` discipline) arrives with the WP2/WP5 remainders and will be tabled here
+only when its Rust entry point, C++ mirror, POD assertions and tests land together.
 
 Add each new function to the current-API tables only when its Rust entry point, C++ mirror,
 POD assertions and tests land together.

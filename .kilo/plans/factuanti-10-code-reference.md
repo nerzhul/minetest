@@ -92,14 +92,36 @@ path beside it.
   inventories/miner target), belts + physical logistics in-transit buffers (section 2; logistics
   configuration stays native), power (section 3: per-node battery charge; connectivity and
   production are derived/recomputed), fluid (section 4: fluid type/volume/temperature; node
-  type/capacity/rate are native config) and progression (section 5: completed milestones + counters;
-  the unlock ceiling is derived, never stored). The bounded codec gained `i16` for `BlockPos`.
-  Staged `#![allow(dead_code)]` ahead of the snapshot writer and journal writer that consume it; 70
-  tests cover the SHA-256 vectors, codec bounds, record framing/
-  tamper rejection, the snapshot swap, and the manifest/anchor/store/payload/commit/section
-  round-trips, sorting, domain-separated
-  hashes and
-  rejection.
+  type/capacity/rate are native config), progression (section 5: completed milestones + counters;
+  the unlock ceiling is derived, never stored), statistics (section 6: cumulative production
+  counters — the sole statistics home, empty until F17) and the durable `next_intent_id`
+  (section 7). The bounded codec gained `i16` for `BlockPos`.
+  The codec tests cover the SHA-256 vectors, codec bounds, record framing/tamper rejection, the
+  snapshot swap and the manifest/anchor/store/payload/commit/section round-trips.
+
+  **Landed 2026-12-24 (WP1) — the lifecycle consuming these codecs:**
+  `persistence/journal_file.rs` (append-only journal writer: 16 MiB cap, chained fsynced appends,
+  tail rules, compaction re-chaining; scanner with framing/chain/pairing validation and
+  incomplete/corrupt tail reporting), `persistence/snapshot_file.rs` (full snapshot record
+  build/parse, monotonic snapshot IDs), `persistence/rust_delta.rs` (complete per-section
+  poststate delta), `persistence/operation_results.rs` (canonical operation results),
+  `persistence/native_store.rs` additions (journal `StoreImage` entries + `canonical_store_hash`),
+  `persistence/recovery.rs` (the §6.1 decision engine — `plan_recovery` is a pure function over
+  file images + a live-store probe; every table row tested in `recovery/tests.rs`),
+  `persistence/migrate.rs` (typed migration chain + synthetic v1→v2 vectors) and
+  `persistence/manager.rs` (`PersistenceManager`: recovery execution, snapshot save, batch
+  prepare/commit, 60 s / 8 MiB checkpoint with compaction, 80 MiB retention accounting, read-only
+  mode). `FactorySim` gained `capture_persistence_sections`/`restore_persistence_sections` and the
+  durable `next_intent_id`. The guarded FFI surface (`ffi.rs`: `factory_persistence_*`,
+  `factory_batch_prepare/commit_locked`, `factory_prepared_apply/verify_store`,
+  `factory_canonical_store_hash`, `factory_inventory_edit_veto_locked`,
+  `factory_item_id_from_name`) is mirrored in `src/factuanti/factory_persistence.h` +
+  `factory_bridge.h`; the C++ `NativePersistenceAdapter` (`src/factuanti/persistence.cpp/h`)
+  captures canonical map-block stores, applies field-scoped postimages, performs grouped
+  `ServerMap::saveBlock` saves and verifies readback hashes; `server.cpp` wires startup recovery
+  (`world.mt`-based origin evidence) and the step-loop checkpoint. `src/test/
+  test_factuanti_e2e.cpp` hosts the F09 Tier-1 scenario matrix. The Rust suite stands at 288
+  tests; a live dedicated-server run proved fresh start → 60 s checkpoint → restart-load.
 
 Registration order matters: ore definitions must be installed before
 `NodeDefManager::runNodeResolveCallbacks()` and `EmergeManager::initMapgens()`.
