@@ -375,34 +375,15 @@ fn furnace_emits_cycle_complete_delta() {
 }
 
 #[test]
-fn miner_produces_target_ore() {
-    let mut sim = sim_with_threads();
-    let p = BlockPos { x: 0, y: 0, z: 0 };
-    sim.add_machine(p, MachineType::Miner);
-    power_machine(&mut sim, p);
-    // Phase 6b : la foreuse cible un gisement (variante brute + pureté).
-    assert!(sim.set_miner_target(p, ITEM_IRON_ORE, 1000, 50));
-
-    for _ in 0..(MINER_CYCLE_TICKS * 3) {
-        sim.tick_blocking();
-    }
-
-    // 3 cycles → 3 minerai de la cible
-    let taken = sim.machine_take_output(p, 10);
-    assert_eq!(taken.item_id, ITEM_IRON_ORE);
-    assert_eq!(taken.count, 3);
-    // Le gisement cible se déplète d'autant
-    let machine = sim.machines.get(&p).unwrap();
-    assert_eq!(machine.miner_ore_remaining, 997);
-}
-
-#[test]
 fn miner_without_target_stops() {
     let mut sim = sim_with_threads();
     let p = BlockPos { x: 0, y: 0, z: 0 };
     sim.add_machine(p, MachineType::Miner);
     power_machine(&mut sim, p);
-    // Pas de gisement : la foreuse ne produit rien (NoInput).
+    // Pas de gisement : la foreuse ne produit rien (NoInput). Le hint-only
+    // worker n'avance pas sans cible ; la production native-wins est testée
+    // au niveau batch FFI (miner_extract_batch_native_wins) et la logique
+    // d'extraction par les tests de règle (dry_run_miner_extract).
     for _ in 0..(MINER_CYCLE_TICKS * 2) {
         sim.tick_blocking();
     }
@@ -411,23 +392,9 @@ fn miner_without_target_stops() {
 }
 
 #[test]
-fn miner_depletes_deposit_and_stops() {
-    let mut sim = sim_with_threads();
-    let p = BlockPos { x: 0, y: 0, z: 0 };
-    sim.add_machine(p, MachineType::Miner);
-    power_machine(&mut sim, p);
-    // Gisement de 2 unités : 2 cycles puis arrêt (épuisement).
-    assert!(sim.set_miner_target(p, ITEM_IRON_ORE, 2, 75));
-
-    for _ in 0..(MINER_CYCLE_TICKS * 5) {
-        sim.tick_blocking();
-    }
-
-    let taken = sim.machine_take_output(p, 10);
-    assert_eq!(taken.count, 2, "exactement 2 unités extraites puis arrêt");
-    let machine = sim.machines.get(&p).unwrap();
-    assert_eq!(machine.miner_ore_remaining, 0);
+fn miner_set_target_rejects_non_miner() {
     // set_miner_target refuse les machines qui ne sont pas des miners.
+    let mut sim = sim_with_threads();
     sim.add_machine(bp(5, 0, 0), MachineType::Furnace);
     assert!(!sim.set_miner_target(bp(5, 0, 0), ITEM_IRON_ORE, 10, 50));
 }

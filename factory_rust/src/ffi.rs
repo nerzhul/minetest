@@ -3761,6 +3761,17 @@ mod ffi_persistence_tests {
             RefCell::new(HashMap::new());
     }
 
+    // F07: native node-metadata per block store (the deposit `ore_remaining`
+    // counter and friends). Keyed by block store key; each entry is
+    // (metadata key, metadata value) using the `pos(12)||0x00||field`
+    // convention. The provider serves them so the batch miner path reads the
+    // deposit's native counter through `read_deposit_native`.
+    type StoreMeta = Vec<(Vec<u8>, Vec<u8>)>;
+    thread_local! {
+        static TEST_META: RefCell<HashMap<Vec<u8>, StoreMeta>> =
+            RefCell::new(HashMap::new());
+    }
+
     /// The provider's persistent scratch: the out POD's pointers must remain
     /// valid until the calling FFI function returns (the C++ adapter uses
     /// member scratch; the test stands in with thread-local storage).
@@ -3768,6 +3779,9 @@ mod ffi_persistence_tests {
         names: Vec<Vec<u8>>,
         slot_vecs: Vec<Vec<FactoryRawSlotPod>>,
         lists: Vec<FactoryRawListPod>,
+        meta_keys: Vec<Vec<u8>>,
+        meta_values: Vec<Vec<u8>>,
+        meta_pods: Vec<FactoryRawMetaPod>,
     }
 
     thread_local! {
@@ -3790,9 +3804,16 @@ mod ffi_persistence_tests {
             return 0;
         }
         let key = std::slice::from_raw_parts(key, key_len as usize).to_vec();
-        let Some(lists_data) = TEST_STORES.with(|s| s.borrow().get(&key).cloned()) else {
+        let lists_data = TEST_STORES
+            .with(|s| s.borrow().get(&key).cloned())
+            .unwrap_or_default();
+        let meta_data = TEST_META
+            .with(|s| s.borrow().get(&key).cloned())
+            .unwrap_or_default();
+        if lists_data.is_empty() && meta_data.is_empty() {
+            // Unknown block: unreadable (fail closed).
             return 0;
-        };
+        }
         TEST_PROVIDER_SCRATCH.with(|cell| {
             let mut scratch = ProviderScratch {
                 names: lists_data.iter().map(|(n, _)| n.clone()).collect(),
@@ -3811,6 +3832,9 @@ mod ffi_persistence_tests {
                     })
                     .collect(),
                 lists: Vec::new(),
+                meta_keys: meta_data.iter().map(|(k, _)| k.clone()).collect(),
+                meta_values: meta_data.iter().map(|(_, v)| v.clone()).collect(),
+                meta_pods: Vec::new(),
             };
             scratch.lists = lists_data
                 .iter()
@@ -3823,11 +3847,24 @@ mod ffi_persistence_tests {
                     slots: scratch.slot_vecs[i].as_ptr(),
                 })
                 .collect();
+            // F07: serve the deposit node-metadata so the batch miner path can
+            // read the native `ore_remaining` counter through the provider.
+            scratch.meta_pods = scratch
+                .meta_keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| FactoryRawMetaPod {
+                    key: k.as_ptr(),
+                    key_len: k.len() as u32,
+                    value: scratch.meta_values[i].as_ptr(),
+                    value_len: scratch.meta_values[i].len() as u32,
+                })
+                .collect();
             let pod = FactoryRawMapBlockPod {
                 nodes: std::ptr::null(),
                 node_count: 0,
-                metadata: std::ptr::null(),
-                metadata_count: 0,
+                metadata: scratch.meta_pods.as_ptr(),
+                metadata_count: scratch.meta_pods.len() as u32,
                 lists: scratch.lists.as_ptr(),
                 list_count: scratch.lists.len() as u32,
             };
@@ -4012,6 +4049,127 @@ mod ffi_persistence_tests {
         unsafe {
             factory_destroy(handle);
             factory_destroy(handle2);
+        }
+    }
+
+    /// F07: a drill extraction runs through the drained batch. The batch reads
+    /// the NATIVE deposit counter through the provider (never the worker's
+    /// derived mirror), runs the extraction rule, and emits the drill output
+    /// write plus the deposit `ore_remaining` metadata write — native-wins. The
+    /// worker is hint-only; this is the authoritative mutation path.
+    #[test]
+    fn miner_extract_batch_native_wins() {
+        let world = TempWorld::new("miner");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        // A drill at `mpos` over a deposit at `mpos - Y` (a different block:
+        // y=64 -> block y=4, y=63 -> block y=3), proving the cross-block read.
+        let mpos = BlockPos { x: 5, y: 64, z: 7 };
+        let dpos = BlockPos { x: 5, y: 63, z: 7 };
+        assert!(unsafe { factory_add_machine(handle, mpos.x, mpos.y, mpos.z, 0) });
+        // Target raw item 10; the worker mirror says 100 (a derived hint only).
+        assert!(unsafe { factory_set_miner_target(handle, mpos.x, mpos.y, mpos.z, 10, 100, 50) });
+
+        // Seed the deposit block's NATIVE metadata (the storage of record) and
+        // the drill block's output list.
+        TEST_META.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(dpos),
+                vec![
+                    (
+                        block_store_list_name(dpos, "ore_type"),
+                        b"factuanti:ore_iron".to_vec(),
+                    ),
+                    (block_store_list_name(dpos, "ore_purity"), b"50".to_vec()),
+                    (block_store_list_name(dpos, "ore_max"), b"1000".to_vec()),
+                    (
+                        block_store_list_name(dpos, "ore_remaining"),
+                        b"100".to_vec(),
+                    ),
+                ],
+            );
+        });
+        TEST_STORES.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(mpos),
+                vec![(block_store_list_name(mpos, "output"), vec![])],
+            );
+        });
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [FactoryBatchOpPod {
+            kind: OP_KIND_MINER_EXTRACT,
+            x: mpos.x,
+            y: mpos.y,
+            z: mpos.z,
+            _pad: 0,
+        }];
+        let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
+        let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 64,
+            meta_writes: meta_buf.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the extraction applies");
+
+        // The drill output write carries the raw target item.
+        let writes = &writes_buf[..prep.write_count as usize];
+        assert!(
+            writes.iter().any(|w| w.item_id == 10 && w.count == 1),
+            "the drill output gains the raw item"
+        );
+
+        // The deposit counter metadata write decrements the NATIVE 100 -> 99.
+        let meta = &meta_buf[..prep.meta_write_count as usize];
+        assert_eq!(meta.len(), 1, "one deposit counter write");
+        let key_end = meta[0].key.iter().position(|&b| b == 0).unwrap_or(16);
+        assert_eq!(
+            std::str::from_utf8(&meta[0].key[..key_end]).unwrap(),
+            "ore_remaining"
+        );
+        let val = std::str::from_utf8(&meta[0].value[..meta[0].value_len as usize]).unwrap();
+        assert_eq!(val, "99", "the native counter decrements by the yield");
+
+        // Commit (sole close path), then the drill's Rust output reflects it.
+        let batch_id = prep.batch_id;
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, batch_id) },
+            PERSIST_STATUS_OK
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        let stack = unsafe { factory_machine_take_output(handle, mpos.x, mpos.y, mpos.z, 10) };
+        assert_eq!(stack.item_id, 10);
+        assert_eq!(stack.count, 1);
+        unsafe {
+            factory_destroy(handle);
         }
     }
 
