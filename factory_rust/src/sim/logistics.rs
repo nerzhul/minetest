@@ -20,7 +20,6 @@ use super::belt::{insert_into_machine_input, Belt};
 use super::delta::{BeltItem, SimDelta};
 use super::machine::Machine;
 use super::{BeltDirection, BlockPos};
-use crossbeam::queue::SegQueue;
 use std::collections::HashMap;
 
 /// Logistics node type.
@@ -326,6 +325,11 @@ impl LogisticsManager {
         self.nodes.remove(&pos)
     }
 
+    /// Iterate all logistics nodes (F08 section 2 capture).
+    pub fn nodes(&self) -> impl Iterator<Item = &LogisticsNode> {
+        self.nodes.values()
+    }
+
     pub fn get_node(&self, pos: BlockPos) -> Option<&LogisticsNode> {
         self.nodes.get(&pos)
     }
@@ -355,7 +359,7 @@ pub fn tick_logistics(
     logistics: &mut HashMap<BlockPos, LogisticsNode>,
     belts: &mut HashMap<BlockPos, Belt>,
     machines: &mut HashMap<BlockPos, Machine>,
-    delta_queue: &SegQueue<SimDelta>,
+    deltas: &mut Vec<SimDelta>,
 ) {
     // Deterministic order (sorted positions) — reproducible transfers.
     let mut positions: Vec<BlockPos> = logistics.keys().copied().collect();
@@ -380,7 +384,7 @@ pub fn tick_logistics(
             source_pos,
             item,
             preferred_idx,
-            delta_queue,
+            deltas,
         );
     }
 }
@@ -396,7 +400,7 @@ fn resolve_logistics_transfer(
     source_pos: BlockPos,
     item: BeltItem,
     preferred_idx: u8,
-    delta_queue: &SegQueue<SimDelta>,
+    deltas: &mut Vec<SimDelta>,
 ) {
     // Node data copied first (sequential borrows).
     let Some(node) = logistics.get(&source_pos) else {
@@ -475,7 +479,7 @@ fn resolve_logistics_transfer(
                 insert_into_machine_input(target_machine, item.item_id, item.count)
             };
             if let Some(slot) = slot {
-                delta_queue.push(SimDelta::inventory_put(
+                deltas.push(SimDelta::inventory_put(
                     target,
                     item.item_id,
                     item.count,
@@ -489,7 +493,7 @@ fn resolve_logistics_transfer(
 
         // Target: chest / other node with an inventory -> generic delta
         // (sink — the C++ applies it to the node metadata).
-        delta_queue.push(SimDelta::inventory_put(
+        deltas.push(SimDelta::inventory_put(
             target,
             item.item_id,
             item.count,

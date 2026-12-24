@@ -16,7 +16,7 @@ use crate::sim::{BlockPos, FactorySim, ItemStack, MachineType};
 use std::os::raw::c_char;
 use std::os::raw::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 /// Opaque handle to the simulation instance.
@@ -24,9 +24,50 @@ use std::time::Instant;
 pub struct FactoryHandle {
     magic: u32,
     sim: Mutex<FactorySim>,
+    /// F08 persistence state (manager + pending batches). LOCK ORDER: always
+    /// locked AFTER the sim lock and never before — one order across the whole
+    /// FFI surface. The rayon worker never touches either mutex (it works on
+    /// clones + Arc queues).
+    persistence: Mutex<Option<PersistenceState>>,
 }
 
 const FACTORY_MAGIC: u32 = 0xFACC_7709;
+
+/// The F08 persistence state attached to a handle: the world manager plus the
+/// single pending prepared batch (at most one, §4.2).
+struct PersistenceState {
+    manager: PersistenceManager,
+    /// The pending prepared batch awaiting `factory_batch_commit_locked`.
+    pending: Option<PendingBatch>,
+    /// The unresolved prepared batch handed to the caller by recovery
+    /// (plan 2), completed by `factory_persistence_finish_prepared`.
+    recovery_pending: Option<RecoveryPending>,
+}
+
+/// The data of one prepared batch, stashed between prepare and commit (§4.6:
+/// the commit references the exact prepared record, delta hash and
+/// high-water).
+struct PendingBatch {
+    batch_id: u64,
+    generation: u64,
+    base_snapshot_id: u64,
+    next_intent_id: u64,
+    prepared_record_sha256: [u8; 32],
+    /// The canonical Rust delta bytes (replayed into the sim at commit).
+    rust_delta: Vec<u8>,
+    /// The poststate native manifest advanced by the batch (§4.6).
+    poststate_manifest: DurableHashManifest,
+}
+
+/// The recovery-resolved prepared batch awaiting `finish_prepared`.
+struct RecoveryPending {
+    journal_valid_bytes: u64,
+    resolution: PreparedResolution,
+    /// Every touched store with its recorded postimage hash (§6.1
+    /// verification): `factory_prepared_verify_store` checks each live store
+    /// against it before the sole commit append.
+    verification_stores: Vec<StoreImage>,
+}
 
 /// Locked access to the handle, or None if null/poison/invalid magic.
 ///
@@ -57,6 +98,7 @@ pub extern "C" fn factory_init() -> *mut FactoryHandle {
         let handle = Box::new(FactoryHandle {
             magic: FACTORY_MAGIC,
             sim: Mutex::new(FactorySim::new(num_threads)),
+            persistence: Mutex::new(None),
         });
         Box::into_raw(handle)
     }))
@@ -869,6 +911,25 @@ pub extern "C" fn factory_item_name(item_id: u16) -> *const c_char {
 #[no_mangle]
 pub extern "C" fn factory_item_count() -> u32 {
     content::item_registry().len() as u32
+}
+
+/// Registry id of the item `name` (0 when unknown). The adapter capture path
+/// maps engine stack names back to registry ids for the canonical store.
+///
+/// # Safety
+/// `name` must be a valid NUL-terminated C string (or null).
+#[no_mangle]
+pub unsafe extern "C" fn factory_item_id_from_name(name: *const c_char) -> u16 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if name.is_null() {
+            return 0u16;
+        }
+        let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name) }.to_str() else {
+            return 0u16;
+        };
+        content::item_registry().name_to_id(name)
+    }))
+    .unwrap_or(0)
 }
 
 /// Size of the item ID space (highest id + 1). C++ iterates 0..this to
@@ -1826,4 +1887,1874 @@ pub unsafe extern "C" fn factory_is_ore_node_name(name: *const c_char) -> bool {
         return false;
     };
     content::ores::is_ore_node_name(name)
+}
+
+// === F08 persistence FFI (guarded boundaries, guide 11a §0.3 / F08 §5) =====
+//
+// The persistence lifecycle and the drained-batch substrate. Every entry
+// point is guarded (magic check + `catch_unwind`) and locks the sim mutex
+// FIRST and the persistence mutex second (one documented lock order; the
+// C++ callbacks run inside the scope and must never re-enter the FFI).
+//
+// Store key conventions (adapter-level, documented in factory_persistence.h):
+// - map block store key: 12 bytes = 3 × i32 LE block coordinates;
+// - per-node nodemeta entries inside a block store use the list/metadata key
+//   convention `pos(12 bytes LE i32×3) || 0x00 || field-or-list name`.
+
+use crate::sim::persistence::journal::{CommitPayload, PreparedPayload};
+use crate::sim::persistence::manager::{PersistenceManager, RecoveryStatus};
+use crate::sim::persistence::manifest::DurableHashManifest;
+use crate::sim::persistence::native_store::{
+    canonical_store_hash, InventoryList, InventorySlot, ItemMetadata, MapBlockStore, MapNode,
+    PlayerList, PlayerStore, StoreImage, StoreImageList, STORE_VERSION,
+};
+use crate::sim::persistence::operation_results::{
+    OperationResult, OperationResults, OP_KIND_CYCLE_COMPLETE, OP_STATUS_APPLIED,
+};
+use crate::sim::persistence::recovery::{poststate_manifest, PreparedResolution, WorldOrigin};
+use crate::sim::persistence::rust_delta::{DeltaSection, RustDelta};
+use crate::sim::persistence::sections::{MachineRecord, MachinesSection, MACHINES_SECTION_VERSION};
+use crate::sim::persistence::snapshot_payload::{SectionData, SECTION_MACHINE_PROGRESS};
+use crate::sim::persistence::PersistenceError;
+use crate::types::{
+    FactoryBatchOpPod, FactoryBatchPrepareOutPod, FactoryInvWritePod, FactoryInventoryVetoPod,
+    FactoryPersistenceStatusPod, FactoryRawListPod, FactoryRawMapBlockPod, FactoryRawMetaPod,
+    FactoryRawNodePod, FactoryRawPlayerPod, FactoryRawSlotPod, FactoryRecoverOutPod,
+    FactoryStoreApplierFn, FactoryStoreProviderFn, FactoryStoreRefPod,
+};
+
+/// Prepare-result statuses (FactoryBatchPrepareOutPod.status).
+const PREP_STATUS_OK: u32 = 0;
+const PREP_STATUS_REFUSED: u32 = 1;
+const PREP_STATUS_READ_ONLY: u32 = 2;
+const PREP_STATUS_CAP: u32 = 3;
+const PREP_STATUS_INVALID: u32 = 4;
+const PREP_STATUS_NOT_INITIALIZED: u32 = 5;
+const PREP_STATUS_INTERNAL: u32 = 6;
+
+/// General FFI statuses (recover/finish/save/checkpoint/status calls).
+const PERSIST_STATUS_OK: u32 = 0;
+const PERSIST_STATUS_INVALID: u32 = 1;
+const PERSIST_STATUS_INTERNAL: u32 = 2;
+const PERSIST_STATUS_READ_ONLY: u32 = 3;
+const PERSIST_STATUS_CAP: u32 = 4;
+const PERSIST_STATUS_NOT_INITIALIZED: u32 = 5;
+
+/// The dual lock guard pair: the sim mutex FIRST, the persistence mutex
+/// second (one documented lock order across the whole FFI surface).
+type DualGuards<'a> = (
+    MutexGuard<'a, FactorySim>,
+    MutexGuard<'a, Option<PersistenceState>>,
+);
+
+/// Lock the sim AND persistence state in the documented order (sim first).
+/// Returns `None` on null/invalid/poison.
+///
+/// # Safety
+/// `handle` must come from `factory_init` (or null).
+unsafe fn dual_lock(handle: *mut FactoryHandle) -> Option<DualGuards<'static>> {
+    if handle.is_null() {
+        return None;
+    }
+    let h = &*handle;
+    if h.magic != FACTORY_MAGIC {
+        return None;
+    }
+    // The guards' lifetime is tied to the handle pointer; transmuting the
+    // anonymous lifetime is safe because the handle outlives the call (the
+    // C++ owns it) and no other code can drop it mid-scope (factory_destroy
+    // requires quiescence, guide F04 §7).
+    let sim = h.sim.lock().ok()?;
+    let persistence = h.persistence.lock().ok()?;
+    Some(unsafe {
+        (
+            std::mem::transmute::<MutexGuard<'_, FactorySim>, MutexGuard<'static, FactorySim>>(sim),
+            std::mem::transmute::<
+                MutexGuard<'_, Option<PersistenceState>>,
+                MutexGuard<'static, Option<PersistenceState>>,
+            >(persistence),
+        )
+    })
+}
+
+/// Canonicalize a raw C++ store capture into the §4.4 canonical form.
+/// Returns `None` when the class is unknown or a pointer/count is invalid.
+///
+/// # Safety
+/// `map_block`/`player` must be valid PODs whose internal pointers are valid
+/// for `count` elements during this call (the C++ owns the buffers).
+unsafe fn canonicalize_raw_store(
+    store_class: u32,
+    map_block: *const FactoryRawMapBlockPod,
+    player: *const FactoryRawPlayerPod,
+) -> Option<Vec<u8>> {
+    const STORE_CLASS_MAP: u32 = 0;
+    const STORE_CLASS_PLAYER: u32 = 1;
+
+    type RawLists = Vec<(Vec<u8>, u32, Vec<InventorySlot>)>;
+    let raw_lists = |pod_lists: *const FactoryRawListPod, list_count: u32| -> Option<RawLists> {
+        if list_count == 0 {
+            return Some(Vec::new());
+        }
+        if pod_lists.is_null() {
+            return None;
+        }
+        let src = std::slice::from_raw_parts(pod_lists, list_count as usize);
+        let mut out = Vec::with_capacity(src.len());
+        for l in src {
+            if l.name.is_null() {
+                return None;
+            }
+            let name = std::slice::from_raw_parts(l.name, l.name_len as usize).to_vec();
+            let mut slots = Vec::new();
+            if l.slot_count > 0 {
+                if l.slots.is_null() {
+                    return None;
+                }
+                let slot_src = std::slice::from_raw_parts(l.slots, l.slot_count as usize);
+                for s in slot_src {
+                    slots.push(InventorySlot {
+                        slot_index: s.slot_index,
+                        item_id: s.item_id,
+                        count: s.count,
+                        item_metadata: ItemMetadata::default(),
+                    });
+                }
+            }
+            out.push((name, l.list_size, slots));
+        }
+        Some(out)
+    };
+
+    if store_class == STORE_CLASS_MAP {
+        if map_block.is_null() {
+            return None;
+        }
+        let pod = &*map_block;
+        let mut nodes = Vec::new();
+        if pod.node_count > 0 {
+            if pod.nodes.is_null() {
+                return None;
+            }
+            let src = std::slice::from_raw_parts(pod.nodes, pod.node_count as usize);
+            for n in src {
+                nodes.push(MapNode {
+                    content_id: n.content_id,
+                    param1: n.param1,
+                    param2: n.param2,
+                });
+            }
+        }
+        let mut metadata = Vec::new();
+        if pod.metadata_count > 0 {
+            if pod.metadata.is_null() {
+                return None;
+            }
+            let src = std::slice::from_raw_parts(pod.metadata, pod.metadata_count as usize);
+            for m in src {
+                if m.key.is_null() || m.value.is_null() {
+                    return None;
+                }
+                metadata.push((
+                    std::slice::from_raw_parts(m.key, m.key_len as usize).to_vec(),
+                    std::slice::from_raw_parts(m.value, m.value_len as usize).to_vec(),
+                ));
+            }
+        }
+        let lists = raw_lists(pod.lists, pod.list_count)?;
+        let inventory_lists = lists
+            .into_iter()
+            .map(|(name, _size, slots)| InventoryList { name, slots })
+            .collect();
+        let store = MapBlockStore {
+            version: STORE_VERSION,
+            nodes,
+            metadata,
+            inventory_lists,
+        };
+        store.canonical_bytes().ok()
+    } else if store_class == STORE_CLASS_PLAYER {
+        if player.is_null() {
+            return None;
+        }
+        let pod = &*player;
+        let lists = raw_lists(pod.lists, pod.list_count)?;
+        let touched_lists = lists
+            .into_iter()
+            .map(|(name, list_size, slots)| PlayerList {
+                name,
+                list_size,
+                touched_slots: slots,
+            })
+            .collect();
+        let store = PlayerStore {
+            version: STORE_VERSION,
+            touched_lists,
+        };
+        store.canonical_bytes().ok()
+    } else {
+        None
+    }
+}
+
+/// Build the live native-store probe from the C++ provider callback. A null
+/// provider makes every store unreadable (fail-closed probing).
+unsafe fn make_probe(
+    provider: Option<FactoryStoreProviderFn>,
+    provider_user_data: *mut c_void,
+) -> impl Fn(u32, &[u8]) -> Option<Vec<u8>> {
+    move |class: u32, key: &[u8]| -> Option<Vec<u8>> {
+        let provider = provider?;
+        let mut map_out = FactoryRawMapBlockPod {
+            nodes: std::ptr::null(),
+            node_count: 0,
+            metadata: std::ptr::null(),
+            metadata_count: 0,
+            lists: std::ptr::null(),
+            list_count: 0,
+        };
+        let mut player_out = FactoryRawPlayerPod {
+            lists: std::ptr::null(),
+            list_count: 0,
+        };
+        let ok = provider(
+            class,
+            key.as_ptr(),
+            key.len() as u32,
+            &mut map_out,
+            &mut player_out,
+            provider_user_data,
+        );
+        if ok == 0 {
+            return None;
+        }
+        canonicalize_raw_store(class, &map_out, &player_out)
+    }
+}
+
+/// The canonical list name for a nodemeta inventory list inside a block
+/// store: `pos(12 bytes LE i32×3) || 0x00 || list name` (the adapter's
+/// documented convention; one block store carries every node's lists).
+/// The position fields are widened to i32 so the key is exactly 12 bytes —
+/// the C++ adapter writes the same convention.
+fn block_store_list_name(pos: BlockPos, list: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(13 + list.len());
+    key.extend_from_slice(&i32::from(pos.x).to_le_bytes());
+    key.extend_from_slice(&i32::from(pos.y).to_le_bytes());
+    key.extend_from_slice(&i32::from(pos.z).to_le_bytes());
+    key.push(0x00);
+    key.extend_from_slice(list.as_bytes());
+    key
+}
+
+/// The map block store key for a position: 12 bytes = 3 × i32 LE block
+/// coordinates (floor division by 16, negative-safe). The block coordinates
+/// are i32 (a block index range exceeds i16 after widening the node
+/// positions), matching the C++ adapter's `blockToKey`.
+fn block_store_key(pos: BlockPos) -> Vec<u8> {
+    let bx = i32::from(pos.x).div_euclid(16);
+    let by = i32::from(pos.y).div_euclid(16);
+    let bz = i32::from(pos.z).div_euclid(16);
+    let mut key = Vec::with_capacity(12);
+    key.extend_from_slice(&bx.to_le_bytes());
+    key.extend_from_slice(&by.to_le_bytes());
+    key.extend_from_slice(&bz.to_le_bytes());
+    key
+}
+
+/// Attach a persistence manager to a world path (F08 §5 step 1). Call once
+/// per handle before any persistence/batch operation.
+///
+/// # Safety
+/// `handle` from `factory_init`; `world_path` a valid NUL-terminated UTF-8
+/// path. The callback-free call cannot re-enter the FFI.
+#[no_mangle]
+pub unsafe extern "C" fn factory_persistence_init(
+    handle: *mut FactoryHandle,
+    world_path: *const c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || world_path.is_null() {
+            return false;
+        }
+        let Ok(path) = std::ffi::CStr::from_ptr(world_path).to_str() else {
+            return false;
+        };
+        let Some((_sim, mut persistence)) = dual_lock(handle) else {
+            return false;
+        };
+        let mut slot = persistence.take().unwrap_or_else(|| PersistenceState {
+            manager: PersistenceManager::new(std::path::PathBuf::new()),
+            pending: None,
+            recovery_pending: None,
+        });
+        slot.manager = PersistenceManager::new(std::path::PathBuf::from(path));
+        slot.pending = None;
+        slot.recovery_pending = None;
+        *persistence = Some(slot);
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Startup recovery (F08 §5 step 8 / §6.1): run the decision engine BEFORE
+/// any new mutation. `origin`: 0 = proven-new world, 1 = existing/unknown.
+/// `provider`: the C++ live-store probe (null = every store unreadable).
+///
+/// The Loaded plan is applied to the simulation inside this call (snapshot
+/// sections + committed deltas); the Prepared plan is completed through
+/// `factory_prepared_apply` + `factory_persistence_finish_prepared`.
+///
+/// Returns: 0 ok, 1 invalid args, 2 internal, 3 read-only, 4 cap,
+/// 5 not initialized.
+///
+/// # Safety
+/// `handle`/`out` valid; the provider callback runs inside the locked scope
+/// and must not re-enter the FFI.
+#[no_mangle]
+pub unsafe extern "C" fn factory_persistence_recover(
+    handle: *mut FactoryHandle,
+    origin: u32,
+    provider: Option<FactoryStoreProviderFn>,
+    provider_user_data: *mut c_void,
+    out: *mut FactoryRecoverOutPod,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out.is_null() {
+            return PERSIST_STATUS_INVALID;
+        }
+        let world_origin = match origin {
+            0 => WorldOrigin::ProvenNew,
+            1 => WorldOrigin::Existing,
+            _ => return PERSIST_STATUS_INVALID,
+        };
+        let Some((mut sim, mut persistence)) = dual_lock(handle) else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let Some(slot) = persistence.as_mut() else {
+            return PERSIST_STATUS_NOT_INITIALIZED;
+        };
+        let probe = make_probe(provider, provider_user_data);
+        match slot.manager.recover(world_origin, &probe) {
+            Ok(outcome) => {
+                let out_pod = &mut *out;
+                std::ptr::write_bytes(
+                    (out_pod as *mut FactoryRecoverOutPod).cast::<u8>(),
+                    0,
+                    std::mem::size_of::<FactoryRecoverOutPod>(),
+                );
+                match outcome.status {
+                    RecoveryStatus::Fresh => {
+                        out_pod.plan = 0;
+                    }
+                    RecoveryStatus::Loaded {
+                        snapshot,
+                        deltas,
+                        next_intent_id,
+                        committed_through_batch,
+                    } => {
+                        // Apply the loaded state: snapshot sections first,
+                        // then the committed deltas in batch order (complete
+                        // poststates — application is an idempotent
+                        // overwrite, never a duplication).
+                        let mut machines_applied = 0u32;
+                        let mut machines_created = 0u32;
+                        let mut belts_applied = 0u32;
+                        let mut belts_created = 0u32;
+                        let mut logistics_applied = 0u32;
+                        let mut power_applied = 0u32;
+                        let mut fluid_applied = 0u32;
+                        let mut progression_applied = 0u8;
+                        if let Some(snapshot) = &snapshot {
+                            if let Ok(report) = sim.restore_persistence_sections(&snapshot.sections)
+                            {
+                                machines_applied = report.machines_applied as u32;
+                                machines_created = report.machines_created as u32;
+                                belts_applied = report.belts_applied as u32;
+                                belts_created = report.belts_created as u32;
+                                logistics_applied = report.logistics_applied as u32;
+                                power_applied = report.power_applied as u32;
+                                fluid_applied = report.fluid_applied as u32;
+                                progression_applied = u8::from(report.progression_applied);
+                            }
+                        }
+                        for delta in &deltas {
+                            let sections: Vec<SectionData> = delta
+                                .sections
+                                .iter()
+                                .map(|s| SectionData {
+                                    section_id: s.section_id,
+                                    version: s.version,
+                                    bytes: s.bytes.clone(),
+                                })
+                                .collect();
+                            if let Ok(report) = sim.restore_persistence_sections(&sections) {
+                                machines_applied =
+                                    machines_applied.saturating_add(report.machines_applied as u32);
+                                machines_created =
+                                    machines_created.saturating_add(report.machines_created as u32);
+                                belts_applied =
+                                    belts_applied.saturating_add(report.belts_applied as u32);
+                                belts_created =
+                                    belts_created.saturating_add(report.belts_created as u32);
+                                logistics_applied = logistics_applied
+                                    .saturating_add(report.logistics_applied as u32);
+                                power_applied =
+                                    power_applied.saturating_add(report.power_applied as u32);
+                                fluid_applied =
+                                    fluid_applied.saturating_add(report.fluid_applied as u32);
+                                progression_applied = progression_applied
+                                    .saturating_add(u8::from(report.progression_applied));
+                            }
+                        }
+                        sim.note_intents_completed(next_intent_id);
+                        out_pod.plan = 1;
+                        out_pod.next_intent_id = next_intent_id;
+                        out_pod.committed_through_batch = committed_through_batch;
+                        out_pod.machines_applied = machines_applied;
+                        out_pod.machines_created = machines_created;
+                        out_pod.belts_applied = belts_applied;
+                        out_pod.belts_created = belts_created;
+                        out_pod.logistics_applied = logistics_applied;
+                        out_pod.power_applied = power_applied;
+                        out_pod.fluid_applied = fluid_applied;
+                        out_pod.progression_applied = progression_applied;
+                    }
+                    RecoveryStatus::Prepared {
+                        journal_valid_bytes,
+                        resolution,
+                        verification_stores,
+                    } => {
+                        out_pod.plan = 2;
+                        out_pod.journal_valid_bytes = journal_valid_bytes;
+                        out_pod.verification_store_count = verification_stores.len() as u32;
+                        slot.recovery_pending = Some(RecoveryPending {
+                            journal_valid_bytes,
+                            resolution: resolution.clone(),
+                            verification_stores,
+                        });
+                        match &resolution {
+                            PreparedResolution::RollForward { stores, commit } => {
+                                out_pod.prepared_resolution = 0;
+                                out_pod.prepared_store_count = stores.len() as u32;
+                                out_pod.next_intent_id = commit.next_intent_id;
+                            }
+                            PreparedResolution::CommitOnly { commit } => {
+                                out_pod.prepared_resolution = 1;
+                                out_pod.next_intent_id = commit.next_intent_id;
+                            }
+                        }
+                    }
+                    RecoveryStatus::Quarantined { reason } => {
+                        out_pod.plan = 3;
+                        out_pod.quarantine_reason = reason.discriminant();
+                    }
+                }
+                PERSIST_STATUS_OK
+            }
+            Err(PersistenceError::ReadOnly) => PERSIST_STATUS_READ_ONLY,
+            Err(PersistenceError::CapExceeded) => PERSIST_STATUS_CAP,
+            Err(_) => PERSIST_STATUS_INTERNAL,
+        }
+    }))
+    .unwrap_or(PERSIST_STATUS_INTERNAL)
+}
+
+/// Apply one roll-forward store's postimage (recovery plan 2): Rust decodes
+/// the store's canonical postimage, writes its expected domain-separated
+/// hash (§4.4) to `out_postimage_hash` (32 bytes, for readback verification)
+/// and hands the raw engine fields to the `applier` callback during the
+/// call. Returns 1 applied, 0 failed.
+///
+/// # Safety
+/// `handle` valid; the applier runs inside the locked scope and must not
+/// re-enter the FFI; `user_data` is the caller's context.
+#[no_mangle]
+pub unsafe extern "C" fn factory_prepared_apply(
+    handle: *mut FactoryHandle,
+    store_index: u32,
+    applier: Option<FactoryStoreApplierFn>,
+    user_data: *mut c_void,
+    out_postimage_hash: *mut u8,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(applier) = applier else {
+            return 0;
+        };
+        let Some((_sim, persistence)) = dual_lock(handle) else {
+            return 0;
+        };
+        let Some(slot) = persistence.as_ref() else {
+            return 0;
+        };
+        let Some(recovery) = slot.recovery_pending.as_ref() else {
+            return 0;
+        };
+        let PreparedResolution::RollForward { stores, .. } = &recovery.resolution else {
+            return 0;
+        };
+        let Some(image) = stores.get(store_index as usize) else {
+            return 0;
+        };
+        // The expected postimage hash for readback verification (§4.4).
+        if !out_postimage_hash.is_null() {
+            std::ptr::copy_nonoverlapping(image.postimage_sha256.as_ptr(), out_postimage_hash, 32);
+        }
+        // Decode the canonical postimage and hand raw fields to C++.
+        if image.store_class == 0 {
+            let Ok(store) = MapBlockStore::from_canonical_bytes(&image.postimage) else {
+                return 0;
+            };
+            let nodes: Vec<FactoryRawNodePod> = store
+                .nodes
+                .iter()
+                .map(|n| FactoryRawNodePod {
+                    content_id: n.content_id,
+                    param1: n.param1,
+                    param2: n.param2,
+                    _pad: 0,
+                })
+                .collect();
+            let metadata: Vec<FactoryRawMetaPod> = store
+                .metadata
+                .iter()
+                .map(|(k, v)| FactoryRawMetaPod {
+                    key: k.as_ptr(),
+                    key_len: k.len() as u32,
+                    value: v.as_ptr(),
+                    value_len: v.len() as u32,
+                })
+                .collect();
+            // Names + slots must outlive the POD construction: keep owned
+            // buffers alive for the whole call.
+            let list_names: Vec<Vec<u8>> = store
+                .inventory_lists
+                .iter()
+                .map(|l| l.name.clone())
+                .collect();
+            let list_slots: Vec<Vec<FactoryRawSlotPod>> = store
+                .inventory_lists
+                .iter()
+                .map(|l| {
+                    l.slots
+                        .iter()
+                        .map(|s| FactoryRawSlotPod {
+                            slot_index: s.slot_index,
+                            item_id: s.item_id,
+                            count: s.count,
+                            _pad: 0,
+                        })
+                        .collect()
+                })
+                .collect();
+            let lists: Vec<FactoryRawListPod> = store
+                .inventory_lists
+                .iter()
+                .enumerate()
+                .map(|(i, l)| FactoryRawListPod {
+                    name: list_names[i].as_ptr(),
+                    name_len: list_names[i].len() as u32,
+                    list_size: l.slots.len() as u32,
+                    slot_count: list_slots[i].len() as u32,
+                    slots: list_slots[i].as_ptr(),
+                })
+                .collect();
+            let map_pod = FactoryRawMapBlockPod {
+                nodes: nodes.as_ptr(),
+                node_count: nodes.len() as u32,
+                metadata: metadata.as_ptr(),
+                metadata_count: metadata.len() as u32,
+                lists: lists.as_ptr(),
+                list_count: lists.len() as u32,
+            };
+            let empty_player = FactoryRawPlayerPod {
+                lists: std::ptr::null(),
+                list_count: 0,
+            };
+            u32::from(applier(
+                image.store_class,
+                image.key.as_ptr(),
+                image.key.len() as u32,
+                &map_pod,
+                &empty_player,
+                user_data,
+            ))
+        } else {
+            let Ok(store) = PlayerStore::from_canonical_bytes(&image.postimage) else {
+                return 0;
+            };
+            let list_names: Vec<Vec<u8>> =
+                store.touched_lists.iter().map(|l| l.name.clone()).collect();
+            let list_slots: Vec<Vec<FactoryRawSlotPod>> = store
+                .touched_lists
+                .iter()
+                .map(|l| {
+                    l.touched_slots
+                        .iter()
+                        .map(|s| FactoryRawSlotPod {
+                            slot_index: s.slot_index,
+                            item_id: s.item_id,
+                            count: s.count,
+                            _pad: 0,
+                        })
+                        .collect()
+                })
+                .collect();
+            let lists: Vec<FactoryRawListPod> = store
+                .touched_lists
+                .iter()
+                .enumerate()
+                .map(|(i, l)| FactoryRawListPod {
+                    name: list_names[i].as_ptr(),
+                    name_len: list_names[i].len() as u32,
+                    list_size: l.list_size,
+                    slot_count: list_slots[i].len() as u32,
+                    slots: list_slots[i].as_ptr(),
+                })
+                .collect();
+            let player_pod = FactoryRawPlayerPod {
+                lists: lists.as_ptr(),
+                list_count: lists.len() as u32,
+            };
+            let empty_map = FactoryRawMapBlockPod {
+                nodes: std::ptr::null(),
+                node_count: 0,
+                metadata: std::ptr::null(),
+                metadata_count: 0,
+                lists: std::ptr::null(),
+                list_count: 0,
+            };
+            u32::from(applier(
+                image.store_class,
+                image.key.as_ptr(),
+                image.key.len() as u32,
+                &empty_map,
+                &player_pod,
+                user_data,
+            ))
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Verify one touched store of the recovery-resolved prepared batch against
+/// its recorded postimage hash (§6.1 "verify hashes/readback, then commit"):
+/// the live store is captured through `provider`, canonicalized, hashed and
+/// compared. `*out_match` receives 1 when the live store matches the
+/// recorded postimage. Returns 0 ok, 1 invalid args, 2 internal,
+/// 5 not initialized.
+///
+/// # Safety
+/// `handle` valid; the provider runs inside the locked scope and must not
+/// re-enter the FFI; `out_match` writable.
+#[no_mangle]
+pub unsafe extern "C" fn factory_prepared_verify_store(
+    handle: *mut FactoryHandle,
+    store_index: u32,
+    provider: Option<FactoryStoreProviderFn>,
+    provider_user_data: *mut c_void,
+    out_match: *mut u8,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_match.is_null() {
+            return PERSIST_STATUS_INVALID;
+        }
+        *out_match = 0;
+        let Some((_sim, persistence)) = dual_lock(handle) else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let Some(slot) = persistence.as_ref() else {
+            return PERSIST_STATUS_NOT_INITIALIZED;
+        };
+        let Some(recovery) = slot.recovery_pending.as_ref() else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let Some(image) = recovery.verification_stores.get(store_index as usize) else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let probe = make_probe(provider, provider_user_data);
+        let Some(live) = probe(image.store_class, &image.key) else {
+            // Unreadable: never guessed — the caller treats a 0 match as
+            // verification failure and must not commit.
+            return PERSIST_STATUS_OK;
+        };
+        let Ok(hash) = canonical_store_hash(image.store_class, &live) else {
+            return PERSIST_STATUS_OK;
+        };
+        if hash == image.postimage_sha256 {
+            *out_match = 1;
+        }
+        PERSIST_STATUS_OK
+    }))
+    .unwrap_or(PERSIST_STATUS_INTERNAL)
+}
+
+/// Complete the recovery-resolved prepared batch: truncate any non-durable
+/// journal tail, append the sole committed record, apply the Rust delta.
+/// Call after every roll-forward apply + grouped durable save + readback
+/// verification (or, for commit-only, after verification). Returns: 0 ok,
+/// 1 invalid, 2 internal, 3 read-only, 5 not initialized.
+///
+/// # Safety
+/// `handle` from `factory_init`.
+#[no_mangle]
+pub unsafe extern "C" fn factory_persistence_finish_prepared(handle: *mut FactoryHandle) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some((mut sim, mut persistence)) = dual_lock(handle) else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let Some(slot) = persistence.as_mut() else {
+            return PERSIST_STATUS_NOT_INITIALIZED;
+        };
+        let Some(recovery) = slot.recovery_pending.take() else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let commit_spec = match &recovery.resolution {
+            PreparedResolution::RollForward { commit, .. } => commit,
+            PreparedResolution::CommitOnly { commit } => commit,
+        };
+        match slot
+            .manager
+            .finish_prepared(recovery.journal_valid_bytes, &recovery.resolution)
+        {
+            Ok(()) => {
+                // Apply the resolved batch's Rust delta to the simulation.
+                let sections: Vec<SectionData> = commit_spec
+                    .rust_delta
+                    .sections
+                    .iter()
+                    .map(|s| SectionData {
+                        section_id: s.section_id,
+                        version: s.version,
+                        bytes: s.bytes.clone(),
+                    })
+                    .collect();
+                let _ = sim.restore_persistence_sections(&sections);
+                sim.note_intents_completed(commit_spec.next_intent_id);
+                PERSIST_STATUS_OK
+            }
+            Err(PersistenceError::ReadOnly) => PERSIST_STATUS_READ_ONLY,
+            Err(_) => PERSIST_STATUS_INTERNAL,
+        }
+    }))
+    .unwrap_or(PERSIST_STATUS_INTERNAL)
+}
+
+/// Save a snapshot of the current committed Rust state (§5 step 2): capture
+/// the sections, write atomically under the 32 MiB cap. Returns the snapshot
+/// ID through `out_snapshot_id`; 0 ok, 2 internal, 3 read-only,
+/// 5 not initialized.
+///
+/// # Safety
+/// `handle` valid; `out_snapshot_id` writable.
+#[no_mangle]
+pub unsafe extern "C" fn factory_persistence_save_snapshot(
+    handle: *mut FactoryHandle,
+    out_snapshot_id: *mut u64,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_snapshot_id.is_null() {
+            return PERSIST_STATUS_INVALID;
+        }
+        let Some((sim, mut persistence)) = dual_lock(handle) else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let Some(slot) = persistence.as_mut() else {
+            return PERSIST_STATUS_NOT_INITIALIZED;
+        };
+        if slot.manager.is_read_only() {
+            return PERSIST_STATUS_READ_ONLY;
+        }
+        let Ok(sections) = sim.capture_persistence_sections() else {
+            return PERSIST_STATUS_INTERNAL;
+        };
+        let manifest = slot.manager.current_manifest().clone();
+        let committed_through = slot.manager.committed_through_batch();
+        let next_intent = slot.manager.next_intent_id();
+        match slot
+            .manager
+            .save_snapshot(sections, &manifest, committed_through, next_intent)
+        {
+            Ok((snapshot_id, _hash)) => {
+                *out_snapshot_id = snapshot_id;
+                PERSIST_STATUS_OK
+            }
+            Err(PersistenceError::ReadOnly) => PERSIST_STATUS_READ_ONLY,
+            Err(_) => PERSIST_STATUS_INTERNAL,
+        }
+    }))
+    .unwrap_or(PERSIST_STATUS_INTERNAL)
+}
+
+/// Maybe run the 60 s / 8 MiB checkpoint (§5 step 7): capture the sections,
+/// write the new snapshot, atomically replace the journal with the compacted
+/// image. Returns 1 when a checkpoint ran, 0 when deferred, 3 read-only,
+/// 5 not initialized.
+///
+/// # Safety
+/// `handle` from `factory_init`.
+#[no_mangle]
+pub unsafe extern "C" fn factory_persistence_maybe_checkpoint(handle: *mut FactoryHandle) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some((sim, mut persistence)) = dual_lock(handle) else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let Some(slot) = persistence.as_mut() else {
+            return PERSIST_STATUS_NOT_INITIALIZED;
+        };
+        if slot.manager.is_read_only() {
+            return PERSIST_STATUS_READ_ONLY;
+        }
+        let Ok(sections) = sim.capture_persistence_sections() else {
+            return PERSIST_STATUS_INTERNAL;
+        };
+        let manifest = slot.manager.current_manifest().clone();
+        match slot
+            .manager
+            .maybe_checkpoint(sections, &manifest, std::time::Instant::now())
+        {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(PersistenceError::ReadOnly) => PERSIST_STATUS_READ_ONLY,
+            Err(_) => PERSIST_STATUS_INTERNAL,
+        }
+    }))
+    .unwrap_or(PERSIST_STATUS_INTERNAL)
+}
+
+/// The persistence status (diagnostics/logging). Returns 0 ok, 1 invalid,
+/// 5 not initialized.
+///
+/// # Safety
+/// `handle` valid; `out` writable.
+#[no_mangle]
+pub unsafe extern "C" fn factory_persistence_status(
+    handle: *mut FactoryHandle,
+    out: *mut FactoryPersistenceStatusPod,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out.is_null() {
+            return PERSIST_STATUS_INVALID;
+        }
+        let Some((_sim, persistence)) = dual_lock(handle) else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let Some(slot) = persistence.as_ref() else {
+            return PERSIST_STATUS_NOT_INITIALIZED;
+        };
+        let out_pod = &mut *out;
+        out_pod.read_only = u8::from(slot.manager.is_read_only());
+        out_pod.quarantine_reason = slot
+            .manager
+            .quarantine_reason()
+            .map(|r| r.discriminant())
+            .unwrap_or(0);
+        out_pod.retention_bytes = slot.manager.retention_bytes();
+        out_pod.next_intent_id = slot.manager.next_intent_id();
+        out_pod.committed_through_batch = slot.manager.committed_through_batch();
+        out_pod.initialized = 1;
+        PERSIST_STATUS_OK
+    }))
+    .unwrap_or(PERSIST_STATUS_INTERNAL)
+}
+
+/// Canonicalize a raw C++ store capture and return its domain-separated
+/// §4.4 hash (readback verification helper). Returns 1 on success (hash
+/// written to `out_hash`, 32 bytes), 0 on invalid class/POD.
+///
+/// # Safety
+/// `map_block`/`player` valid per `store_class`; `out_hash` writable (32
+/// bytes).
+#[no_mangle]
+pub unsafe extern "C" fn factory_canonical_store_hash(
+    store_class: u32,
+    map_block: *const FactoryRawMapBlockPod,
+    player: *const FactoryRawPlayerPod,
+    out_hash: *mut u8,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_hash.is_null() {
+            return 0;
+        }
+        let Some(canonical) = canonicalize_raw_store(store_class, map_block, player) else {
+            return 0;
+        };
+        let Ok(hash) = canonical_store_hash(store_class, &canonical) else {
+            return 0;
+        };
+        std::ptr::copy_nonoverlapping(hash.as_ptr(), out_hash, 32);
+        1
+    }))
+    .unwrap_or(0)
+}
+/// Prepare a drained batch (F04/F08 §0.3 `factory_batch_prepare_locked`):
+/// under the locked scope, dry-run every `RecipeCycleOperation` hint against
+/// the verified native baseline, capture the touched map-block stores'
+/// canonical pre/postimages, durably write the prepared record and return the
+/// approved native apply plan. Expected refusals (NoInput/OutputFull) are
+/// part of the computed poststate. No native mutation happens here.
+///
+/// `ops` are hints collected OUTSIDE the locks; `provider` captures the live
+/// native stores (null = every store unreadable → typed refusal). `out`
+/// points to C++-owned buffers (`stores`/`writes`, capacities in the pod).
+///
+/// Statuses: 0 ok, 1 refused (no operation applied), 2 read-only, 3 cap
+/// exceeded, 4 invalid operation/capacity, 5 not initialized.
+///
+/// # Safety
+/// `handle`/`ops`/`out` valid for `op_count` entries; the provider runs
+/// inside the locked scope and must not re-enter the FFI.
+#[no_mangle]
+pub unsafe extern "C" fn factory_batch_prepare_locked(
+    handle: *mut FactoryHandle,
+    ops: *const FactoryBatchOpPod,
+    op_count: u32,
+    provider: Option<FactoryStoreProviderFn>,
+    provider_user_data: *mut c_void,
+    out: *mut FactoryBatchPrepareOutPod,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out.is_null() {
+            return PREP_STATUS_INVALID;
+        }
+        // Sanity bound: the drained-batch window is bounded by the journal
+        // caps; refuse absurd counts instead of allocating wildly.
+        if op_count > 4096 {
+            return PREP_STATUS_INVALID;
+        }
+        let Some((sim, mut persistence)) = dual_lock(handle) else {
+            return PREP_STATUS_INVALID;
+        };
+        let Some(slot) = persistence.as_mut() else {
+            return PREP_STATUS_NOT_INITIALIZED;
+        };
+        if slot.manager.is_read_only() {
+            return PREP_STATUS_READ_ONLY;
+        }
+        let out_pod = &mut *out;
+        // Clear only the OUTPUT scalars: `stores`/`stores_cap`/`writes`/
+        // `writes_cap` are caller-owned inputs and must survive.
+        out_pod.status = 0;
+        out_pod.batch_id = 0;
+        out_pod.prepared_hash = [0; 32];
+        out_pod.store_count = 0;
+        out_pod.write_count = 0;
+
+        // 1. Copy + validate the hints.
+        let op_slice: &[FactoryBatchOpPod] = if op_count == 0 {
+            &[]
+        } else if ops.is_null() {
+            return PREP_STATUS_INVALID;
+        } else {
+            std::slice::from_raw_parts(ops, op_count as usize)
+        };
+        for op in op_slice {
+            if op.kind != OP_KIND_CYCLE_COMPLETE {
+                return PREP_STATUS_INVALID;
+            }
+        }
+
+        // 2. Dry-run every hint (no mutation): the validated poststate.
+        let mut dry_runs = Vec::with_capacity(op_slice.len());
+        for op in op_slice {
+            let pos = BlockPos {
+                x: op.x,
+                y: op.y,
+                z: op.z,
+            };
+            dry_runs.push((pos, sim.dry_run_cycle(pos)));
+        }
+        let applied: Vec<(BlockPos, crate::sim::CyclePoststate)> = dry_runs
+            .iter()
+            .filter(|(_, run)| run.status == OP_STATUS_APPLIED)
+            .filter_map(|(pos, run)| run.poststate.clone().map(|p| (*pos, p)))
+            .collect();
+
+        if applied.is_empty() {
+            // Nothing applied: a typed refusal, no journal record.
+            out_pod.status = PREP_STATUS_REFUSED;
+            return PREP_STATUS_OK;
+        }
+
+        // 3. The native apply plan: full poststate slot values for every
+        //    applied machine's input/output lists.
+        let mut writes: Vec<FactoryInvWritePod> = Vec::new();
+        for (pos, post) in &applied {
+            for (list, slots) in [("input", &post.input_slots), ("output", &post.output_slots)] {
+                let mut name = [0u8; 16];
+                name[..list.len()].copy_from_slice(list.as_bytes());
+                for &(slot_index, item_id, count) in slots {
+                    writes.push(FactoryInvWritePod {
+                        x: pos.x,
+                        y: pos.y,
+                        z: pos.z,
+                        _pad: 0,
+                        list_name: name,
+                        slot_index,
+                        item_id: item_id as u32,
+                        count: count as u32,
+                    });
+                }
+            }
+        }
+
+        // 4. Touched map-block stores (distinct block keys, canonical order).
+        let mut store_keys: Vec<Vec<u8>> = Vec::new();
+        for (pos, _) in &applied {
+            let key = block_store_key(*pos);
+            if !store_keys.contains(&key) {
+                store_keys.push(key);
+            }
+        }
+        store_keys.sort();
+
+        // Capacity checks BEFORE any durable write (§4.1: never truncate).
+        if writes.len() > out_pod.writes_cap as usize
+            || store_keys.len() > out_pod.stores_cap as usize
+        {
+            out_pod.status = PREP_STATUS_CAP;
+            return PREP_STATUS_OK;
+        }
+
+        // 5. Capture preimages + compute postimages per touched store.
+        let probe = make_probe(provider, provider_user_data);
+        let mut images = StoreImageList {
+            images: Vec::with_capacity(store_keys.len()),
+        };
+        for key in &store_keys {
+            let Some(preimage) = probe(0, key) else {
+                // An unreadable touched store: refuse (never guess a
+                // baseline).
+                out_pod.status = PREP_STATUS_INVALID;
+                return PREP_STATUS_OK;
+            };
+            let Ok(mut store) = MapBlockStore::from_canonical_bytes(&preimage) else {
+                out_pod.status = PREP_STATUS_INVALID;
+                return PREP_STATUS_OK;
+            };
+            // Apply the batch's field-scoped writes to the postimage.
+            for write in &writes {
+                let wpos = BlockPos {
+                    x: write.x,
+                    y: write.y,
+                    z: write.z,
+                };
+                if &block_store_key(wpos) != key {
+                    continue;
+                }
+                let list_name = {
+                    let end = write.list_name.iter().position(|&b| b == 0).unwrap_or(16);
+                    block_store_list_name(wpos, &String::from_utf8_lossy(&write.list_name[..end]))
+                };
+                if !store.inventory_lists.iter().any(|l| l.name == list_name) {
+                    // The machine's list does not exist yet: create it with
+                    // the machine inventory size (4 empty slots).
+                    store.inventory_lists.push(InventoryList {
+                        name: list_name.clone(),
+                        slots: (0..4u32)
+                            .map(|i| InventorySlot {
+                                slot_index: i,
+                                item_id: 0,
+                                count: 0,
+                                item_metadata: ItemMetadata::default(),
+                            })
+                            .collect(),
+                    });
+                }
+                if let Some(list) = store
+                    .inventory_lists
+                    .iter_mut()
+                    .find(|l| l.name == list_name)
+                {
+                    if let Some(slot) = list
+                        .slots
+                        .iter_mut()
+                        .find(|s| s.slot_index == write.slot_index)
+                    {
+                        slot.item_id = write.item_id;
+                        slot.count = write.count;
+                    } else if write.slot_index < 64 {
+                        list.slots.push(InventorySlot {
+                            slot_index: write.slot_index,
+                            item_id: write.item_id,
+                            count: write.count,
+                            item_metadata: ItemMetadata::default(),
+                        });
+                    }
+                }
+            }
+            let postimage = match store.canonical_bytes() {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    out_pod.status = PREP_STATUS_INTERNAL;
+                    return PREP_STATUS_OK;
+                }
+            };
+            match StoreImage::new(0, STORE_VERSION, key.clone(), preimage, postimage) {
+                Ok(image) => images.images.push(image),
+                Err(_) => {
+                    out_pod.status = PREP_STATUS_INTERNAL;
+                    return PREP_STATUS_OK;
+                }
+            }
+        }
+
+        // 6. The Rust poststate delta: section 1 with the applied machines'
+        //    complete poststates (touched-only forward delta over the base
+        //    snapshot — restore merges by position).
+        let mut records = Vec::with_capacity(applied.len());
+        for (pos, post) in &applied {
+            let Some(machine) = sim.machines.get(pos) else {
+                out_pod.status = PREP_STATUS_INTERNAL;
+                return PREP_STATUS_OK;
+            };
+            records.push(MachineRecord {
+                x: pos.x,
+                y: pos.y,
+                z: pos.z,
+                machine_type: machine.machine_type as u32,
+                state: post.state as u32,
+                progress: post.progress,
+                recipe_id: machine.recipe_id,
+                input: post.input.map(|s| (s.item_id, s.count)),
+                output: post.output.map(|s| (s.item_id, s.count)),
+                miner_target_item: machine.miner_target_item,
+                miner_ore_remaining: machine.miner_ore_remaining,
+                miner_ore_purity: machine.miner_ore_purity,
+            });
+        }
+        let delta = RustDelta {
+            base_snapshot_id: slot.manager.current_snapshot_id(),
+            base_batch_id: slot.manager.committed_through_batch(),
+            next_intent_id: slot.manager.next_intent_id(),
+            sections: vec![DeltaSection {
+                section_id: SECTION_MACHINE_PROGRESS,
+                version: MACHINES_SECTION_VERSION,
+                bytes: match (MachinesSection { machines: records }).canonical_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        out_pod.status = PREP_STATUS_INTERNAL;
+                        return PREP_STATUS_OK;
+                    }
+                },
+            }],
+        };
+        let delta_bytes = match delta.canonical_bytes() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                out_pod.status = PREP_STATUS_INTERNAL;
+                return PREP_STATUS_OK;
+            }
+        };
+
+        // 7. The operation results (expected outcomes are poststate).
+        let results = OperationResults {
+            results: op_slice
+                .iter()
+                .enumerate()
+                .map(|(i, op)| OperationResult {
+                    operation_id: i as u64,
+                    kind: OP_KIND_CYCLE_COMPLETE,
+                    status: dry_runs[i].1.status,
+                    payload: vec![
+                        op.x.to_le_bytes()[0],
+                        op.x.to_le_bytes()[1],
+                        op.y.to_le_bytes()[0],
+                        op.y.to_le_bytes()[1],
+                        op.z.to_le_bytes()[0],
+                        op.z.to_le_bytes()[1],
+                    ],
+                })
+                .collect(),
+        };
+        let results_bytes = match results.canonical_bytes() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                out_pod.status = PREP_STATUS_INTERNAL;
+                return PREP_STATUS_OK;
+            }
+        };
+        let images_bytes = match images.canonical_bytes() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                out_pod.status = PREP_STATUS_INTERNAL;
+                return PREP_STATUS_OK;
+            }
+        };
+
+        // 8. The poststate manifest (baseline advanced by the batch).
+        let baseline = slot.manager.current_manifest().clone();
+        let poststate_manifest = match poststate_manifest(&baseline, &images) {
+            Ok(manifest) => manifest,
+            Err(_) => {
+                out_pod.status = PREP_STATUS_INTERNAL;
+                return PREP_STATUS_OK;
+            }
+        };
+
+        // 9. Durably write the prepared record (§5 step 4).
+        let batch_id = slot.manager.allocate_batch_id();
+        let generation = sim.current_generation();
+        let next_intent_id = slot.manager.next_intent_id();
+        let base_snapshot_id = slot.manager.current_snapshot_id();
+        let payload = PreparedPayload {
+            operation_count: op_slice.len() as u32,
+            store_count: images.images.len() as u32,
+            manifest: baseline,
+            rust_delta: delta_bytes.clone(),
+            operation_results: results_bytes,
+            store_images: images_bytes,
+        };
+        let prepared_hash = match slot.manager.prepare_batch(
+            batch_id,
+            generation,
+            next_intent_id,
+            base_snapshot_id,
+            &payload,
+        ) {
+            Ok(hash) => hash,
+            Err(PersistenceError::ReadOnly) => {
+                out_pod.status = PREP_STATUS_READ_ONLY;
+                return PREP_STATUS_OK;
+            }
+            Err(PersistenceError::CapExceeded) => {
+                out_pod.status = PREP_STATUS_CAP;
+                return PREP_STATUS_OK;
+            }
+            Err(_) => {
+                out_pod.status = PREP_STATUS_INTERNAL;
+                return PREP_STATUS_OK;
+            }
+        };
+
+        // 10. Stash the pending batch + fill the out pod.
+        slot.pending = Some(PendingBatch {
+            batch_id,
+            generation,
+            base_snapshot_id,
+            next_intent_id,
+            prepared_record_sha256: prepared_hash,
+            rust_delta: delta_bytes,
+            poststate_manifest,
+        });
+        out_pod.status = PREP_STATUS_OK;
+        out_pod.batch_id = batch_id;
+        out_pod.prepared_hash = prepared_hash;
+        out_pod.store_count = images.images.len() as u32;
+        out_pod.write_count = writes.len() as u32;
+        if !out_pod.stores.is_null() {
+            let dst = std::slice::from_raw_parts_mut(out_pod.stores, out_pod.stores_cap as usize);
+            for (i, image) in images.images.iter().enumerate().take(dst.len()) {
+                dst[i] = FactoryStoreRefPod {
+                    store_class: image.store_class,
+                    key: {
+                        let mut k = [0u8; 24];
+                        let n = image.key.len().min(24);
+                        k[..n].copy_from_slice(&image.key[..n]);
+                        k
+                    },
+                    key_len: image.key.len() as u32,
+                    postimage_hash: image.postimage_sha256,
+                };
+            }
+        }
+        if !out_pod.writes.is_null() {
+            let dst = std::slice::from_raw_parts_mut(out_pod.writes, out_pod.writes_cap as usize);
+            for (i, write) in writes.iter().enumerate().take(dst.len()) {
+                dst[i] = *write;
+            }
+        }
+        PREP_STATUS_OK
+    }))
+    .unwrap_or(PREP_STATUS_INTERNAL)
+}
+
+/// Commit a prepared batch (F04/F08 §0.3 `factory_batch_commit_locked`): the
+/// SOLE commit/close path. Call only after the native apply is durable and
+/// every touched store's readback hash verified. Rust durably appends the
+/// committed record, applies the prepared Rust delta, advances the baseline
+/// manifest and the durable high-water, and closes the generation once.
+///
+/// Returns: 0 ok, 1 invalid (unknown/mismatched batch), 2 internal,
+/// 3 read-only, 5 not initialized.
+///
+/// # Safety
+/// `handle` from `factory_init`; `batch_id` from the matching prepare.
+#[no_mangle]
+pub unsafe extern "C" fn factory_batch_commit_locked(
+    handle: *mut FactoryHandle,
+    batch_id: u64,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some((mut sim, mut persistence)) = dual_lock(handle) else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let Some(slot) = persistence.as_mut() else {
+            return PERSIST_STATUS_NOT_INITIALIZED;
+        };
+        let Some(pending) = slot.pending.as_ref() else {
+            return PERSIST_STATUS_INVALID;
+        };
+        if pending.batch_id != batch_id {
+            return PERSIST_STATUS_INVALID;
+        }
+        let pending = slot.pending.take().expect("checked above");
+        let commit = CommitPayload {
+            batch_id: pending.batch_id,
+            prepared_record_sha256: pending.prepared_record_sha256,
+            rust_delta_sha256: crate::sim::persistence::sha256(&pending.rust_delta),
+            next_intent_id: pending.next_intent_id,
+            poststate_manifest_hash: match pending.poststate_manifest.manifest_hash() {
+                Ok(hash) => hash,
+                Err(_) => return PERSIST_STATUS_INTERNAL,
+            },
+        };
+        match slot
+            .manager
+            .commit_batch(&commit, pending.generation, pending.base_snapshot_id)
+        {
+            Ok(()) => {
+                // The commit is durable: adopt the poststate manifest and
+                // apply the prepared Rust delta (complete poststates —
+                // idempotent overwrite, never duplication).
+                slot.manager.set_manifest(pending.poststate_manifest);
+                if let Ok(delta) = RustDelta::from_canonical_bytes(&pending.rust_delta) {
+                    let sections: Vec<SectionData> = delta
+                        .sections
+                        .iter()
+                        .map(|s| SectionData {
+                            section_id: s.section_id,
+                            version: s.version,
+                            bytes: s.bytes.clone(),
+                        })
+                        .collect();
+                    let _ = sim.restore_persistence_sections(&sections);
+                }
+                sim.note_intents_completed(pending.next_intent_id);
+                PERSIST_STATUS_OK
+            }
+            Err(PersistenceError::ReadOnly) => PERSIST_STATUS_READ_ONLY,
+            Err(_) => PERSIST_STATUS_INTERNAL,
+        }
+    }))
+    .unwrap_or(PERSIST_STATUS_INTERNAL)
+}
+#[cfg(test)]
+mod ffi_persistence_tests {
+    use super::*;
+    use crate::sim::BlockPos;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    // The test world's live native stores: block store key -> list of
+    // (list name, slots). The provider callback serves them.
+    type StoreLists = Vec<(Vec<u8>, Vec<(u32, u32, u32)>)>;
+    thread_local! {
+        static TEST_STORES: RefCell<HashMap<Vec<u8>, StoreLists>> =
+            RefCell::new(HashMap::new());
+    }
+
+    /// The provider's persistent scratch: the out POD's pointers must remain
+    /// valid until the calling FFI function returns (the C++ adapter uses
+    /// member scratch; the test stands in with thread-local storage).
+    struct ProviderScratch {
+        names: Vec<Vec<u8>>,
+        slot_vecs: Vec<Vec<FactoryRawSlotPod>>,
+        lists: Vec<FactoryRawListPod>,
+    }
+
+    thread_local! {
+        static TEST_PROVIDER_SCRATCH: RefCell<Option<ProviderScratch>> = const { RefCell::new(None) };
+    }
+
+    /// The C++ provider stand-in: serves the seeded store images as raw
+    /// engine fields held in persistent thread-local scratch (the out POD's
+    /// pointers must remain valid until the calling FFI function returns —
+    /// the C++ adapter uses member scratch the same way).
+    unsafe extern "C" fn test_provider(
+        store_class: u32,
+        key: *const u8,
+        key_len: u32,
+        out_map: *mut FactoryRawMapBlockPod,
+        _out_player: *mut FactoryRawPlayerPod,
+        _user_data: *mut c_void,
+    ) -> u8 {
+        if store_class != 0 || key.is_null() || out_map.is_null() {
+            return 0;
+        }
+        let key = std::slice::from_raw_parts(key, key_len as usize).to_vec();
+        let Some(lists_data) = TEST_STORES.with(|s| s.borrow().get(&key).cloned()) else {
+            return 0;
+        };
+        TEST_PROVIDER_SCRATCH.with(|cell| {
+            let mut scratch = ProviderScratch {
+                names: lists_data.iter().map(|(n, _)| n.clone()).collect(),
+                slot_vecs: lists_data
+                    .iter()
+                    .map(|(_, slots)| {
+                        slots
+                            .iter()
+                            .map(|&(si, iid, cnt)| FactoryRawSlotPod {
+                                slot_index: si,
+                                item_id: iid,
+                                count: cnt,
+                                _pad: 0,
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                lists: Vec::new(),
+            };
+            scratch.lists = lists_data
+                .iter()
+                .enumerate()
+                .map(|(i, (name, slots))| FactoryRawListPod {
+                    name: scratch.names[i].as_ptr(),
+                    name_len: name.len() as u32,
+                    list_size: 4,
+                    slot_count: slots.len() as u32,
+                    slots: scratch.slot_vecs[i].as_ptr(),
+                })
+                .collect();
+            let pod = FactoryRawMapBlockPod {
+                nodes: std::ptr::null(),
+                node_count: 0,
+                metadata: std::ptr::null(),
+                metadata_count: 0,
+                lists: scratch.lists.as_ptr(),
+                list_count: scratch.lists.len() as u32,
+            };
+            // Storing moves the Vecs but preserves their heap buffers, so
+            // the pod's pointers stay valid for the caller's canonicalization.
+            *cell.borrow_mut() = Some(scratch);
+            *out_map = pod;
+        });
+        1
+    }
+
+    /// A unique temporary world directory per test, removed on drop.
+    struct TempWorld(PathBuf);
+
+    impl TempWorld {
+        fn new(tag: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!(
+                "factuanti_ffi_persist_{tag}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp world");
+            TempWorld(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempWorld {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn init_world(handle: *mut FactoryHandle, world: &TempWorld) {
+        let path = std::ffi::CString::new(world.path().to_str().unwrap()).unwrap();
+        assert!(unsafe { factory_persistence_init(handle, path.as_ptr()) });
+    }
+
+    fn zeroed<T: Copy>() -> T {
+        unsafe { std::mem::zeroed::<T>() }
+    }
+
+    /// Seed a furnace at `pos` with recipe 0 and one input; returns the
+    /// recipe's input/output item ids.
+    fn seed_furnace(handle: *mut FactoryHandle, pos: BlockPos) -> (u16, u16, u16) {
+        assert!(unsafe { factory_add_machine(handle, pos.x, pos.y, pos.z, 1) });
+        let (input_item, output_item) = {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let recipe = sim.recipes.get(0).expect("recipe 0 registered");
+            (recipe.inputs[0].item, recipe.outputs[0].item)
+        };
+        assert!(unsafe { factory_set_recipe(handle, pos.x, pos.y, pos.z, 0) });
+        assert!(unsafe {
+            factory_machine_put_input(handle, pos.x, pos.y, pos.z, input_item, 1, 0)
+        });
+        (0, input_item, output_item)
+    }
+
+    #[test]
+    fn fresh_recover_then_batch_round_trip() {
+        let world = TempWorld::new("batch");
+        let handle = factory_init();
+        init_world(handle, &world);
+
+        // Fresh recovery on the empty world.
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        let st =
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) };
+        assert_eq!(st, PERSIST_STATUS_OK);
+        assert_eq!(out.plan, 0, "proven-new world starts fresh");
+
+        // Seed a furnace with recipe 0 and seed its block's native
+        // pre-state (input list holding the ore).
+        let pos = BlockPos {
+            x: 10,
+            y: 64,
+            z: -20,
+        };
+        let (_recipe_id, input_item, output_item) = seed_furnace(handle, pos);
+        let key = block_store_key(pos);
+        TEST_STORES.with(|s| {
+            s.borrow_mut().insert(
+                key.clone(),
+                vec![
+                    (
+                        block_store_list_name(pos, "input"),
+                        vec![(0u32, input_item as u32, 1u32)],
+                    ),
+                    (block_store_list_name(pos, "output"), vec![]),
+                ],
+            );
+        });
+
+        // Prepare the drained batch: one cycle-complete hint.
+        let ops = [FactoryBatchOpPod {
+            kind: OP_KIND_CYCLE_COMPLETE,
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            _pad: 0,
+        }];
+        let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 64,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the batch applies");
+        assert_eq!(prep.store_count, 1);
+        assert_eq!(prep.write_count, 8, "4 input + 4 output slot writes");
+        let batch_id = prep.batch_id;
+
+        // The apply plan carries the validated poststate: the output slot
+        // produced one ingot.
+        let output_written = writes_buf
+            .iter()
+            .any(|w| w.count == 1 && w.item_id == output_item as u32);
+        assert!(output_written, "the output write produces the ingot");
+
+        // The prepared record is durable before any native apply (§5 step 4).
+        let journal = std::fs::read(world.path().join("factuanti_journal.log")).unwrap();
+        let scan = super::super::sim::persistence::journal_file::scan_journal(&journal);
+        assert_eq!(
+            scan.tail,
+            super::super::sim::persistence::journal_file::JournalTail::Complete
+        );
+        assert!(scan.unresolved_prepared().is_some());
+
+        // The adapter applied + saved + verified; commit (sole close path).
+        let st = unsafe { factory_batch_commit_locked(handle, batch_id) };
+        assert_eq!(st, PERSIST_STATUS_OK);
+        let journal = std::fs::read(world.path().join("factuanti_journal.log")).unwrap();
+        let scan = super::super::sim::persistence::journal_file::scan_journal(&journal);
+        assert!(scan.unresolved_prepared().is_none());
+        assert_eq!(scan.records.len(), 2);
+
+        // Restart: a fresh handle + manager over the same world replays the
+        // committed batch exactly once — no duplication.
+        let handle2 = factory_init();
+        init_world(handle2, &world);
+        let mut out2 = zeroed::<FactoryRecoverOutPod>();
+        let st = unsafe {
+            factory_persistence_recover(handle2, 1, None, std::ptr::null_mut(), &mut out2)
+        };
+        assert_eq!(st, PERSIST_STATUS_OK);
+        assert_eq!(out2.plan, 1, "the committed chain loads");
+        assert_eq!(out2.machines_created, 1, "the machine is restored");
+        let stack = unsafe { factory_machine_take_output(handle2, pos.x, pos.y, pos.z, 100) };
+        assert_eq!(stack.item_id, output_item);
+        assert_eq!(stack.count, 1);
+        unsafe {
+            factory_destroy(handle);
+            factory_destroy(handle2);
+        }
+    }
+
+    #[test]
+    fn legacy_world_quarantines_read_only() {
+        let world = TempWorld::new("legacy");
+        let handle = factory_init();
+        init_world(handle, &world);
+
+        // An existing world without Rust files quarantines (§6.1).
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        let st =
+            unsafe { factory_persistence_recover(handle, 1, None, std::ptr::null_mut(), &mut out) };
+        assert_eq!(st, PERSIST_STATUS_OK);
+        assert_eq!(out.plan, 3);
+        assert_eq!(out.quarantine_reason, 8, "LegacyWorldNoRustState");
+
+        // Every mutator refuses explicitly.
+        let mut snapshot_id = 0u64;
+        assert_eq!(
+            unsafe { factory_persistence_save_snapshot(handle, &mut snapshot_id) },
+            PERSIST_STATUS_READ_ONLY
+        );
+        let mut status = zeroed::<FactoryPersistenceStatusPod>();
+        assert_eq!(
+            unsafe { factory_persistence_status(handle, &mut status) },
+            PERSIST_STATUS_OK
+        );
+        assert_eq!(status.read_only, 1);
+        // No files were created by the quarantined recovery.
+        assert!(!world.path().join("factuanti_sim.dat").exists());
+        assert!(!world.path().join("factuanti_journal.log").exists());
+
+        unsafe { factory_destroy(handle) };
+    }
+
+    #[test]
+    fn snapshot_save_and_restore_round_trip() {
+        let world = TempWorld::new("snapshot");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        // Seed a furnace with an input and save a snapshot.
+        let pos = BlockPos {
+            x: -5,
+            y: 70,
+            z: 33,
+        };
+        let (_recipe_id, input_item, _output_item) = seed_furnace(handle, pos);
+        let mut snapshot_id = 0u64;
+        assert_eq!(
+            unsafe { factory_persistence_save_snapshot(handle, &mut snapshot_id) },
+            PERSIST_STATUS_OK
+        );
+        assert_eq!(snapshot_id, 1);
+        assert!(world.path().join("factuanti_sim.dat").exists());
+
+        // Restart: the snapshot restores the machine state.
+        let handle2 = factory_init();
+        init_world(handle2, &world);
+        let mut out2 = zeroed::<FactoryRecoverOutPod>();
+        let st = unsafe {
+            factory_persistence_recover(handle2, 1, None, std::ptr::null_mut(), &mut out2)
+        };
+        assert_eq!(st, PERSIST_STATUS_OK);
+        assert_eq!(out2.plan, 1);
+        assert_eq!(out2.machines_created, 1);
+        // The input survived the round trip. The guard scope ends BEFORE
+        // the handles are destroyed (a guard outliving its mutex is a
+        // use-after-free on unlock).
+        {
+            let h = unsafe { &*handle2 };
+            let sim = h.sim.lock().unwrap();
+            let machine = sim.machines.get(&pos).expect("machine restored");
+            assert_eq!(machine.input[0].item_id, input_item);
+            assert_eq!(machine.input[0].count, 1);
+            assert_eq!(machine.recipe_id, 0);
+        }
+
+        unsafe {
+            factory_destroy(handle);
+            factory_destroy(handle2);
+        }
+    }
+
+    #[test]
+    fn checkpoint_writes_snapshot_and_compacts_journal() {
+        let world = TempWorld::new("checkpoint");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        // The manager's 60 s deadline has not elapsed: no checkpoint.
+        assert_eq!(unsafe { factory_persistence_maybe_checkpoint(handle) }, 0);
+        assert!(!world.path().join("factuanti_sim.dat").exists());
+
+        // Drive the deadline: rewind the manager's last-checkpoint origin by
+        // constructing the situation directly (the FFI exposes no clock).
+        {
+            let h = unsafe { &*handle };
+            let mut persistence = h.persistence.lock().unwrap();
+            let slot = persistence.as_mut().unwrap();
+            // Shift the deadline origin 61 s into the past.
+            slot.manager.force_checkpoint_deadline_for_test();
+        }
+        assert_eq!(
+            unsafe { factory_persistence_maybe_checkpoint(handle) },
+            1,
+            "the deadline checkpoint runs"
+        );
+        assert!(world.path().join("factuanti_sim.dat").exists());
+        // The journal is compacted to its anchor.
+        let journal = std::fs::read(world.path().join("factuanti_journal.log")).unwrap();
+        let scan = super::super::sim::persistence::journal_file::scan_journal(&journal);
+        assert!(scan.records.is_empty());
+        assert_eq!(
+            scan.tail,
+            super::super::sim::persistence::journal_file::JournalTail::Complete
+        );
+
+        unsafe { factory_destroy(handle) };
+    }
+}
+
+/// The typed Rust inventory-edit veto (F02 step 5): allow/deny for one
+/// NODEMETA list of a client inventory action. The engine adapter calls it
+/// beside `check_inv_access` and BEFORE `a->apply(...)`; denial applies
+/// nothing and the engine's inventory re-send repairs the client prediction.
+///
+/// Rules (WP2 first landing):
+/// - a position that is not a Factuanti machine inventory: ALLOW — the
+///   engine owns native-wins for every other inventory;
+/// - a destination write into a machine "output" list: DENY — players never
+///   write machine output (it would corrupt production accounting);
+/// - every other machine list (source takes, input puts): ALLOW — the
+///   engine's own merge semantics apply; F10 unlock gating and F11
+///   recipe-aware rules extend this query later.
+///
+/// Fail-closed: a null handle/pod or a caught panic denies.
+///
+/// # Safety
+/// `handle` from `factory_init` (or null); `pod` valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn factory_inventory_edit_veto_locked(
+    handle: *mut FactoryHandle,
+    pod: *const FactoryInventoryVetoPod,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || pod.is_null() {
+            return 0; // fail closed
+        }
+        let Some(sim) = sim_lock(handle) else {
+            return 0; // fail closed
+        };
+        let query = &*pod;
+        let list = {
+            let end = query.list_name.iter().position(|&b| b == 0).unwrap_or(16);
+            String::from_utf8_lossy(&query.list_name[..end]).into_owned()
+        };
+        let pos = BlockPos {
+            x: query.x,
+            y: query.y,
+            z: query.z,
+        };
+        // Only machine inventories are Factuanti-gated in WP2; every other
+        // inventory is engine-owned (native-wins).
+        if !sim.machines.contains_key(&pos) {
+            return 1;
+        }
+        if query.role == 1 && list == "output" {
+            return 0; // players never write machine output
+        }
+        1
+    }))
+    .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod veto_tests {
+    use super::*;
+    use crate::sim::MachineType;
+
+    fn veto_pod(x: i16, y: i16, z: i16, list: &str, role: u32) -> FactoryInventoryVetoPod {
+        let mut pod = FactoryInventoryVetoPod {
+            x,
+            y,
+            z,
+            _pad: 0,
+            list_name: [0; 16],
+            role,
+            item_id: 0,
+            count: 0,
+            _pad2: 0,
+        };
+        let bytes = list.as_bytes();
+        pod.list_name[..bytes.len().min(15)].copy_from_slice(&bytes[..bytes.len().min(15)]);
+        pod
+    }
+
+    #[test]
+    fn veto_rules_on_machine_lists() {
+        let handle = factory_init();
+        assert!(!handle.is_null());
+        // A furnace at (0, 0, 0).
+        unsafe {
+            assert!(factory_add_machine(handle, 0, 0, 0, 1)); // MTP_FURNACE
+
+            // Destination write into "output": DENIED.
+            assert_eq!(
+                factory_inventory_edit_veto_locked(handle, &veto_pod(0, 0, 0, "output", 1)),
+                0
+            );
+            // Destination write into "input": allowed (engine merge).
+            assert_eq!(
+                factory_inventory_edit_veto_locked(handle, &veto_pod(0, 0, 0, "input", 1)),
+                1
+            );
+            // Source takes from "output": allowed.
+            assert_eq!(
+                factory_inventory_edit_veto_locked(handle, &veto_pod(0, 0, 0, "output", 0)),
+                1
+            );
+            // Source takes from "input": allowed.
+            assert_eq!(
+                factory_inventory_edit_veto_locked(handle, &veto_pod(0, 0, 0, "input", 0)),
+                1
+            );
+            // A position that is not a Factuanti machine: allowed
+            // (engine-owned inventory, native-wins).
+            assert_eq!(
+                factory_inventory_edit_veto_locked(handle, &veto_pod(42, 7, -3, "main", 1)),
+                1
+            );
+            // Fail-closed: null pod denies.
+            assert_eq!(
+                factory_inventory_edit_veto_locked(handle, std::ptr::null()),
+                0
+            );
+            factory_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn pod_layout_abi() {
+        // The C++ mirror in factory_bridge.h pins the same layout.
+        assert_eq!(std::mem::size_of::<FactoryInventoryVetoPod>(), 36);
+        assert_eq!(std::mem::align_of::<FactoryInventoryVetoPod>(), 4);
+        let _ = MachineType::Furnace as u32;
+    }
 }

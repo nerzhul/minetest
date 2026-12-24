@@ -6,6 +6,7 @@
 #ifdef BUILD_FACTUANTI_RUST
 
 #include "factuanti/factory_bridge.h"
+#include "inventorymanager.h"
 #include "factuanti/formspec_bridge.h"
 #include "factuanti/node_registration.h"
 #include "factuanti/ore_registration.h"
@@ -1269,6 +1270,405 @@ TEST_CASE("Factuanti: registerOreDeposits (mapgen C++)", "[factuanti]")
 
 	delete itemdef;
 	delete nodedef;
+}
+
+// === F08 persistence FFI (snapshot/journal lifecycle, batch substrate) =====
+//
+// Includes required by the persistence tests below.
+#include "factuanti/factory_persistence.h"
+
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <unistd.h>
+
+//
+// The ABI mirrors of factory_persistence.h are pinned below; the tests drive
+// the guarded FFI boundaries directly (no engine in these cases — the
+// engine-backed adapter paths ride the F09 stock-client harness).
+
+static_assert(sizeof(FactoryRawNodePod) == 8, "ABI: FactoryRawNodePod");
+static_assert(sizeof(FactoryRawMetaPod) == 32, "ABI: FactoryRawMetaPod");
+static_assert(sizeof(FactoryRawSlotPod) == 16, "ABI: FactoryRawSlotPod");
+static_assert(sizeof(FactoryRawListPod) == 32, "ABI: FactoryRawListPod");
+static_assert(sizeof(FactoryRawMapBlockPod) == 48,
+		"ABI: FactoryRawMapBlockPod");
+static_assert(sizeof(FactoryRawPlayerPod) == 16, "ABI: FactoryRawPlayerPod");
+static_assert(sizeof(FactoryBatchOpPod) == 12, "ABI: FactoryBatchOpPod");
+static_assert(sizeof(FactoryInvWritePod) == 36, "ABI: FactoryInvWritePod");
+static_assert(sizeof(FactoryStoreRefPod) == 64, "ABI: FactoryStoreRefPod");
+static_assert(sizeof(FactoryBatchPrepareOutPod) == 88,
+		"ABI: FactoryBatchPrepareOutPod");
+static_assert(sizeof(FactoryRecoverOutPod) == 88, "ABI: FactoryRecoverOutPod");
+static_assert(sizeof(FactoryPersistenceStatusPod) == 40,
+		"ABI: FactoryPersistenceStatusPod");
+
+namespace {
+
+/// A unique temporary world directory per test, removed on scope exit.
+struct TempWorld {
+	std::string path;
+
+	explicit TempWorld(const std::string &tag)
+	{
+		path = "/tmp/factuanti_f08_test_" + tag + "_" +
+				std::to_string(::getpid());
+		std::filesystem::remove_all(path);
+		std::filesystem::create_directories(path);
+	}
+
+	~TempWorld() { std::filesystem::remove_all(path); }
+
+	TempWorld(const TempWorld &) = delete;
+	TempWorld &operator=(const TempWorld &) = delete;
+};
+
+/// The synthetic native store for the batch test: the machine's block store
+/// with an input list holding one iron ore (the recipe-0 pre-state). The
+/// buffers are static so the out POD's pointers stay valid for the whole
+/// synchronous FFI call (the provider contract).
+struct SyntheticStore {
+	std::vector<uint8_t> block_key;
+	std::vector<uint8_t> input_key;
+	std::vector<uint8_t> output_key;
+	std::vector<FactoryRawSlotPod> input_slots;
+	FactoryRawSlotPod empty_output_slot;
+	FactoryRawListPod lists[2];
+	FactoryRawMapBlockPod block_pod;
+
+	void setup(const v3s16 &machine_pos)
+	{
+		// The map block store key: 12 bytes = 3 × i32 LE block coords.
+		const int32_t bx = static_cast<int32_t>(
+				std::floor(machine_pos.X / 16.0));
+		const int32_t by = static_cast<int32_t>(
+				std::floor(machine_pos.Y / 16.0));
+		const int32_t bz = static_cast<int32_t>(
+				std::floor(machine_pos.Z / 16.0));
+		uint8_t key[12];
+		std::memcpy(key, &bx, 4);
+		std::memcpy(key + 4, &by, 4);
+		std::memcpy(key + 8, &bz, 4);
+
+		auto prefixed = [](const uint8_t *key12, const char *name) {
+			std::vector<uint8_t> out(key12, key12 + 12);
+			out.push_back(0x00);
+			out.insert(out.end(), name, name + std::strlen(name));
+			return out;
+		};
+		block_key.assign(key, key + 12);
+		input_key = prefixed(key, "input");
+		output_key = prefixed(key, "output");
+
+		// One occupied input slot: (0, iron_ore=10, 1).
+		input_slots.clear();
+		input_slots.push_back(FactoryRawSlotPod{0, 10, 1, 0});
+		empty_output_slot = FactoryRawSlotPod{0, 0, 0, 0};
+
+		lists[0] = FactoryRawListPod{input_key.data(),
+				static_cast<uint32_t>(input_key.size()), 4, 1,
+				input_slots.data()};
+		lists[1] = FactoryRawListPod{output_key.data(),
+				static_cast<uint32_t>(output_key.size()), 4, 0, nullptr};
+		block_pod = FactoryRawMapBlockPod{nullptr, 0, nullptr, 0, lists, 2};
+	}
+
+	/// The provider callback: serves only the synthetic block store.
+	static uint8_t provide(uint32_t store_class, const uint8_t *key,
+			uint32_t key_len, FactoryRawMapBlockPod *out_map,
+			FactoryRawPlayerPod *out_player, void *user_data)
+	{
+		auto *self = static_cast<SyntheticStore *>(user_data);
+		if (!self || store_class != 0 || !key) {
+			return 0;
+		}
+		if (key_len != self->block_key.size() ||
+				std::memcmp(self->block_key.data(), key, key_len) != 0) {
+			// Only the synthetic block store exists.
+			return 0;
+		}
+		*out_map = self->block_pod;
+		return 1;
+	}
+};
+
+} // namespace
+
+TEST_CASE("Factuanti: FFI — persistence fresh + snapshot round-trip (F08)",
+		"[factuanti]")
+{
+	TempWorld world("snapshot");
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+
+	CHECK(factory_persistence_init(handle, world.path.c_str()) != 0);
+
+	// Fresh recovery on the empty world.
+	FactoryRecoverOutPod rec;
+	std::memset(&rec, 0, sizeof(rec));
+	CHECK(factory_persistence_recover(handle, 0, nullptr, nullptr,
+			&rec) == 0);
+	CHECK(rec.plan == 0); // fresh
+
+	// Seed a furnace with recipe 0 (iron_ore → iron_ingot) + one input.
+	const int16_t X = 3, Y = 64, Z = -5;
+	CHECK(factory_add_machine(handle, X, Y, Z, MTP_FURNACE));
+	CHECK(factory_set_recipe(handle, X, Y, Z, 0));
+	CHECK(factory_machine_put_input(handle, X, Y, Z, 10 /* iron_ore */,
+			1, 0));
+
+	// Save a snapshot.
+	uint64_t snapshot_id = 0;
+	CHECK(factory_persistence_save_snapshot(handle, &snapshot_id) == 0);
+	CHECK(snapshot_id == 1);
+	CHECK(std::filesystem::exists(world.path + "/factuanti_sim.dat"));
+
+	factory_destroy(handle);
+
+	// Restart: a fresh handle over the same world loads the snapshot.
+	FactoryHandle *handle2 = factory_init();
+	REQUIRE(handle2 != nullptr);
+	CHECK(factory_persistence_init(handle2, world.path.c_str()) != 0);
+	FactoryRecoverOutPod rec2;
+	std::memset(&rec2, 0, sizeof(rec2));
+	CHECK(factory_persistence_recover(handle2, 1, nullptr, nullptr,
+			&rec2) == 0);
+	CHECK(rec2.plan == 1); // loaded
+	CHECK(rec2.machines_created == 1);
+	CHECK(factory_machine_count(handle2) == 1);
+
+	factory_destroy(handle2);
+}
+
+TEST_CASE("Factuanti: FFI — legacy world quarantines read-only (F08)",
+		"[factuanti]")
+{
+	TempWorld world("legacy");
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+	CHECK(factory_persistence_init(handle, world.path.c_str()) != 0);
+
+	// An existing world without Rust files quarantines (§6.1).
+	FactoryRecoverOutPod rec;
+	std::memset(&rec, 0, sizeof(rec));
+	CHECK(factory_persistence_recover(handle, 1, nullptr, nullptr,
+			&rec) == 0);
+	CHECK(rec.plan == 3);
+	CHECK(rec.quarantine_reason == 8); // LegacyWorldNoRustState
+
+	// Every mutator refuses explicitly.
+	uint64_t snapshot_id = 0;
+	CHECK(factory_persistence_save_snapshot(handle, &snapshot_id) == 3);
+
+	FactoryPersistenceStatusPod status;
+	std::memset(&status, 0, sizeof(status));
+	CHECK(factory_persistence_status(handle, &status) == 0);
+	CHECK(status.read_only == 1);
+
+	// No files were created by the quarantined recovery.
+	CHECK(!std::filesystem::exists(world.path + "/factuanti_sim.dat"));
+	CHECK(!std::filesystem::exists(world.path +
+			"/factuanti_journal.log"));
+
+	factory_destroy(handle);
+}
+
+TEST_CASE("Factuanti: FFI — batch prepare/commit (F08/F04 substrate)",
+		"[factuanti]")
+{
+	TempWorld world("batch");
+	FactoryHandle *handle = factory_init();
+	REQUIRE(handle != nullptr);
+	CHECK(factory_persistence_init(handle, world.path.c_str()) != 0);
+
+	FactoryRecoverOutPod rec;
+	std::memset(&rec, 0, sizeof(rec));
+	CHECK(factory_persistence_recover(handle, 0, nullptr, nullptr,
+			&rec) == 0);
+	CHECK(rec.plan == 0);
+
+	// Seed the furnace + recipe + input (recipe 0: 1 iron_ore → 1 ingot).
+	const int16_t X = 3, Y = 64, Z = -5;
+	CHECK(factory_add_machine(handle, X, Y, Z, MTP_FURNACE));
+	CHECK(factory_set_recipe(handle, X, Y, Z, 0));
+	CHECK(factory_machine_put_input(handle, X, Y, Z, 10, 1, 0));
+
+	// The synthetic native pre-state of the machine's block store.
+	SyntheticStore store;
+	store.setup(v3s16(X, Y, Z));
+
+	// The provider answers its own block key (isolation check).
+	{
+		const int32_t bx = static_cast<int32_t>(std::floor(X / 16.0));
+		const int32_t by = static_cast<int32_t>(std::floor(Y / 16.0));
+		const int32_t bz = static_cast<int32_t>(std::floor(Z / 16.0));
+		uint8_t key[12];
+		std::memcpy(key, &bx, 4);
+		std::memcpy(key + 4, &by, 4);
+		std::memcpy(key + 8, &bz, 4);
+		FactoryRawMapBlockPod probe_out;
+		FactoryRawPlayerPod probe_player;
+		std::memset(&probe_out, 0, sizeof(probe_out));
+		std::memset(&probe_player, 0, sizeof(probe_player));
+		const uint8_t ok = SyntheticStore::provide(0, key, 12, &probe_out,
+				&probe_player, &store);
+		CHECK(ok == 1);
+		CHECK(probe_out.list_count == 2);
+	}
+
+	// Prepare the drained batch: one cycle-complete hint.
+	FactoryBatchOpPod op;
+	std::memset(&op, 0, sizeof(op));
+	op.kind = 1; // OP_KIND_CYCLE_COMPLETE
+	op.x = X;
+	op.y = Y;
+	op.z = Z;
+
+	std::vector<FactoryStoreRefPod> stores(8);
+	std::vector<FactoryInvWritePod> writes(64);
+	FactoryBatchPrepareOutPod out;
+	std::memset(&out, 0, sizeof(out));
+	out.stores = stores.data();
+	out.stores_cap = static_cast<uint32_t>(stores.size());
+	out.writes = writes.data();
+	out.writes_cap = static_cast<uint32_t>(writes.size());
+
+	CHECK(factory_batch_prepare_locked(handle, &op, 1,
+			SyntheticStore::provide, &store, &out) == 0);
+	CHECK(out.status == 0);
+	CHECK(out.store_count == 1);
+	CHECK(out.write_count == 8); // 4 input + 4 output slot writes
+
+	// The apply plan carries the validated poststate: the output write
+	// produces one ingot.
+	bool saw_output = false;
+	for (uint32_t i = 0; i < out.write_count; ++i) {
+		const std::string name(
+				reinterpret_cast<const char *>(writes[i].list_name),
+				strnlen(reinterpret_cast<const char *>(
+						writes[i].list_name),
+						sizeof(writes[i].list_name)));
+		if (name == "output" && writes[i].item_id == 20 &&
+				writes[i].count == 1) {
+			saw_output = true;
+		}
+	}
+	CHECK(saw_output);
+
+	// The prepared record is durable before the commit (§5 step 4).
+	CHECK(std::filesystem::exists(
+			world.path + "/factuanti_journal.log"));
+
+	// Commit (sole close path): the simulation applies the batch delta.
+	CHECK(factory_batch_commit_locked(handle, out.batch_id) == 0);
+
+	const SimItemStackPod taken =
+			factory_machine_take_output(handle, X, Y, Z, 10);
+	CHECK(taken.item_id == 20); // iron_ingot
+	CHECK(taken.count == 1);
+
+	factory_destroy(handle);
+}
+
+// F02: the inventory-edit veto POD mirrors the Rust #[repr(C)] layout.
+static_assert(sizeof(FactoryInventoryVetoPod) == 36,
+		"ABI: FactoryInventoryVetoPod");
+static_assert(alignof(FactoryInventoryVetoPod) == 4,
+		"ABI: FactoryInventoryVetoPod align");
+
+TEST_CASE("Factuanti: F02 — stampFormspecVersion (v1 tag)", "[factuanti]")
+{
+	// Prepend when no tag is present.
+	CHECK(factuanti::stampFormspecVersion("size[8,9]") ==
+			"formspec_version[1]size[8,9]");
+	// An existing leading tag is replaced (any version).
+	CHECK(factuanti::stampFormspecVersion("formspec_version[3]size[8,9]") ==
+			"formspec_version[1]size[8,9]");
+	// Idempotent reapplication.
+	const std::string stamped =
+			factuanti::stampFormspecVersion("size[8,9]");
+	CHECK(factuanti::stampFormspecVersion(stamped) == stamped);
+	// A box[] body stays byte-identical apart from the tag (v1 validity).
+	const std::string body = "box[0,0;1,1;#333]";
+	CHECK(factuanti::stampFormspecVersion(body) ==
+			"formspec_version[1]" + body);
+	// Empty input stays empty.
+	CHECK(factuanti::stampFormspecVersion("").empty());
+}
+
+TEST_CASE("Factuanti: F02 — inventory-edit veto (pre-apply, F02 step 5)",
+		"[factuanti]")
+{
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+	FactoryHandle *handle = bridge.getHandle();
+	REQUIRE(handle != nullptr);
+
+	// A machine at (0, 0, 0): its nodemeta lists are the Factuanti surface.
+	const v3s16 machine_pos(0, 0, 0);
+	REQUIRE(factory_add_machine(handle, machine_pos.X, machine_pos.Y,
+			machine_pos.Z, MTP_FURNACE));
+
+	// Destination write into "output": DENIED (players never write output).
+	{
+		IMoveAction action;
+		action.from_inv.setPlayer("p");
+		action.from_list = "main";
+		action.to_inv.setNodeMeta(machine_pos);
+		action.to_list = "output";
+		action.count = 1;
+		CHECK(!factuanti::vetoInventoryAction(&bridge, &action));
+	}
+	// Destination write into "input": allowed (engine merge semantics).
+	{
+		IMoveAction action;
+		action.from_inv.setPlayer("p");
+		action.from_list = "main";
+		action.to_inv.setNodeMeta(machine_pos);
+		action.to_list = "input";
+		action.count = 1;
+		CHECK(factuanti::vetoInventoryAction(&bridge, &action));
+	}
+	// Source take from "output": allowed.
+	{
+		IMoveAction action;
+		action.from_inv.setNodeMeta(machine_pos);
+		action.from_list = "output";
+		action.to_inv.setPlayer("p");
+		action.to_list = "main";
+		action.count = 1;
+		CHECK(factuanti::vetoInventoryAction(&bridge, &action));
+	}
+	// A position that is not a Factuanti machine: allowed (engine-owned).
+	{
+		IMoveAction action;
+		action.from_inv.setPlayer("p");
+		action.from_list = "main";
+		action.to_inv.setNodeMeta(v3s16(42, 7, -3));
+		action.to_list = "output";
+		action.count = 1;
+		CHECK(factuanti::vetoInventoryAction(&bridge, &action));
+	}
+	// An action without any NODEMETA location: allowed (no Factuanti
+	// surface — player-to-player moves never reach Rust).
+	{
+		IMoveAction action;
+		action.from_inv.setPlayer("a");
+		action.from_list = "main";
+		action.to_inv.setPlayer("b");
+		action.to_list = "main";
+		action.count = 1;
+		CHECK(factuanti::vetoInventoryAction(&bridge, &action));
+	}
+	// A drop from a machine output list: allowed (taking out).
+	{
+		IDropAction action;
+		action.from_inv.setNodeMeta(machine_pos);
+		action.from_list = "output";
+		action.count = 1;
+		CHECK(factuanti::vetoInventoryAction(&bridge, &action));
+	}
 }
 
 #endif // BUILD_FACTUANTI_RUST

@@ -667,6 +667,155 @@ impl PowerSection {
     }
 }
 
+// === Statistics section (§4.3 section 6) =====================================
+//
+// F17 production statistics — the SOLE statistics home. Cumulative production
+// counters, cycle counts and EU totals. HUD/alert/session views (section 13,
+// reserved) are transient and never persisted here; node counts, queue depths
+// and latencies are runtime observability (FactoryStats), not durable state.
+
+/// Statistics section format version (§4.3 section 6).
+pub const STATISTICS_SECTION_VERSION: u32 = 1;
+
+/// Bytes per produced/consumed counter entry: item_id(2) + total(8).
+const STATS_COUNTER_BYTES: usize = 10;
+
+/// The F17 production statistics section (§4.3 section 6). Collections are
+/// sorted into canonical order on encode so the bytes (and any hash) are
+/// deterministic.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatisticsSection {
+    /// Total completed production cycles across all machines.
+    pub cycles_completed: u64,
+    /// `(item_id, total produced)`, sorted by item_id on encode.
+    pub produced: Vec<(u16, u64)>,
+    /// `(item_id, total consumed)`, sorted by item_id on encode.
+    pub consumed: Vec<(u16, u64)>,
+    /// Total EU produced (generators, turbines, reactors).
+    pub eu_produced: u64,
+    /// Total EU consumed (machines, modules).
+    pub eu_consumed: u64,
+    /// Total machine-ticks spent in the Running state.
+    pub machine_ticks: u64,
+}
+
+impl StatisticsSection {
+    /// Encode the statistics section (§4.3 section 6), little-endian, with all
+    /// collections in canonical sorted order.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PersistenceError> {
+        let mut produced = self.produced.clone();
+        produced.sort_by_key(|&(id, _)| id);
+        let mut consumed = self.consumed.clone();
+        consumed.sort_by_key(|&(id, _)| id);
+
+        let mut w = LeWriter::new(STATISTICS_CAP);
+        w.write_u32(STATISTICS_SECTION_VERSION)?;
+        w.write_u64(self.cycles_completed)?;
+
+        let count = |n: usize| -> Result<u32, PersistenceError> {
+            u32::try_from(n).map_err(|_| PersistenceError::BadCount)
+        };
+        w.write_u32(count(produced.len())?)?;
+        for &(id, total) in &produced {
+            w.write_u16(id)?;
+            w.write_u64(total)?;
+        }
+        w.write_u32(count(consumed.len())?)?;
+        for &(id, total) in &consumed {
+            w.write_u16(id)?;
+            w.write_u64(total)?;
+        }
+        w.write_u64(self.eu_produced)?;
+        w.write_u64(self.eu_consumed)?;
+        w.write_u64(self.machine_ticks)?;
+        Ok(w.into_inner())
+    }
+
+    /// Decode + validate the statistics section (§4.3 section 6). Each counted
+    /// list is prevalidated against the remaining buffer before allocation.
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PersistenceError> {
+        let mut r = LeReader::new(bytes);
+        let version = r.read_u32()?;
+        if version != STATISTICS_SECTION_VERSION {
+            return Err(PersistenceError::BadVersion);
+        }
+        let cycles_completed = r.read_u64()?;
+
+        let produced_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+        prevalidate_count(produced_count, STATS_COUNTER_BYTES, r.remaining())?;
+        let mut produced = Vec::with_capacity(produced_count);
+        for _ in 0..produced_count {
+            let id = r.read_u16()?;
+            let total = r.read_u64()?;
+            produced.push((id, total));
+        }
+
+        let consumed_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+        prevalidate_count(consumed_count, STATS_COUNTER_BYTES, r.remaining())?;
+        let mut consumed = Vec::with_capacity(consumed_count);
+        for _ in 0..consumed_count {
+            let id = r.read_u16()?;
+            let total = r.read_u64()?;
+            consumed.push((id, total));
+        }
+
+        let eu_produced = r.read_u64()?;
+        let eu_consumed = r.read_u64()?;
+        let machine_ticks = r.read_u64()?;
+
+        Ok(Self {
+            cycles_completed,
+            produced,
+            consumed,
+            eu_produced,
+            eu_consumed,
+            machine_ticks,
+        })
+    }
+}
+
+// === Next-intent-ID section (§4.3 section 7) =================================
+//
+// The durable completed/replay high-water `next_intent_id` (roadmap §6.4).
+// This is NOT the session allocation high-water: it never decreases and is
+// written in the snapshot and every committed batch. In-flight messages and
+// allocation caches are session-scoped and rebuilt after restart.
+
+/// Next-intent-ID section format version (§4.3 section 7).
+pub const NEXT_INTENT_SECTION_VERSION: u32 = 1;
+
+/// The durable `next_intent_id` section (§4.3 section 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NextIntentIdSection {
+    /// Durable completed/replay high-water; new saves start at 0.
+    pub next_intent_id: u64,
+}
+
+impl NextIntentIdSection {
+    /// Encode the next-intent-ID section (§4.3 section 7), little-endian.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PersistenceError> {
+        let mut w = LeWriter::new(16);
+        w.write_u32(NEXT_INTENT_SECTION_VERSION)?;
+        w.write_u64(self.next_intent_id)?;
+        Ok(w.into_inner())
+    }
+
+    /// Decode + validate the next-intent-ID section (§4.3 section 7).
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PersistenceError> {
+        let mut r = LeReader::new(bytes);
+        let version = r.read_u32()?;
+        if version != NEXT_INTENT_SECTION_VERSION {
+            return Err(PersistenceError::BadVersion);
+        }
+        let next_intent_id = r.read_u64()?;
+        Ok(Self { next_intent_id })
+    }
+}
+
+/// Generous writer cap for the statistics section; the reader enforces the
+/// tight per-element bounds that matter when parsing untrusted bytes.
+const STATISTICS_CAP: usize = 64 * 1024;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1056,5 +1205,93 @@ mod tests {
         let bytes = section.canonical_bytes().unwrap();
         let truncated = &bytes[..bytes.len() - 2];
         assert!(PowerSection::from_canonical_bytes(truncated).is_err());
+    }
+
+    fn statistics_sample() -> StatisticsSection {
+        StatisticsSection {
+            cycles_completed: 4242,
+            produced: vec![(20, 7), (10, 500)],
+            consumed: vec![(11, 900)],
+            eu_produced: 99_000,
+            eu_consumed: 12_345,
+            machine_ticks: 777,
+        }
+    }
+
+    #[test]
+    fn statistics_round_trip_and_canonical_sorting() {
+        let section = statistics_sample();
+        let bytes = section.canonical_bytes().unwrap();
+        let decoded = StatisticsSection::from_canonical_bytes(&bytes).unwrap();
+        // Canonical (sorted) order on the wire.
+        assert_eq!(decoded.produced, vec![(10, 500), (20, 7)]);
+        assert_eq!(decoded.cycles_completed, 4242);
+        assert_eq!(decoded.eu_produced, 99_000);
+        assert_eq!(decoded.eu_consumed, 12_345);
+        assert_eq!(decoded.machine_ticks, 777);
+        // Re-encoding is byte-identical (canonical).
+        assert_eq!(decoded.canonical_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn statistics_empty_round_trips() {
+        let section = StatisticsSection::default();
+        let bytes = section.canonical_bytes().unwrap();
+        let decoded = StatisticsSection::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(decoded, section);
+    }
+
+    #[test]
+    fn statistics_rejects_bad_version() {
+        let mut bytes = StatisticsSection::default().canonical_bytes().unwrap();
+        bytes[0..4].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(
+            StatisticsSection::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadVersion)
+        );
+    }
+
+    #[test]
+    fn statistics_rejects_absurd_count() {
+        // version(4) + cycles(8) + a huge produced count against a short buffer.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&STATISTICS_SECTION_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1_000_000u32.to_le_bytes());
+        assert_eq!(
+            StatisticsSection::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadCount)
+        );
+    }
+
+    #[test]
+    fn next_intent_round_trip() {
+        let section = NextIntentIdSection {
+            next_intent_id: u64::MAX - 1,
+        };
+        let bytes = section.canonical_bytes().unwrap();
+        let decoded = NextIntentIdSection::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(decoded.next_intent_id, u64::MAX - 1);
+        // A new save starts at the durable zero high-water.
+        let fresh = NextIntentIdSection::default();
+        assert_eq!(fresh.next_intent_id, 0);
+        assert_eq!(
+            NextIntentIdSection::from_canonical_bytes(&fresh.canonical_bytes().unwrap())
+                .unwrap()
+                .next_intent_id,
+            0
+        );
+    }
+
+    #[test]
+    fn next_intent_rejects_bad_version_and_truncation() {
+        let mut bytes = NextIntentIdSection::default().canonical_bytes().unwrap();
+        bytes[0..4].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(
+            NextIntentIdSection::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadVersion)
+        );
+        let truncated = &NextIntentIdSection::default().canonical_bytes().unwrap()[..4];
+        assert!(NextIntentIdSection::from_canonical_bytes(truncated).is_err());
     }
 }

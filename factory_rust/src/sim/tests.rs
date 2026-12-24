@@ -682,6 +682,101 @@ fn empty_sim_request_tick_returns_false() {
 }
 
 // ============================================================================
+// F04 step 4 — generation-safe worker publication: the worker deltas travel
+// inside TickResults and publish (or drop) TOGETHER with the snapshots.
+// ============================================================================
+
+fn wait_for_worker(sim: &FactorySim) {
+    let mut spins = 0u32;
+    while sim
+        .tick_in_progress
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        std::thread::yield_now();
+        spins += 1;
+        assert!(spins < 10_000_000, "worker did not finish");
+    }
+}
+
+#[test]
+fn stale_results_and_deltas_dropped_together() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+    power_machine(&mut sim, p);
+    assert!(sim.set_machine_recipe(p, 0));
+    assert!(sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 1
+        },
+        0
+    ));
+
+    // The worker runs one tick and publishes its results (generation G).
+    assert!(sim.request_tick(0.05));
+    wait_for_worker(&sim);
+
+    // An actual native event bumps the generation (and purges the queue).
+    let throwaway = BlockPos { x: 99, y: 0, z: 0 };
+    sim.add_machine(throwaway, MachineType::Furnace);
+    sim.remove_machine(throwaway);
+    assert_ne!(sim.current_generation, 0);
+
+    // Poll: the stale results are dropped TOGETHER — no snapshot, no deltas.
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let deltas = poll(&mut sim, &mut buffer);
+    assert!(
+        deltas.is_empty(),
+        "a stale tick must not publish any delta, got {:?}",
+        deltas.len()
+    );
+
+    // The machine reference state is untouched (the stale snapshot dropped).
+    let machine = sim.machines.get(&p).expect("machine present");
+    assert_eq!(machine.progress, 0, "the stale progress must not apply");
+    assert_eq!(machine.input[0].item_id, ITEM_IRON_ORE);
+    assert_eq!(machine.input[0].count, 1);
+}
+
+#[test]
+fn same_generation_publishes_exactly_once() {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+    power_machine(&mut sim, p);
+    assert!(sim.set_machine_recipe(p, 0));
+    assert!(sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 1
+        },
+        0
+    ));
+
+    // One tick, no mutation during it: the results publish exactly once.
+    assert!(sim.request_tick(0.05));
+    wait_for_worker(&sim);
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let deltas = poll(&mut sim, &mut buffer);
+    assert!(!deltas.is_empty(), "the fresh tick publishes its deltas");
+    assert!(
+        deltas
+            .iter()
+            .any(|d| d.delta_type == DeltaType::MachineProgress),
+        "the progress delta publishes with the snapshots"
+    );
+    let machine = sim.machines.get(&p).expect("machine present");
+    assert_eq!(machine.progress, 1, "the fresh snapshot applies");
+
+    // A second poll without a new tick publishes nothing more (no duplicate).
+    let deltas2 = poll(&mut sim, &mut buffer);
+    assert!(deltas2.is_empty(), "publication is exactly once");
+}
+
+// ============================================================================
 // Phase 3 — belts
 // ============================================================================
 

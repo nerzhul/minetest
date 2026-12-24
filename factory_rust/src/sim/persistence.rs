@@ -18,15 +18,28 @@
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-// F08 step 2: the platform fs helper and the snapshot atomic-replacement
-// lifecycle build on the codecs/framing below.
-mod journal;
-mod manifest;
-mod native_store;
+/// A live native-store probe (§6.1): the canonical bytes of the store's
+/// current durable contents for (store_class, key), or `None` when the store
+/// is unreadable or absent. The adapter supplies it at recovery/verification.
+pub type StoreProbe<'a> =
+    &'a dyn Fn(u32 /*store_class*/, &[u8] /*key*/) -> Option<Vec<u8>>;
+
+// F08 step 2+: the snapshot/journal lifecycle, the recovery decision engine
+// and the delta/result/store-image codecs build on the framing below.
+pub mod journal;
+pub mod journal_file;
+pub mod manager;
+pub mod manifest;
+pub mod migrate;
+pub mod native_store;
+pub mod operation_results;
 mod platform_fs;
-mod sections;
-mod snapshot;
-mod snapshot_payload;
+pub mod recovery;
+pub mod rust_delta;
+pub mod sections;
+pub mod snapshot;
+pub mod snapshot_file;
+pub mod snapshot_payload;
 
 /// SHA-256 digest length in bytes (§4.2).
 pub const SHA256_LEN: usize = 32;
@@ -51,6 +64,9 @@ pub enum PersistenceError {
     BadHeader,
     /// A payload/record/chain hash did not match.
     ChecksumMismatch,
+    /// The world is in read-only recovery mode (quarantine or cap exceeded):
+    /// every mutator refuses explicitly, and ticks produce no mutations.
+    ReadOnly,
     /// An underlying filesystem I/O failure (carries the engine message). A
     /// failed save returns this and leaves the previous good state intact.
     Io(String),
@@ -67,6 +83,7 @@ impl fmt::Display for PersistenceError {
             Self::BadVersion => f.write_str("unsupported version"),
             Self::BadHeader => f.write_str("malformed header"),
             Self::ChecksumMismatch => f.write_str("checksum mismatch"),
+            Self::ReadOnly => f.write_str("world is in read-only recovery mode"),
             Self::Io(message) => write!(f, "I/O error: {message}"),
         }
     }

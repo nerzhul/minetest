@@ -14,7 +14,10 @@ crossbeam = "0.8"
 sha2 = "0.10"
 
 [profile.release]
-panic = "abort"
+# F04 step 1: release uses unwinding so every `extern "C"` boundary can
+# contain a panic with `catch_unwind` (an abort would take the whole server
+# down on a simulation panic). The FFI entries are all wrapped regardless.
+panic = "unwind"
 lto = true
 
 # NOTE: the dev profile must keep unwinding so that `cargo test` works.

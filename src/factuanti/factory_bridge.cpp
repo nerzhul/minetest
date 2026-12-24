@@ -5,6 +5,7 @@
 #include "factuanti/ore_registration.h"
 #include "gamedef.h"
 #include "inventory.h"
+#include "inventorymanager.h"
 #include "itemdef.h"
 #include "log.h"
 #include "map.h"
@@ -977,6 +978,72 @@ bool FactoryBridge::dispatchCommand(const std::string &command,
 	out = CommandResult();
 	return factory_dispatch_command(m_handle, command.c_str(), args.c_str(),
 			peer_id, &out, commandResponseTrampoline);
+}
+
+
+bool vetoInventoryAction(const FactoryBridge *bridge,
+		const InventoryAction *action)
+{
+	if (!action) {
+		return false;
+	}
+	// Collect the NODEMETA locations with their role (0 = source/take,
+	// 1 = destination/put). Player and detached locations are engine-owned
+	// (check_inv_access already covered them) and never reach Rust.
+	struct Query {
+		v3s16 pos;
+		std::string list;
+		uint32_t role;
+	};
+	std::vector<Query> queries;
+	auto collect = [&queries](const InventoryLocation &loc,
+			const std::string &list, uint32_t role) {
+		if (loc.type == InventoryLocation::NODEMETA) {
+			queries.push_back(Query{loc.p, list, role});
+		}
+	};
+	switch (action->getType()) {
+	case IAction::Move: {
+		const auto *move_action = static_cast<const IMoveAction *>(action);
+		collect(move_action->from_inv, move_action->from_list, 0);
+		collect(move_action->to_inv, move_action->to_list, 1);
+		break;
+	}
+	case IAction::Drop: {
+		const auto *drop_action = static_cast<const IDropAction *>(action);
+		collect(drop_action->from_inv, drop_action->from_list, 0);
+		break;
+	}
+	case IAction::Craft: {
+		const auto *craft_action = static_cast<const ICraftAction *>(action);
+		collect(craft_action->craft_inv, std::string(), 1);
+		break;
+	}
+	default:
+		break;
+	}
+	if (queries.empty()) {
+		return true; // no Factuanti surface in this action
+	}
+	if (!bridge || !bridge->getHandle()) {
+		return false; // fail closed on the Factuanti surface.
+	}
+	for (const Query &query : queries) {
+		FactoryInventoryVetoPod pod;
+		std::memset(&pod, 0, sizeof(pod));
+		pod.x = query.pos.X;
+		pod.y = query.pos.Y;
+		pod.z = query.pos.Z;
+		const size_t n =
+				std::min(query.list.size(), sizeof(pod.list_name) - 1);
+		std::memcpy(pod.list_name, query.list.data(), n);
+		pod.role = query.role;
+		if (factory_inventory_edit_veto_locked(bridge->getHandle(),
+					&pod) == 0) {
+			return false;
+		}
+	}
+	return true;
 }
 
 } // namespace factuanti

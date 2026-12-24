@@ -25,7 +25,7 @@ pub mod power;
 mod recipe;
 // F08 persistence foundation (step 1): bounded LE codecs, SHA-256 and the
 // §4.2 common record framing. Staged ahead of the snapshot/journal codecs.
-mod persistence;
+pub mod persistence;
 
 pub use belt::*;
 pub use delta::*;
@@ -134,10 +134,18 @@ struct TickResults {
     machines: Vec<(BlockPos, Machine)>,
     belts: Vec<(BlockPos, Belt)>,
     logistics: Vec<(BlockPos, LogisticsNode)>,
+    /// F04 step 4: the worker's deltas travel INSIDE the results (tick-local
+    /// collector — workers never push the public queue). `apply_results`
+    /// publishes them together with the snapshots when the generation
+    /// matches, and drops them together when stale: a stale delta can never
+    /// reach native state after its snapshot was rejected.
+    deltas: Vec<SimDelta>,
 }
 
 pub struct FactorySim {
-    machines: HashMap<BlockPos, Machine>,
+    /// `pub(crate)`: the F08 batch boundary reads machine durable fields
+    /// when building the poststate delta.
+    pub(crate) machines: HashMap<BlockPos, Machine>,
     machines_by_chunk: HashMap<ChunkPos, Vec<BlockPos>>,
     belts: HashMap<BlockPos, Belt>,
     belts_by_chunk: HashMap<ChunkPos, Vec<BlockPos>>,
@@ -147,7 +155,8 @@ pub struct FactorySim {
     fluid_grid: FluidGridManager,
     /// Logistics node manager (phase 5b: sorters, mergers, splitters).
     logistics: LogisticsManager,
-    recipes: RecipeRegistry,
+    /// `pub(crate)`: the F08 FFI tests resolve recipe ids through it.
+    pub(crate) recipes: RecipeRegistry,
     #[allow(dead_code)]
     content: content::ItemRegistry,
 
@@ -183,6 +192,12 @@ pub struct FactorySim {
     total_eu_produced: u64,
     discovered_ores: HashSet<u16>,
     built_machines: HashSet<String>,
+
+    /// The durable completed/replay high-water `next_intent_id` (roadmap
+    /// §6.4, F08 §4.3 section 7): written in every committed batch and in
+    /// every snapshot, never decreasing. Session-scoped intent ALLOCATION
+    /// high-waters are separate and rebuilt after restart.
+    next_intent_id: u64,
 }
 
 impl FactorySim {
@@ -216,6 +231,7 @@ impl FactorySim {
             total_eu_produced: 0,
             discovered_ores: HashSet::new(),
             built_machines: HashSet::new(),
+            next_intent_id: 0,
         }
     }
 
@@ -246,7 +262,7 @@ impl FactorySim {
             .entry(pos.chunk_pos())
             .or_default()
             .push(pos);
-        self.current_generation = self.current_generation.wrapping_add(1);
+        self.bump_generation();
     }
 
     pub fn remove_machine(&mut self, pos: BlockPos) {
@@ -259,7 +275,7 @@ impl FactorySim {
                     self.machines_by_chunk.remove(&pos.chunk_pos());
                 }
             }
-            self.current_generation = self.current_generation.wrapping_add(1);
+            self.bump_generation();
         }
     }
 
@@ -275,7 +291,7 @@ impl FactorySim {
         if valid {
             machine.recipe_id = recipe_id;
             machine.progress = 0;
-            self.current_generation = self.current_generation.wrapping_add(1);
+            self.bump_generation();
         }
         valid
     }
@@ -311,7 +327,7 @@ impl FactorySim {
         } else {
             return false;
         }
-        self.current_generation = self.current_generation.wrapping_add(1);
+        self.bump_generation();
         true
     }
 
@@ -324,7 +340,7 @@ impl FactorySim {
             if slot < machine.output.len() {
                 machine.output[slot] = item;
             }
-            self.current_generation = self.current_generation.wrapping_add(1);
+            self.bump_generation();
         }
     }
 
@@ -355,7 +371,7 @@ impl FactorySim {
             }
         }
         if !taken.is_empty() {
-            self.current_generation = self.current_generation.wrapping_add(1);
+            self.bump_generation();
         }
         taken
     }
@@ -386,7 +402,7 @@ impl FactorySim {
         machine.miner_target_item = ore_item_id;
         machine.miner_ore_remaining = ore_remaining;
         machine.miner_ore_purity = ore_purity;
-        self.current_generation = self.current_generation.wrapping_add(1);
+        self.bump_generation();
         true
     }
 
@@ -399,7 +415,7 @@ impl FactorySim {
             .entry(pos.chunk_pos())
             .or_default()
             .push(pos);
-        self.current_generation = self.current_generation.wrapping_add(1);
+        self.bump_generation();
     }
 
     /// Removes a belt from the simulation. Returns the removed belt.
@@ -412,7 +428,7 @@ impl FactorySim {
                     self.belts_by_chunk.remove(&pos.chunk_pos());
                 }
             }
-            self.current_generation = self.current_generation.wrapping_add(1);
+            self.bump_generation();
         }
         belt
     }
@@ -565,14 +581,14 @@ impl FactorySim {
             LogisticsType::Splitter => LogisticsNode::new_splitter(pos, front),
         };
         self.logistics.add_node(node);
-        self.current_generation = self.current_generation.wrapping_add(1);
+        self.bump_generation();
     }
 
     /// Removes a logistics node. Returns true if it existed.
     pub fn remove_logistics(&mut self, pos: BlockPos) -> bool {
         let removed = self.logistics.remove_node(pos).is_some();
         if removed {
-            self.current_generation = self.current_generation.wrapping_add(1);
+            self.bump_generation();
         }
         removed
     }
@@ -896,7 +912,7 @@ impl FactorySim {
         for (i, slot) in machine.output.iter_mut().enumerate() {
             *slot = output.get(i).copied().unwrap_or(ItemStack::EMPTY);
         }
-        self.current_generation = self.current_generation.wrapping_add(1);
+        self.bump_generation();
         true
     }
 
@@ -921,10 +937,605 @@ impl FactorySim {
         }
     }
 
+    // === F08 persistence wiring (section capture/restore) ====================
+    //
+    // The snapshot sections (§4.3) are the canonical wire form of the
+    // Rust-owned simulation state. `capture_persistence_sections` maps the
+    // live state into them; `restore_persistence_sections` applies them back
+    // after restart. Ordering contract (guide 11a F08 §5 step 8): recovery
+    // runs BEFORE new mutations, and the engine re-adds placed nodes through
+    // its own load path — restore merges into that state and native node
+    // configuration wins (only Rust-owned fields are applied).
+
+    /// The current generation (F04): incremented on every external mutation;
+    /// the batch boundary stamps it into the journal records.
+    pub fn current_generation(&self) -> u64 {
+        self.current_generation
+    }
+
+    /// Advance the durable high-water (monotonic: never decreases).
+    pub fn note_intents_completed(&mut self, highest: u64) {
+        self.next_intent_id = self.next_intent_id.max(highest);
+    }
+
+    /// Capture the Rust-owned sections (§4.3) of the live state. Sections 1–5
+    /// and 7 carry live state; section 6 (statistics) is captured empty until
+    /// F17 lands the statistics state — the format is exercised now so the
+    /// snapshot layout is final.
+    pub fn capture_persistence_sections(
+        &self,
+    ) -> Result<Vec<persistence::snapshot_payload::SectionData>, persistence::PersistenceError>
+    {
+        use persistence::sections::{
+            BeltItemRecord, BeltRecord, BeltsLogisticsSection, FluidRecord, FluidSection,
+            LogisticsRecord, MachineRecord, MachinesSection, NextIntentIdSection, PowerRecord,
+            PowerSection, ProgressionSection, StatisticsSection,
+        };
+        use persistence::snapshot_payload::{
+            SectionData, SECTION_BELTS_LOGISTICS, SECTION_FLUID, SECTION_MACHINE_PROGRESS,
+            SECTION_NEXT_INTENT_ID, SECTION_POWER, SECTION_PROGRESSION, SECTION_STATISTICS,
+        };
+
+        let mut sections = Vec::new();
+
+        // Section 1: machines (durable fields; transient power state is
+        // recomputed by the solver and never persisted).
+        let machines: Vec<MachineRecord> = self
+            .machines
+            .values()
+            .map(|m| MachineRecord {
+                x: m.pos.x,
+                y: m.pos.y,
+                z: m.pos.z,
+                machine_type: m.machine_type as u32,
+                state: m.state as u32,
+                progress: m.progress,
+                recipe_id: m.recipe_id,
+                input: m.input.map(|s| (s.item_id, s.count)),
+                output: m.output.map(|s| (s.item_id, s.count)),
+                miner_target_item: m.miner_target_item,
+                miner_ore_remaining: m.miner_ore_remaining,
+                miner_ore_purity: m.miner_ore_purity,
+            })
+            .collect();
+        sections.push(SectionData {
+            section_id: SECTION_MACHINE_PROGRESS,
+            version: persistence::sections::MACHINES_SECTION_VERSION,
+            bytes: MachinesSection { machines }.canonical_bytes()?,
+        });
+
+        // Section 2: belts + physical logistics in-transit state (native
+        // configuration stays native).
+        let belt_items = |items: &[BeltItem]| -> Vec<BeltItemRecord> {
+            items
+                .iter()
+                .map(|i| BeltItemRecord {
+                    item_id: i.item_id,
+                    count: i.count,
+                    progress: i.progress,
+                })
+                .collect()
+        };
+        let belts: Vec<BeltRecord> = self
+            .belts
+            .values()
+            .map(|b| BeltRecord {
+                x: b.pos.x,
+                y: b.pos.y,
+                z: b.pos.z,
+                direction: b.direction as u8,
+                items: belt_items(&b.items),
+                speed: b.speed,
+                capacity: b.capacity,
+            })
+            .collect();
+        let logistics: Vec<LogisticsRecord> = self
+            .logistics
+            .nodes()
+            .map(|n| LogisticsRecord {
+                x: n.pos.x,
+                y: n.pos.y,
+                z: n.pos.z,
+                logistics_type: n.logistics_type as u8,
+                buffer: belt_items(&n.buffer),
+                rr_counter: n.rr_counter,
+                speed: n.speed,
+            })
+            .collect();
+        sections.push(SectionData {
+            section_id: SECTION_BELTS_LOGISTICS,
+            version: persistence::sections::BELTS_LOGISTICS_SECTION_VERSION,
+            bytes: BeltsLogisticsSection { belts, logistics }.canonical_bytes()?,
+        });
+
+        // Section 3: power charge (battery state only; connectivity and
+        // production are derived/configuration and rebuilt).
+        let power_nodes: Vec<PowerRecord> = self
+            .power_grid
+            .nodes()
+            .map(|n| PowerRecord {
+                x: n.pos.x,
+                y: n.pos.y,
+                z: n.pos.z,
+                node_type: n.node_type as u8,
+                charge: n.charge,
+            })
+            .collect();
+        sections.push(SectionData {
+            section_id: SECTION_POWER,
+            version: persistence::sections::POWER_SECTION_VERSION,
+            bytes: PowerSection { nodes: power_nodes }.canonical_bytes()?,
+        });
+
+        // Section 4: fluid contents (type/volume/temperature only).
+        let fluid_nodes: Vec<FluidRecord> = self
+            .fluid_grid
+            .nodes()
+            .map(|n| FluidRecord {
+                x: n.pos.x,
+                y: n.pos.y,
+                z: n.pos.z,
+                fluid_type: n.fluid_type as u8,
+                volume: n.volume,
+                temperature: n.temperature,
+            })
+            .collect();
+        sections.push(SectionData {
+            section_id: SECTION_FLUID,
+            version: persistence::sections::FLUID_SECTION_VERSION,
+            bytes: FluidSection { nodes: fluid_nodes }.canonical_bytes()?,
+        });
+
+        // Section 5: progression (milestones + counters; the unlock ceiling
+        // is derived, never stored).
+        let progression = ProgressionSection {
+            completed_milestones: self.completed_milestones.iter().copied().collect(),
+            discovered_ores: self.discovered_ores.iter().copied().collect(),
+            built_machines: self.built_machines.iter().cloned().collect(),
+            total_produced: self.total_produced.iter().map(|(&k, &v)| (k, v)).collect(),
+            total_eu_produced: self.total_eu_produced,
+        };
+        sections.push(SectionData {
+            section_id: SECTION_PROGRESSION,
+            version: persistence::sections::PROGRESSION_SECTION_VERSION,
+            bytes: progression.canonical_bytes()?,
+        });
+
+        // Section 6: statistics — empty until F17 lands the statistics state.
+        sections.push(SectionData {
+            section_id: SECTION_STATISTICS,
+            version: persistence::sections::STATISTICS_SECTION_VERSION,
+            bytes: StatisticsSection::default().canonical_bytes()?,
+        });
+
+        // Section 7: the durable intent high-water.
+        sections.push(SectionData {
+            section_id: SECTION_NEXT_INTENT_ID,
+            version: persistence::sections::NEXT_INTENT_SECTION_VERSION,
+            bytes: NextIntentIdSection {
+                next_intent_id: self.next_intent_id,
+            }
+            .canonical_bytes()?,
+        });
+
+        Ok(sections)
+    }
+
+    /// Apply restored sections after restart (guide 11a F08 §5 step 8). Merge
+    /// semantics: records overwrite the Rust-owned fields of live nodes and
+    /// create machines/belts that the engine load path has not (yet) added;
+    /// logistics/power/fluid records for nodes that are not live are skipped
+    /// (their configuration is native and arrives through the engine load
+    /// path — restore never fabricates configuration). An unknown section id
+    /// is a format violation (fail closed), never a silent skip.
+    pub fn restore_persistence_sections(
+        &mut self,
+        sections: &[persistence::snapshot_payload::SectionData],
+    ) -> Result<PersistenceRestoreReport, persistence::PersistenceError> {
+        use persistence::sections::{
+            BeltsLogisticsSection, FluidSection, MachinesSection, NextIntentIdSection,
+            PowerSection, ProgressionSection, StatisticsSection,
+        };
+        use persistence::snapshot_payload::{
+            SECTION_BELTS_LOGISTICS, SECTION_FLUID, SECTION_MACHINE_PROGRESS,
+            SECTION_NEXT_INTENT_ID, SECTION_POWER, SECTION_PROGRESSION, SECTION_STATISTICS,
+        };
+
+        let mut report = PersistenceRestoreReport::default();
+        for section in sections {
+            match section.section_id {
+                SECTION_MACHINE_PROGRESS => {
+                    let machines = MachinesSection::from_canonical_bytes(&section.bytes)?;
+                    for record in machines.machines {
+                        let (Some(machine_type), Some(state)) = (
+                            machine_type_from_u32(record.machine_type),
+                            machine_state_from_u32(record.state),
+                        ) else {
+                            // Fail closed on unknown discriminants.
+                            report.machines_skipped += 1;
+                            continue;
+                        };
+                        let pos = BlockPos {
+                            x: record.x,
+                            y: record.y,
+                            z: record.z,
+                        };
+                        let input: [ItemStack; 4] = record.input.map(|(id, cnt)| ItemStack {
+                            item_id: id,
+                            count: cnt,
+                        });
+                        let output: [ItemStack; 4] = record.output.map(|(id, cnt)| ItemStack {
+                            item_id: id,
+                            count: cnt,
+                        });
+                        if let Some(machine) = self.machines.get_mut(&pos) {
+                            machine.state = state;
+                            machine.progress = record.progress;
+                            machine.recipe_id = record.recipe_id;
+                            machine.input = input;
+                            machine.output = output;
+                            machine.miner_target_item = record.miner_target_item;
+                            machine.miner_ore_remaining = record.miner_ore_remaining;
+                            machine.miner_ore_purity = record.miner_ore_purity;
+                            report.machines_applied += 1;
+                        } else {
+                            let mut machine = Machine::new(pos, machine_type);
+                            machine.state = state;
+                            machine.progress = record.progress;
+                            machine.recipe_id = record.recipe_id;
+                            machine.input = input;
+                            machine.output = output;
+                            machine.miner_target_item = record.miner_target_item;
+                            machine.miner_ore_remaining = record.miner_ore_remaining;
+                            machine.miner_ore_purity = record.miner_ore_purity;
+                            self.insert_restored_machine(machine);
+                            report.machines_created += 1;
+                        }
+                    }
+                    self.rebuild_chunk_indexes();
+                }
+                SECTION_BELTS_LOGISTICS => {
+                    let belts_logistics =
+                        BeltsLogisticsSection::from_canonical_bytes(&section.bytes)?;
+                    for record in belts_logistics.belts {
+                        let pos = BlockPos {
+                            x: record.x,
+                            y: record.y,
+                            z: record.z,
+                        };
+                        let Some(direction) = belt_direction_from_u8(record.direction) else {
+                            continue;
+                        };
+                        let items: Vec<BeltItem> = record
+                            .items
+                            .iter()
+                            .map(|i| BeltItem {
+                                item_id: i.item_id,
+                                count: i.count,
+                                progress: i.progress,
+                            })
+                            .collect();
+                        if let Some(belt) = self.belts.get_mut(&pos) {
+                            belt.direction = direction;
+                            belt.items = items;
+                            belt.speed = record.speed;
+                            belt.capacity = record.capacity;
+                            report.belts_applied += 1;
+                        } else {
+                            let mut belt = Belt::new(pos, direction, record.speed);
+                            belt.items = items;
+                            belt.capacity = record.capacity;
+                            self.belts.insert(pos, belt);
+                            report.belts_created += 1;
+                        }
+                    }
+                    for record in belts_logistics.logistics {
+                        let pos = BlockPos {
+                            x: record.x,
+                            y: record.y,
+                            z: record.z,
+                        };
+                        if let Some(node) = self.logistics.get_node_mut(pos) {
+                            node.buffer = record
+                                .buffer
+                                .iter()
+                                .map(|i| BeltItem {
+                                    item_id: i.item_id,
+                                    count: i.count,
+                                    progress: i.progress,
+                                })
+                                .collect();
+                            node.rr_counter = record.rr_counter;
+                            node.speed = record.speed;
+                            report.logistics_applied += 1;
+                        } else {
+                            // Configuration (output directions, sorter/
+                            // splitter config) is native; never fabricated.
+                            report.logistics_skipped += 1;
+                        }
+                    }
+                    self.rebuild_chunk_indexes();
+                }
+                SECTION_POWER => {
+                    let power = PowerSection::from_canonical_bytes(&section.bytes)?;
+                    for record in power.nodes {
+                        let pos = BlockPos {
+                            x: record.x,
+                            y: record.y,
+                            z: record.z,
+                        };
+                        if let Some(node) = self.power_grid.get_node_mut(pos) {
+                            // Native capacity is authoritative: clamp.
+                            node.charge = record.charge.min(node.capacity);
+                            report.power_applied += 1;
+                        } else {
+                            report.power_skipped += 1;
+                        }
+                    }
+                }
+                SECTION_FLUID => {
+                    let fluid = FluidSection::from_canonical_bytes(&section.bytes)?;
+                    for record in fluid.nodes {
+                        let pos = BlockPos {
+                            x: record.x,
+                            y: record.y,
+                            z: record.z,
+                        };
+                        let Some(fluid_type) = fluid_type_from_u8(record.fluid_type) else {
+                            report.fluid_skipped += 1;
+                            continue;
+                        };
+                        if let Some(node) = self.fluid_grid.get_node_mut(pos) {
+                            node.volume = record.volume.min(node.capacity);
+                            node.temperature = record.temperature;
+                            node.fluid_type = fluid_type;
+                            report.fluid_applied += 1;
+                        } else {
+                            report.fluid_skipped += 1;
+                        }
+                    }
+                }
+                SECTION_PROGRESSION => {
+                    let progression = ProgressionSection::from_canonical_bytes(&section.bytes)?;
+                    self.completed_milestones =
+                        progression.completed_milestones.into_iter().collect();
+                    self.discovered_ores = progression.discovered_ores.into_iter().collect();
+                    self.built_machines = progression.built_machines.into_iter().collect();
+                    self.total_produced = progression
+                        .total_produced
+                        .into_iter()
+                        .collect::<HashMap<u16, u64>>();
+                    self.total_eu_produced = progression.total_eu_produced;
+                    report.progression_applied = true;
+                }
+                SECTION_STATISTICS => {
+                    // F17 owns the live statistics state; the section is
+                    // decoded and validated now so the format is final.
+                    let _statistics = StatisticsSection::from_canonical_bytes(&section.bytes)?;
+                    report.statistics_validated = true;
+                }
+                SECTION_NEXT_INTENT_ID => {
+                    let section_data = NextIntentIdSection::from_canonical_bytes(&section.bytes)?;
+                    self.next_intent_id = self.next_intent_id.max(section_data.next_intent_id);
+                    report.next_intent_id = self.next_intent_id;
+                }
+                _ => {
+                    // Reserved ids emit no payloads in v1; an unknown id in a
+                    // snapshot is a format violation (fail closed).
+                    return Err(persistence::PersistenceError::BadHeader);
+                }
+            }
+        }
+        // Invalidate any in-flight async tick results (a restore is an
+        // external mutation like any other).
+        if report.machines_applied
+            + report.machines_created
+            + report.belts_applied
+            + report.belts_created
+            + report.logistics_applied
+            + report.progression_applied as usize
+            > 0
+        {
+            self.bump_generation();
+        }
+        Ok(report)
+    }
+
+    /// Insert a machine created during restore with the same power-grid
+    /// coupling as `add_machine` (the block-load path may not have run for
+    /// it yet).
+    fn insert_restored_machine(&mut self, machine: Machine) {
+        let pos = machine.pos;
+        if machine.machine_type == MachineType::Generator {
+            // F05/6.4: the coal generator's power node starts at zero and is
+            // fuel-driven (update_coal_generators).
+            self.coal_generators.insert(pos);
+            let mut node = PowerNode::new_dynamic_generator(pos, GENERATOR_PRODUCTION_EU);
+            node.production = 0;
+            self.power_grid.add_node(node);
+        } else {
+            self.power_grid
+                .add_node(PowerNode::new_consumer(pos, machine.power_draw));
+        }
+        self.machines.insert(pos, machine);
+    }
+
+    // === F04/F08 drained-batch substrate: RecipeCycleOperation dry run =====
+    //
+    // `dry_run_cycle` revalidates a cycle-completion hint against the current
+    // machine state WITHOUT mutating: it mirrors `tick_process`'s validation
+    // (distinct input slots, count-aware output reservation against the real
+    // registry stack limits) and returns the validated poststate plus the
+    // native inventory writes it implies. The batch boundary (guide 11a §0.3)
+    // prepares this plan durably before any native apply; expected refusals
+    // (NoInput/OutputFull) are part of the computed poststate, never native
+    // success claims. Miner extraction is NOT part of this operation (F07
+    // owns the native deposit counter semantics).
+
+    /// Dry-run one recipe-cycle completion at `pos` (no mutation).
+    pub fn dry_run_cycle(&self, pos: BlockPos) -> CycleDryRun {
+        use crate::sim::persistence::operation_results::{
+            OP_STATUS_APPLIED, OP_STATUS_INVALID, OP_STATUS_REFUSED_NO_INPUT,
+            OP_STATUS_REFUSED_OUTPUT_FULL,
+        };
+
+        let Some(machine) = self.machines.get(&pos) else {
+            return CycleDryRun {
+                status: OP_STATUS_INVALID,
+                poststate: None,
+            };
+        };
+        // Miner cycles go through F07's native deposit semantics, not this
+        // operation.
+        if machine.machine_type == MachineType::Miner {
+            return CycleDryRun {
+                status: OP_STATUS_INVALID,
+                poststate: None,
+            };
+        }
+        if machine.recipe_id == u16::MAX {
+            return CycleDryRun {
+                status: OP_STATUS_REFUSED_NO_INPUT,
+                poststate: None,
+            };
+        }
+        let recipe = match self.recipes.get(machine.recipe_id) {
+            Some(r) => r,
+            None => {
+                return CycleDryRun {
+                    status: OP_STATUS_REFUSED_NO_INPUT,
+                    poststate: None,
+                }
+            }
+        };
+
+        // Inputs: each required input must find a DISTINCT slot holding the
+        // required amount (mirrors tick_process).
+        let mut used_slots = [false; 4];
+        let mut consumed: Vec<(usize, u16)> = Vec::new();
+        for inp in recipe.inputs.iter() {
+            if !inp.is_used() {
+                continue;
+            }
+            let mut found = None;
+            for (i, s) in machine.input.iter().enumerate() {
+                if used_slots[i] {
+                    continue;
+                }
+                if s.item_id == inp.item && s.count >= inp.count {
+                    found = Some(i);
+                    break;
+                }
+            }
+            match found {
+                Some(i) => {
+                    used_slots[i] = true;
+                    consumed.push((i, inp.count));
+                }
+                None => {
+                    return CycleDryRun {
+                        status: OP_STATUS_REFUSED_NO_INPUT,
+                        poststate: None,
+                    }
+                }
+            }
+        }
+
+        // Outputs: reserve room for ALL outputs BEFORE consuming the inputs
+        // (the phase 6b pitfall: a full output must neither destroy material
+        // nor truncate). Count-aware, distinct slots, registry stack limits.
+        let mut post_output = machine.output;
+        for out in recipe.outputs.iter() {
+            if !out.is_used() {
+                continue;
+            }
+            let limit = stack_limit(out.item);
+            let mut placed = false;
+            for stack in post_output.iter_mut() {
+                if stack.item_id == out.item && (stack.count as u32) + (out.count as u32) <= limit {
+                    stack.count += out.count;
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed && (out.count as u32) <= limit {
+                if let Some(slot) = post_output.iter().position(|s| s.is_empty()) {
+                    post_output[slot] = ItemStack {
+                        item_id: out.item,
+                        count: out.count,
+                    };
+                    placed = true;
+                }
+            }
+            if !placed {
+                return CycleDryRun {
+                    status: OP_STATUS_REFUSED_OUTPUT_FULL,
+                    poststate: None,
+                };
+            }
+        }
+
+        // The cycle completes: apply the consumption to the poststate.
+        let mut post_input = machine.input;
+        for &(slot, count) in &consumed {
+            let stack = &mut post_input[slot];
+            stack.count = stack.count.saturating_sub(count);
+            if stack.count == 0 {
+                *stack = ItemStack::EMPTY;
+            }
+        }
+
+        let input_slots =
+            std::array::from_fn(|i| (i as u32, post_input[i].item_id, post_input[i].count));
+        let output_slots =
+            std::array::from_fn(|i| (i as u32, post_output[i].item_id, post_output[i].count));
+        CycleDryRun {
+            status: OP_STATUS_APPLIED,
+            poststate: Some(CyclePoststate {
+                input: post_input,
+                output: post_output,
+                state: MachineState::Running,
+                progress: 0,
+                input_slots,
+                output_slots,
+            }),
+        }
+    }
+
+    /// Rebuild the chunk indexes from the live maps (restore may insert
+    /// entries the incremental index paths never saw; duplicates would
+    /// corrupt tick iteration).
+    fn rebuild_chunk_indexes(&mut self) {
+        self.machines_by_chunk.clear();
+        for pos in self.machines.keys() {
+            self.machines_by_chunk
+                .entry(pos.chunk_pos())
+                .or_default()
+                .push(*pos);
+        }
+        self.belts_by_chunk.clear();
+        for pos in self.belts.keys() {
+            self.belts_by_chunk
+                .entry(pos.chunk_pos())
+                .or_default()
+                .push(*pos);
+        }
+    }
+
     // Asynchronous tick
 
     /// Requests an asynchronous tick. Returns false if a tick is already in
     /// progress (the server skips this step) or there is nothing to simulate.
+    /// F04 step 4: bump the generation and purge every older undrained
+    /// queue entry — stale deltas must never reach native state after an
+    /// external mutation. Every generation-changing path funnels here so
+    /// there is exactly one purge point.
+    fn bump_generation(&mut self) {
+        self.current_generation = self.current_generation.wrapping_add(1);
+        // Purge: entries queued before the bump describe pre-mutation state.
+        while self.delta_queue.pop().is_some() {}
+    }
+
     pub fn request_tick(&mut self, _dtime: f32) -> bool {
         if self.tick_in_progress.load(Ordering::Acquire) {
             return false;
@@ -965,7 +1576,6 @@ impl FactorySim {
             .map(|(chunk, positions)| (*chunk, positions.clone()))
             .collect();
         let recipes = self.recipes.clone();
-        let delta_queue = self.delta_queue.clone();
         let results = self.results.clone();
         let in_progress = self.tick_in_progress.clone();
         let generation = self.current_generation;
@@ -976,63 +1586,83 @@ impl FactorySim {
             // F04 step 1: reset tick_in_progress on every exit path, panic
             // included — a panicked worker must not wedge the flag forever.
             let _tick_guard = TickGuard::new(in_progress.clone());
-            // 1. Tick the machines in parallel per chunk
-            let updated: Vec<(BlockPos, Machine)> = chunk_positions
-                .par_iter()
-                .flat_map(|(_chunk, positions)| {
-                    let mut out = Vec::with_capacity(positions.len());
-                    for &pos in positions {
-                        if let Some(machine) = snapshot.get(&pos) {
-                            let mut machine = machine.clone();
-                            let deltas = machine.tick(&recipes);
-                            for d in deltas {
-                                delta_queue.push(d);
+            // F04 step 1: contain a worker panic — the results simply never
+            // publish (the main thread drops absent/stale results), and the
+            // panic never crosses the thread boundary uncontrolled.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // F04 step 4: the tick-local delta collector — workers never
+                // push the public queue; their deltas travel inside the
+                // results and publish (or drop) together with the snapshots.
+                // Each parallel chunk task owns its deltas; the merge below
+                // concatenates them in task order (deterministic per tick).
+
+                // 1. Tick the machines in parallel per chunk
+                let updated: Vec<(BlockPos, Machine, Vec<SimDelta>)> = chunk_positions
+                    .par_iter()
+                    .flat_map(|(_chunk, positions)| {
+                        let mut out = Vec::with_capacity(positions.len());
+                        for &pos in positions {
+                            if let Some(machine) = snapshot.get(&pos) {
+                                let mut machine = machine.clone();
+                                let deltas = machine.tick(&recipes);
+                                out.push((pos, machine, deltas));
                             }
-                            out.push((pos, machine));
                         }
-                    }
-                    out
-                })
-                .collect();
+                        out
+                    })
+                    .collect();
 
-            // 2. Rebuild mutable machine state (for ejection and
-            // belt->machine transfers).
-            let mut machine_state: HashMap<BlockPos, Machine> =
-                HashMap::with_capacity(updated.len());
-            for (pos, machine) in updated {
-                machine_state.insert(pos, machine);
-            }
+                // 2. Rebuild mutable machine state (for ejection and
+                // belt->machine transfers) + merge the tick-local deltas.
+                let mut worker_deltas: Vec<SimDelta> = Vec::new();
+                let mut machine_state: HashMap<BlockPos, Machine> =
+                    HashMap::with_capacity(updated.len());
+                for (pos, machine, deltas) in updated {
+                    worker_deltas.extend(deltas);
+                    machine_state.insert(pos, machine);
+                }
 
-            // 3. Eject machine outputs to neighbouring belts/machines
-            belt::eject_machine_outputs(&mut machine_state, &mut belt_snapshot, &delta_queue);
+                // 3. Eject machine outputs to neighbouring belts/machines
+                belt::eject_machine_outputs(
+                    &mut machine_state,
+                    &mut belt_snapshot,
+                    &mut worker_deltas,
+                );
 
-            // 4. Tick the belts (sequential, two passes: progression then
-            // transfer resolution — arrivals may target logistics nodes,
-            // phase 5b).
-            belt::tick_belts(
-                &mut belt_snapshot,
-                &mut machine_state,
-                &mut logi_snapshot,
-                &delta_queue,
-            );
+                // 4. Tick the belts (sequential, two passes: progression then
+                // transfer resolution — arrivals may target logistics nodes,
+                // phase 5b).
+                belt::tick_belts(
+                    &mut belt_snapshot,
+                    &mut machine_state,
+                    &mut logi_snapshot,
+                    &mut worker_deltas,
+                );
 
-            // 5. (Phase 5b) Tick the logistics nodes (sequential, two
-            // passes: buffer processing then transfer resolution).
-            logistics::tick_logistics(
-                &mut logi_snapshot,
-                &mut belt_snapshot,
-                &mut machine_state,
-                &delta_queue,
-            );
+                // 5. (Phase 5b) Tick the logistics nodes (sequential, two
+                // passes: buffer processing then transfer resolution).
+                logistics::tick_logistics(
+                    &mut logi_snapshot,
+                    &mut belt_snapshot,
+                    &mut machine_state,
+                    &mut worker_deltas,
+                );
 
-            // 6. Drop the results for the main thread
-            if let Ok(mut box_) = results.lock() {
-                *box_ = Some(TickResults {
-                    generation,
-                    machines: machine_state.into_iter().collect(),
-                    belts: belt_snapshot.into_iter().collect(),
-                    logistics: logi_snapshot.into_iter().collect(),
-                });
+                (machine_state, belt_snapshot, logi_snapshot, worker_deltas)
+            }));
+
+            // 6. Drop the results for the main thread (only on success: a
+            // contained panic publishes nothing).
+            if let Ok((machine_state, belt_snapshot, logi_snapshot, worker_deltas)) = outcome {
+                if let Ok(mut box_) = results.lock() {
+                    *box_ = Some(TickResults {
+                        generation,
+                        machines: machine_state.into_iter().collect(),
+                        belts: belt_snapshot.into_iter().collect(),
+                        logistics: logi_snapshot.into_iter().collect(),
+                        deltas: worker_deltas,
+                    });
+                }
             }
             in_progress.store(false, Ordering::Release);
         });
@@ -1115,8 +1745,14 @@ impl FactorySim {
                         self.logistics.add_node(node);
                     }
                 }
+                // F04 step 4: the worker deltas publish together with the
+                // snapshots — same generation gate, same fate when stale.
+                for delta in results.deltas {
+                    self.delta_queue.push(delta);
+                }
             }
-            // Else: stale results (mutation during the tick) — dropped.
+            // Else: stale results (mutation during the tick) — snapshots and
+            // deltas drop together.
         }
     }
 
@@ -1134,6 +1770,99 @@ impl FactorySim {
             }
         }
         self.apply_results();
+    }
+}
+
+/// The validated poststate of one machine cycle (F08 §4.6 operation
+/// result payload). `input_slots`/`output_slots` carry the full poststate
+/// slot values `(slot_index, item_id, count)` for the native apply plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CyclePoststate {
+    pub input: [ItemStack; 4],
+    pub output: [ItemStack; 4],
+    pub state: MachineState,
+    pub progress: u32,
+    pub input_slots: [(u32, u16, u16); 4],
+    pub output_slots: [(u32, u16, u16); 4],
+}
+
+/// The result of one `RecipeCycleOperation` dry run: the status
+/// (`OP_STATUS_*`) plus the poststate when applied.
+#[derive(Debug, Clone)]
+pub struct CycleDryRun {
+    pub status: u32,
+    pub poststate: Option<CyclePoststate>,
+}
+
+/// What a restore applied (bounded counters; the adapter logs them).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PersistenceRestoreReport {
+    pub machines_applied: usize,
+    pub machines_created: usize,
+    pub machines_skipped: usize,
+    pub belts_applied: usize,
+    pub belts_created: usize,
+    pub logistics_applied: usize,
+    pub logistics_skipped: usize,
+    pub power_applied: usize,
+    pub power_skipped: usize,
+    pub fluid_applied: usize,
+    pub fluid_skipped: usize,
+    pub progression_applied: bool,
+    pub statistics_validated: bool,
+    pub next_intent_id: u64,
+}
+
+// Fail-closed discriminant converters: restore never fabricates state for an
+// unknown discriminant (the record is skipped and counted).
+
+fn machine_type_from_u32(v: u32) -> Option<MachineType> {
+    match v {
+        0 => Some(MachineType::Miner),
+        1 => Some(MachineType::Furnace),
+        2 => Some(MachineType::Assembler),
+        3 => Some(MachineType::Generator),
+        4 => Some(MachineType::ElectricFurnace),
+        5 => Some(MachineType::Mixer),
+        6 => Some(MachineType::Refinery),
+        7 => Some(MachineType::Enricher),
+        8 => Some(MachineType::Boiler),
+        9 => Some(MachineType::Purifier),
+        _ => None,
+    }
+}
+
+fn machine_state_from_u32(v: u32) -> Option<MachineState> {
+    match v {
+        0 => Some(MachineState::Idle),
+        1 => Some(MachineState::Running),
+        2 => Some(MachineState::NoInput),
+        3 => Some(MachineState::OutputFull),
+        4 => Some(MachineState::NoPower),
+        _ => None,
+    }
+}
+
+fn belt_direction_from_u8(v: u8) -> Option<BeltDirection> {
+    match v {
+        0 => Some(BeltDirection::North),
+        1 => Some(BeltDirection::East),
+        2 => Some(BeltDirection::South),
+        3 => Some(BeltDirection::West),
+        4 => Some(BeltDirection::Up),
+        5 => Some(BeltDirection::Down),
+        _ => None,
+    }
+}
+
+fn fluid_type_from_u8(v: u8) -> Option<FluidType> {
+    match v {
+        0 => Some(FluidType::None),
+        1 => Some(FluidType::Water),
+        2 => Some(FluidType::Steam),
+        3 => Some(FluidType::CrudeOil),
+        4 => Some(FluidType::Fuel),
+        _ => None,
     }
 }
 

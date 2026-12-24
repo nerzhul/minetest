@@ -147,3 +147,6 @@ lib/irrlichtmt
 client/mod_storage.sqlite
 
 factory_rust/target/
+
+# Corrosion build artifacts (generated)
+_deps/

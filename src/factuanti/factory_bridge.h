@@ -17,6 +17,27 @@
 // Déclarations FFI — phase 2, écrites à la main (cbindgen plus tard).
 extern "C" {
 
+// F02 step 5: the typed inventory-edit veto query (mirrors the Rust
+// #[repr(C)] FactoryInventoryVetoPod — 36 bytes, pinned by the C++ ABI
+// static_asserts in src/test/test_factuanti.cpp).
+struct FactoryInventoryVetoPod {
+	int16_t x;
+	int16_t y;
+	int16_t z;
+	int16_t _pad;
+	uint8_t list_name[16]; // NUL-terminated
+	uint32_t role;         // 0 = source (take), 1 = destination (put)
+	uint16_t item_id;
+	uint16_t count;
+	uint32_t _pad2;
+};
+
+/// The typed Rust veto for one NODEMETA list of a client inventory action
+/// (F02 step 5). Returns 1 allow, 0 deny (fail-closed).
+uint8_t factory_inventory_edit_veto_locked(void *handle,
+		const FactoryInventoryVetoPod *pod);
+
+
 struct FactoryHandle;
 
 // --- Phase 0 : cycle de vie ---
@@ -283,6 +304,9 @@ bool factory_set_miner_target(FactoryHandle *handle, int16_t x, int16_t y,
 // Registre d'items (mapping item_id ↔ nom).
 const char *factory_item_name(uint16_t item_id);
 uint32_t factory_item_count();
+/// Registry id of the item `name` (0 when unknown) — the F08 adapter capture
+/// path maps engine stack names back to registry ids.
+uint16_t factory_item_id_from_name(const char *name);
 // Taille de l'espace d'ids (id max + 1) : les ids sont épars (bruts 200-259,
 // gangue 260), donc factory_item_count() tronquerait les ids élevés.
 uint32_t factory_item_id_space();
@@ -324,6 +348,8 @@ NodeRegInfoPod factory_node_registration_info(const char *name);
 class ServerEnvironment;
 class PlayerSAO;
 
+struct InventoryAction;
+
 namespace factuanti {
 
 /// Détermine le type de machine (MTP_*) à partir du nom du node.
@@ -338,6 +364,16 @@ struct CommandResult {
 	std::string formname;
 };
 
+class FactoryBridge;
+
+/// F02 step 5: the typed Rust veto for one inventory action. Collects every
+/// NODEMETA list of the action and asks Rust; a single denial rejects the
+/// whole action (fail-closed without a bridge on the Factuanti surface).
+/// Actions without any NODEMETA location are always allowed. Returns true
+/// when the action may apply.
+bool vetoInventoryAction(const FactoryBridge *bridge,
+		const InventoryAction *action);
+
 class FactoryBridge {
 public:
 	FactoryBridge();
@@ -348,6 +384,9 @@ public:
 	FactoryBridge &operator=(const FactoryBridge &) = delete;
 
 	bool isInitialized() const { return m_handle != nullptr; }
+
+	/// The Rust simulation handle (F08 persistence adapter + batch boundary).
+	FactoryHandle *getHandle() const { return m_handle; }
 
 	std::string getRustVersion() const;
 

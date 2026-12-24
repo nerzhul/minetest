@@ -158,6 +158,22 @@ void untrackFormspec(FactoryBridge *bridge, uint16_t peer_id, v3s16 pos)
 	}
 }
 
+std::string stampFormspecVersion(const std::string &formspec)
+{
+	if (formspec.empty()) {
+		return formspec;
+	}
+	// A leading version tag is replaced; otherwise the tag is prepended.
+	static const std::string prefix = "formspec_version[";
+	if (formspec.compare(0, prefix.size(), prefix) == 0) {
+		const size_t close = formspec.find(']', prefix.size());
+		if (close != std::string::npos) {
+			return "formspec_version[1]" + formspec.substr(close + 1);
+		}
+	}
+	return "formspec_version[1]" + formspec;
+}
+
 void refreshOpenFormspecs(FactoryBridge *bridge, ServerEnvironment *env,
 		const std::function<bool(uint16_t, const std::string &,
 				const std::string &)> &resend)
@@ -173,6 +189,9 @@ void refreshOpenFormspecs(FactoryBridge *bridge, ServerEnvironment *env,
 		// la dernière soumission), puis régénération du formspec.
 		syncMachineInventories(bridge, env, e.pos);
 		std::string formspec = getFormspecForNode(bridge, env, e.pos);
+		// F02 step 1: every emitted Factuanti form carries the fixed v1
+		// tag (stamped here and at the interact send site).
+		formspec = stampFormspecVersion(formspec);
 
 		bool prune = false;
 		if (formspec.empty()) {

@@ -20,6 +20,7 @@
 #include "sound_spec.h"
 #ifdef BUILD_FACTUANTI_RUST
 #include "factuanti/factory_bridge.h"
+#include "factuanti/persistence.h"
 #endif
 #include <atomic>
 #include <csignal>
@@ -734,6 +735,14 @@ private:
 	// Factuanti: compteur de rafraîchissement des formspecs ouverts
 	// (~2 Hz à 20 TPS — un refresh par 10 steps).
 	u32 m_factory_formspec_counter = 0;
+
+	// F08: NativePersistenceAdapter — snapshot/journal lifecycle, startup
+	// recovery and the drained-batch substrate. Created in Server::init()
+	// (recovery runs BEFORE any new mutation), checkpointed in
+	// Server::AsyncRunStep().
+	std::unique_ptr<factuanti::NativePersistenceAdapter> m_persistence;
+	u32 m_factory_persistence_counter = 0;
+	bool m_factory_persistence_warned = false;
 #endif
 
 	// Item definition manager

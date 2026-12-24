@@ -362,8 +362,164 @@ impl PlayerStore {
     }
 }
 
+// === Journal store images (§4.6) =============================================
+//
+// A prepared record carries each touched store's canonical preimage/postimage
+// bytes and their domain-separated hashes. These images are temporary recovery
+// data, not a second authoritative inventory/deposit counter (§4.6).
+
+/// The domain-separated hash of canonical store bytes for a store class
+/// (§4.4): map blocks and player stores never collide. Unknown classes are a
+/// typed error, never a fabricated hash.
+pub fn canonical_store_hash(
+    store_class: u32,
+    canonical_bytes: &[u8],
+) -> Result<[u8; SHA256_LEN], PersistenceError> {
+    match store_class {
+        super::manifest::STORE_CLASS_MAP_BLOCK => Ok(sha256_domain(MAP_DOMAIN, canonical_bytes)),
+        super::manifest::STORE_CLASS_PLAYER => Ok(sha256_domain(PLAYER_DOMAIN, canonical_bytes)),
+        _ => Err(PersistenceError::BadHeader),
+    }
+}
+
+/// Fixed bytes per store-image entry header: class(4) + version(4) +
+/// key_len(4) + reserved(4) + preimage_len(8) + postimage_len(8) +
+/// preimage_sha256(32) + postimage_sha256(32).
+const STORE_IMAGE_FIXED_BYTES: usize = 4 + 4 + 4 + 4 + 8 + 8 + SHA256_LEN + SHA256_LEN;
+
+/// One touched store's canonical pre/postimage pair (§4.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreImage {
+    /// 0 = map block, 1 = player (§4.5).
+    pub store_class: u32,
+    /// The canonical version of this store class.
+    pub store_version: u32,
+    /// The store key (map block position bytes, or the canonical player id).
+    pub key: Vec<u8>,
+    /// Canonical preimage bytes (state before the batch).
+    pub preimage: Vec<u8>,
+    /// Canonical postimage bytes (state the batch produces).
+    pub postimage: Vec<u8>,
+    /// Domain-separated hash of the preimage.
+    pub preimage_sha256: [u8; SHA256_LEN],
+    /// Domain-separated hash of the postimage.
+    pub postimage_sha256: [u8; SHA256_LEN],
+}
+
+impl StoreImage {
+    /// Build an image entry from canonical bytes, computing the
+    /// domain-separated hashes (§4.4).
+    pub fn new(
+        store_class: u32,
+        store_version: u32,
+        key: Vec<u8>,
+        preimage: Vec<u8>,
+        postimage: Vec<u8>,
+    ) -> Result<Self, PersistenceError> {
+        Ok(Self {
+            store_class,
+            store_version,
+            key,
+            preimage_sha256: canonical_store_hash(store_class, &preimage)?,
+            postimage_sha256: canonical_store_hash(store_class, &postimage)?,
+            preimage,
+            postimage,
+        })
+    }
+}
+
+/// The canonical store-image list of a prepared payload (§4.6). Entries are
+/// sorted by `(store_class, key)` on encode for deterministic bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoreImageList {
+    pub images: Vec<StoreImage>,
+}
+
+impl StoreImageList {
+    /// Encode the store-image list (§4.6): a count then the sorted entries.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PersistenceError> {
+        let mut sorted = self.images.clone();
+        sorted.sort_by(|a, b| {
+            a.store_class
+                .cmp(&b.store_class)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        let mut bound = 4usize; // count
+        for image in &sorted {
+            bound = bound
+                .checked_add(STORE_IMAGE_FIXED_BYTES)
+                .and_then(|n| n.checked_add(image.key.len()))
+                .and_then(|n| n.checked_add(image.preimage.len()))
+                .and_then(|n| n.checked_add(image.postimage.len()))
+                .ok_or(PersistenceError::Overflow)?;
+        }
+        let mut w = LeWriter::new(bound);
+        let count = u32::try_from(sorted.len()).map_err(|_| PersistenceError::BadCount)?;
+        w.write_u32(count)?;
+        for image in &sorted {
+            w.write_u32(image.store_class)?;
+            w.write_u32(image.store_version)?;
+            let key_len = u32::try_from(image.key.len()).map_err(|_| PersistenceError::BadCount)?;
+            w.write_u32(key_len)?;
+            w.write_u32(0)?; // reserved (§4.6)
+            w.write_bytes(&image.key)?;
+            let pre_len =
+                u64::try_from(image.preimage.len()).map_err(|_| PersistenceError::BadCount)?;
+            w.write_u64(pre_len)?;
+            let post_len =
+                u64::try_from(image.postimage.len()).map_err(|_| PersistenceError::BadCount)?;
+            w.write_u64(post_len)?;
+            w.write_bytes(&image.preimage_sha256)?;
+            w.write_bytes(&image.postimage_sha256)?;
+            w.write_bytes(&image.preimage)?;
+            w.write_bytes(&image.postimage)?;
+        }
+        Ok(w.into_inner())
+    }
+
+    /// Decode + validate the store-image list (§4.6). The entry count is
+    /// prevalidated against the remaining buffer before allocation; hashes are
+    /// re-derived from the bytes and must match (tamper detection).
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PersistenceError> {
+        let mut r = LeReader::new(bytes);
+        let count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+        prevalidate_count(count, STORE_IMAGE_FIXED_BYTES, r.remaining())?;
+        let mut images = Vec::with_capacity(count);
+        for _ in 0..count {
+            let store_class = r.read_u32()?;
+            let store_version = r.read_u32()?;
+            let key_len = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+            let _reserved = r.read_u32()?;
+            let key = r.read_vec(key_len)?;
+            let pre_len = usize::try_from(r.read_u64()?).unwrap_or(usize::MAX);
+            let post_len = usize::try_from(r.read_u64()?).unwrap_or(usize::MAX);
+            let preimage_sha256 = r.read_array()?;
+            let postimage_sha256 = r.read_array()?;
+            let preimage = r.read_vec(pre_len)?;
+            let postimage = r.read_vec(post_len)?;
+            // The recorded hashes must match the bytes they claim (§4.4).
+            let expected_pre = canonical_store_hash(store_class, &preimage)?;
+            let expected_post = canonical_store_hash(store_class, &postimage)?;
+            if preimage_sha256 != expected_pre || postimage_sha256 != expected_post {
+                return Err(PersistenceError::ChecksumMismatch);
+            }
+            images.push(StoreImage {
+                store_class,
+                store_version,
+                key,
+                preimage,
+                postimage,
+                preimage_sha256,
+                postimage_sha256,
+            });
+        }
+        Ok(Self { images })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::manifest::{STORE_CLASS_MAP_BLOCK, STORE_CLASS_PLAYER};
     use super::super::sha256;
     use super::*;
 
@@ -507,5 +663,74 @@ mod tests {
         // Chop into the node list.
         let truncated = &bytes[..bytes.len() - 4];
         assert!(MapBlockStore::from_canonical_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn store_image_list_round_trip_and_sorting() {
+        let map_image = StoreImage::new(
+            STORE_CLASS_MAP_BLOCK,
+            STORE_VERSION,
+            vec![1, 2, 3],
+            b"pre".to_vec(),
+            b"post".to_vec(),
+        )
+        .unwrap();
+        let player_image = StoreImage::new(
+            STORE_CLASS_PLAYER,
+            STORE_VERSION,
+            b"pid".to_vec(),
+            b"pre2".to_vec(),
+            b"post2".to_vec(),
+        )
+        .unwrap();
+        // Deliberately unsorted: the player entry first.
+        let list = StoreImageList {
+            images: vec![player_image.clone(), map_image.clone()],
+        };
+        let bytes = list.canonical_bytes().unwrap();
+        let decoded = StoreImageList::from_canonical_bytes(&bytes).unwrap();
+        // Sorted by (store_class, key): map block (0) before player (1).
+        assert_eq!(decoded.images[0].store_class, STORE_CLASS_MAP_BLOCK);
+        assert_eq!(decoded.images[1].store_class, STORE_CLASS_PLAYER);
+        assert_eq!(decoded.images[0].preimage, b"pre");
+        assert_eq!(decoded.images[1].postimage, b"post2");
+        // Re-encoding is byte-identical (canonical).
+        assert_eq!(decoded.canonical_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn store_image_list_detects_hash_tamper() {
+        let image = StoreImage::new(
+            STORE_CLASS_MAP_BLOCK,
+            STORE_VERSION,
+            vec![9],
+            b"pre".to_vec(),
+            b"post".to_vec(),
+        )
+        .unwrap();
+        let list = StoreImageList {
+            images: vec![image],
+        };
+        let mut bytes = list.canonical_bytes().unwrap();
+        // Tamper with a postimage byte (the last byte of the image): the
+        // recorded postimage hash no longer matches.
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        assert_eq!(
+            StoreImageList::from_canonical_bytes(&bytes),
+            Err(PersistenceError::ChecksumMismatch)
+        );
+    }
+
+    #[test]
+    fn canonical_store_hash_rejects_unknown_class() {
+        assert_eq!(
+            canonical_store_hash(77, b"bytes"),
+            Err(PersistenceError::BadHeader)
+        );
+        // The same bytes hash differently per class (domain separation).
+        let map_h = canonical_store_hash(STORE_CLASS_MAP_BLOCK, b"x").unwrap();
+        let player_h = canonical_store_hash(STORE_CLASS_PLAYER, b"x").unwrap();
+        assert_ne!(map_h, player_h);
     }
 }

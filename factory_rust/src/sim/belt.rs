@@ -16,7 +16,6 @@ use super::delta::{BeltItem, DeltaPayload, DeltaType, InventoryPayload, SimDelta
 use super::logistics::LogisticsNode;
 use super::machine::{stack_limit, ItemStack, Machine};
 use super::{BeltDirection, BlockPos};
-use crossbeam::queue::SegQueue;
 use std::collections::HashMap;
 
 /// belt_mk1 speed: 8 units/tick -> crosses 255 in ~32 ticks (1.6s).
@@ -261,7 +260,7 @@ const EJECT_OFFSETS: [[i16; 3]; 6] = [
 pub fn eject_machine_outputs(
     machines: &mut HashMap<BlockPos, Machine>,
     belts: &mut HashMap<BlockPos, Belt>,
-    delta_queue: &SegQueue<SimDelta>,
+    deltas: &mut Vec<SimDelta>,
 ) {
     // Pass 1: collect outputs pending ejection (immutable borrow — then
     // eject one by one with sequential borrows).
@@ -296,7 +295,7 @@ pub fn eject_machine_outputs(
                     if let Some(machine) = machines.get_mut(&source_pos) {
                         if remove_from_machine_output(machine, out_idx, count) {
                             // C++ view: remove from the node "output" list
-                            delta_queue.push(SimDelta::inventory_take(
+                            deltas.push(SimDelta::inventory_take(
                                 source_pos,
                                 item_id,
                                 count,
@@ -320,8 +319,7 @@ pub fn eject_machine_outputs(
                     if let Some(machine) = machines.get_mut(&source_pos) {
                         if remove_from_machine_output(machine, out_idx, count) {
                             // C++ view: add to the target node "input" list
-                            delta_queue
-                                .push(SimDelta::inventory_put(target, item_id, count, 0, slot));
+                            deltas.push(SimDelta::inventory_put(target, item_id, count, 0, slot));
                         }
                     }
                     break;
@@ -345,7 +343,7 @@ pub fn tick_belts(
     belts: &mut HashMap<BlockPos, Belt>,
     machines: &mut HashMap<BlockPos, Machine>,
     logistics: &mut HashMap<BlockPos, LogisticsNode>,
-    delta_queue: &SegQueue<SimDelta>,
+    deltas: &mut Vec<SimDelta>,
 ) {
     // Deterministic order (sorted positions) for fair transfers and
     // reproducible tests.
@@ -357,9 +355,9 @@ pub fn tick_belts(
 
     for &pos in &belt_positions {
         if let Some(belt) = belts.get_mut(&pos) {
-            let (deltas, arrived) = belt.tick();
-            for delta in deltas {
-                delta_queue.push(delta);
+            let (tick_deltas, arrived) = belt.tick();
+            for delta in tick_deltas {
+                deltas.push(delta);
             }
             let target = belt.target_pos();
             for item in arrived {
@@ -371,13 +369,7 @@ pub fn tick_belts(
     // Pass 2: resolve transfers.
     for (item, source_pos, target_pos) in pending_transfers {
         resolve_transfer(
-            belts,
-            machines,
-            logistics,
-            item,
-            source_pos,
-            target_pos,
-            delta_queue,
+            belts, machines, logistics, item, source_pos, target_pos, deltas,
         );
     }
 }
@@ -391,7 +383,7 @@ fn resolve_transfer(
     item: BeltItem,
     source_pos: BlockPos,
     target_pos: BlockPos,
-    delta_queue: &SegQueue<SimDelta>,
+    deltas: &mut Vec<SimDelta>,
 ) {
     // Case 1: target is a belt -> try_insert
     if belts.contains_key(&target_pos) {
@@ -435,7 +427,7 @@ fn resolve_transfer(
             insert_into_machine_input(target_machine, item.item_id, item.count)
         };
         if let Some(slot) = slot {
-            delta_queue.push(SimDelta::inventory_put(
+            deltas.push(SimDelta::inventory_put(
                 target_pos,
                 item.item_id,
                 item.count,
@@ -454,7 +446,7 @@ fn resolve_transfer(
     // Case 3: target is a chest (or other node with an inventory, outside
     // the simulation) -> generic InventoryPut delta; the C++ checks whether
     // the node has an inventory and where the item lands.
-    delta_queue.push(SimDelta {
+    deltas.push(SimDelta {
         delta_type: DeltaType::InventoryPut,
         pos: target_pos,
         payload: DeltaPayload {

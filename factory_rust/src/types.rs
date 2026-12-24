@@ -6,6 +6,7 @@
 // conversion is done on the C++ side (node_registration.cpp).
 
 use std::os::raw::c_char;
+use std::os::raw::c_void;
 
 /// Node drawtype (POD ABI — see node_registration.h on the C++ side).
 #[repr(C)]
@@ -240,4 +241,282 @@ pub struct NodeRegInfoPod {
     pub fluid_type: u8,
     /// LogisticsType value, or 255 when the node is not a logistics node.
     pub logistics_type: u8,
+}
+
+// === F08/F04 persistence and drained-batch PODs =============================
+//
+// The FFI surface for the F08 persistence lifecycle and the F04/F08 drained
+// batch boundary (guide 11a §0.3). All variable-length data crosses as
+// pointer+length pairs owned by the CALLER and valid only during the
+// synchronous call; results that must outlive a call use fixed-size inline
+// fields or subsequent guarded calls (no dangling pointers).
+
+/// A raw map node in engine index order (§4.4): content id + param1/param2.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryRawNodePod {
+    pub content_id: u32,
+    pub param1: u8,
+    pub param2: u8,
+    pub _pad: u8,
+}
+
+/// One raw node-metadata key/value field (§4.4).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryRawMetaPod {
+    pub key: *const u8,
+    pub key_len: u32,
+    pub value: *const u8,
+    pub value_len: u32,
+}
+
+/// One raw inventory slot (§4.4): index + item id + count. Item metadata is
+/// empty in the WP1 batch path (cycle operations never write item metadata).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryRawSlotPod {
+    pub slot_index: u32,
+    pub item_id: u32,
+    pub count: u32,
+    pub _pad: u32,
+}
+
+/// One raw inventory list (§4.4). `list_size` is the full list size (layout
+/// change detection for player stores); `slots` carries the (touched for
+/// players / all for map blocks) slots.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryRawListPod {
+    pub name: *const u8,
+    pub name_len: u32,
+    pub list_size: u32,
+    pub slot_count: u32,
+    pub slots: *const FactoryRawSlotPod,
+}
+
+/// Raw engine fields of a map block store (§4.4): the block's nodes in
+/// deterministic engine index order, gameplay metadata and inventory lists.
+/// Per-node nodemeta fields use the adapter's key convention
+/// `pos(12 bytes LE i32×3) || 0x00 || field/list name` so one block store
+/// carries every node's metadata unambiguously. All pointers are C++-owned
+/// and valid only during the synchronous call.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryRawMapBlockPod {
+    pub nodes: *const FactoryRawNodePod,
+    pub node_count: u32,
+    pub metadata: *const FactoryRawMetaPod,
+    pub metadata_count: u32,
+    pub lists: *const FactoryRawListPod,
+    pub list_count: u32,
+}
+
+/// Raw engine fields of a touched player store (§4.4): only the touched
+/// lists and slots (untouched slot contents never enter a hash).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryRawPlayerPod {
+    pub lists: *const FactoryRawListPod,
+    pub list_count: u32,
+}
+
+/// The store provider callback (F08 recovery probe / readback capture): C++
+/// fills `out_map` (store_class 0) or `out_player` (store_class 1) with the
+/// raw engine fields of the store (class, key). Returns 1 when the store is
+/// readable, 0 when unreadable/absent. `user_data` is the caller's context
+/// pointer. Pointers in the out PODs are C++-owned and must remain valid
+/// until the calling FFI function returns (member scratch, not stack).
+pub type FactoryStoreProviderFn = unsafe extern "C" fn(
+    store_class: u32,
+    key: *const u8,
+    key_len: u32,
+    out_map: *mut FactoryRawMapBlockPod,
+    out_player: *mut FactoryRawPlayerPod,
+    user_data: *mut c_void,
+) -> u8;
+
+/// The store applier callback (prepared-batch roll-forward): Rust decodes the
+/// store's canonical postimage and hands the raw engine fields to C++ during
+/// the call; C++ applies the field-scoped postimage to the engine. Returns 1
+/// applied, 0 failed. `user_data` is the caller's context pointer.
+pub type FactoryStoreApplierFn = unsafe extern "C" fn(
+    store_class: u32,
+    key: *const u8,
+    key_len: u32,
+    map_block: *const FactoryRawMapBlockPod,
+    player: *const FactoryRawPlayerPod,
+    user_data: *mut c_void,
+) -> u8;
+
+/// One drained-batch hint (F04/F08 §0.3), collected OUTSIDE the locks.
+/// `kind` 1 = RecipeCycleOperation (a machine cycle completed). Positions are
+/// machine block positions.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryBatchOpPod {
+    pub kind: u32,
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+    pub _pad: u16,
+}
+
+/// One native inventory write of the approved poststate: the full slot value
+/// for (list, slot) of the machine at (x, y, z). `list_name` is NUL-terminated
+/// ("input"/"output"); the C++ sets the nodemeta stack to exactly this value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryInvWritePod {
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+    pub _pad: i16,
+    pub list_name: [u8; 16],
+    pub slot_index: u32,
+    pub item_id: u32,
+    pub count: u32,
+}
+
+/// One touched native store of a prepared batch (readback verification):
+/// the store identity plus the domain-separated postimage hash (§4.4) to
+/// verify after apply + grouped durable save. Map block keys are 12 bytes
+/// (3 × i32 LE block coordinates); player keys are the canonical player id.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryStoreRefPod {
+    pub store_class: u32,
+    pub key: [u8; 24],
+    pub key_len: u32,
+    pub postimage_hash: [u8; 32],
+}
+
+/// The prepare result (F08 §4.6): status + batch identity + the approved
+/// native apply plan. `stores`/`writes` point to C++-owned buffers of
+/// `stores_cap`/`writes_cap` entries; Rust fills at most the capacity and
+/// reports the true counts. A count above capacity is a typed refusal
+/// (status 3), never a truncation.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryBatchPrepareOutPod {
+    /// 0 ok, 1 refused (no operation applied), 2 read-only, 3 cap exceeded,
+    /// 4 invalid operation, 5 persistence not initialized.
+    pub status: u32,
+    pub batch_id: u64,
+    /// The prepared record's trailer hash (referenced by the commit).
+    pub prepared_hash: [u8; 32],
+    pub store_count: u32,
+    pub write_count: u32,
+    pub stores: *mut FactoryStoreRefPod,
+    pub stores_cap: u32,
+    pub writes: *mut FactoryInvWritePod,
+    pub writes_cap: u32,
+}
+
+/// The recovery result (F08 §6.1): scalars only — the Loaded path is applied
+/// to the simulation inside the call, and the Prepared path is driven by
+/// subsequent guarded calls (no cross-call pointers).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryRecoverOutPod {
+    /// 0 fresh, 1 loaded, 2 prepared, 3 quarantined.
+    pub plan: u32,
+    /// QuarantineReason discriminant (plan == 3).
+    pub quarantine_reason: u32,
+    /// 0 roll-forward, 1 commit-only (plan == 2).
+    pub prepared_resolution: u32,
+    /// Roll-forward store count (plan == 2).
+    pub prepared_store_count: u32,
+    /// Every touched store to verify before the sole commit append
+    /// (plan == 2; `factory_prepared_verify_store` indexes them).
+    pub verification_store_count: u32,
+    /// The journal valid prefix (plan == 2).
+    pub journal_valid_bytes: u64,
+    pub next_intent_id: u64,
+    pub committed_through_batch: u64,
+    /// Restore report counters (plan == 1; diagnostics for the adapter log).
+    pub machines_applied: u32,
+    pub machines_created: u32,
+    pub belts_applied: u32,
+    pub belts_created: u32,
+    pub logistics_applied: u32,
+    pub power_applied: u32,
+    pub fluid_applied: u32,
+    pub progression_applied: u8,
+    pub _pad: [u8; 7],
+}
+
+/// The persistence status (diagnostics/logging; F17 stats subset).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryPersistenceStatusPod {
+    pub read_only: u8,
+    pub quarantine_reason: u32,
+    pub retention_bytes: u64,
+    pub next_intent_id: u64,
+    pub committed_through_batch: u64,
+    pub initialized: u8,
+    pub _pad: [u8; 3],
+}
+
+#[cfg(test)]
+mod persistence_pod_layout_tests {
+    //! ABI guards: the C++ mirrors in `src/factuanti/factory_persistence.h`
+    //! must match these layouts byte-for-byte (the C++ static_asserts pin the
+    //! same values; a change breaks one side immediately — by design).
+    use super::*;
+
+    #[test]
+    fn raw_store_pod_layout() {
+        assert_eq!(std::mem::size_of::<FactoryRawNodePod>(), 8);
+        assert_eq!(std::mem::align_of::<FactoryRawNodePod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryRawMetaPod>(), 32);
+        assert_eq!(std::mem::align_of::<FactoryRawMetaPod>(), 8);
+        assert_eq!(std::mem::size_of::<FactoryRawSlotPod>(), 16);
+        assert_eq!(std::mem::align_of::<FactoryRawSlotPod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryRawListPod>(), 32);
+        assert_eq!(std::mem::align_of::<FactoryRawListPod>(), 8);
+        assert_eq!(std::mem::size_of::<FactoryRawMapBlockPod>(), 48);
+        assert_eq!(std::mem::align_of::<FactoryRawMapBlockPod>(), 8);
+        assert_eq!(std::mem::size_of::<FactoryRawPlayerPod>(), 16);
+        assert_eq!(std::mem::align_of::<FactoryRawPlayerPod>(), 8);
+    }
+
+    #[test]
+    fn batch_pod_layout() {
+        assert_eq!(std::mem::size_of::<FactoryBatchOpPod>(), 12);
+        assert_eq!(std::mem::align_of::<FactoryBatchOpPod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryInvWritePod>(), 36);
+        assert_eq!(std::mem::align_of::<FactoryInvWritePod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryStoreRefPod>(), 64);
+        assert_eq!(std::mem::align_of::<FactoryStoreRefPod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryBatchPrepareOutPod>(), 88);
+        assert_eq!(std::mem::align_of::<FactoryBatchPrepareOutPod>(), 8);
+    }
+
+    #[test]
+    fn recovery_pod_layout() {
+        assert_eq!(std::mem::size_of::<FactoryRecoverOutPod>(), 88);
+        assert_eq!(std::mem::align_of::<FactoryRecoverOutPod>(), 8);
+        assert_eq!(std::mem::size_of::<FactoryPersistenceStatusPod>(), 40);
+        assert_eq!(std::mem::align_of::<FactoryPersistenceStatusPod>(), 8);
+    }
+}
+
+/// The typed inventory-edit veto query (F02 step 5): one NODEMETA list of a
+/// client inventory action. `role` 0 = the list is the action's SOURCE (take
+/// from), 1 = DESTINATION (put into).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryInventoryVetoPod {
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+    pub _pad: i16,
+    /// NUL-terminated list name ("input"/"output").
+    pub list_name: [u8; 16],
+    pub role: u32,
+    pub item_id: u16,
+    pub count: u16,
+    pub _pad2: u32,
 }

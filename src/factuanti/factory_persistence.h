@@ -1,0 +1,225 @@
+// F08 persistence FFI declarations (guide 11a F08 §4.6/§5, §0.3 drained
+// batch boundary). The POD structs mirror the Rust `#[repr(C)]` types in
+// `factory_rust/src/types.rs` byte-for-byte — keep the two in sync.
+//
+// Store key conventions (adapter-level contract):
+// - map block store key: 12 bytes = 3 × i32 LE block coordinates;
+// - per-node nodemeta entries inside a block store use the key/list-name
+//   convention `pos(12 bytes LE i32×3) || 0x00 || field-or-list name`.
+//
+// Callback contract: the provider/applier callbacks run inside the locked
+// FFI scope and must not re-enter the FFI. Buffers the out PODs point to
+// must remain valid until the calling FFI function returns (use member
+// scratch, not stack locals).
+
+#pragma once
+
+#include <cstdint>
+
+extern "C" {
+
+// === Raw store capture PODs (§4.4) ==========================================
+
+struct FactoryRawNodePod {
+	uint32_t content_id;
+	uint8_t param1;
+	uint8_t param2;
+	uint8_t _pad;
+};
+
+struct FactoryRawMetaPod {
+	const uint8_t *key;
+	uint32_t key_len;
+	const uint8_t *value;
+	uint32_t value_len;
+};
+
+struct FactoryRawSlotPod {
+	uint32_t slot_index;
+	uint32_t item_id;
+	uint32_t count;
+	uint32_t _pad;
+};
+
+struct FactoryRawListPod {
+	const uint8_t *name;
+	uint32_t name_len;
+	uint32_t list_size;
+	uint32_t slot_count;
+	const FactoryRawSlotPod *slots;
+};
+
+struct FactoryRawMapBlockPod {
+	const FactoryRawNodePod *nodes;
+	uint32_t node_count;
+	const FactoryRawMetaPod *metadata;
+	uint32_t metadata_count;
+	const FactoryRawListPod *lists;
+	uint32_t list_count;
+};
+
+struct FactoryRawPlayerPod {
+	const FactoryRawListPod *lists;
+	uint32_t list_count;
+};
+
+/// The store provider callback: fill `out_map` (class 0) or `out_player`
+/// (class 1) with the raw engine fields of the store. Returns 1 when the
+/// store is readable, 0 when unreadable/absent.
+typedef uint8_t (*FactoryStoreProviderFn)(uint32_t store_class,
+		const uint8_t *key, uint32_t key_len,
+		FactoryRawMapBlockPod *out_map,
+		FactoryRawPlayerPod *out_player,
+		void *user_data);
+
+/// The store applier callback: Rust decoded the store's canonical postimage
+/// and hands the raw engine fields; apply them to the engine. Returns 1
+/// applied, 0 failed.
+typedef uint8_t (*FactoryStoreApplierFn)(uint32_t store_class,
+		const uint8_t *key, uint32_t key_len,
+		const FactoryRawMapBlockPod *map_block,
+		const FactoryRawPlayerPod *player,
+		void *user_data);
+
+// === Batch boundary PODs (§0.3/§4.6) ========================================
+
+/// One drained-batch hint (collected OUTSIDE the locks). kind 1 =
+/// RecipeCycleOperation.
+struct FactoryBatchOpPod {
+	uint32_t kind;
+	int16_t x;
+	int16_t y;
+	int16_t z;
+	uint16_t _pad;
+};
+
+/// One native inventory write of the approved poststate (full slot value).
+struct FactoryInvWritePod {
+	int16_t x;
+	int16_t y;
+	int16_t z;
+	int16_t _pad;
+	uint8_t list_name[16]; // NUL-terminated ("input"/"output")
+	uint32_t slot_index;
+	uint32_t item_id;
+	uint32_t count;
+};
+
+/// One touched native store of a prepared batch (readback verification).
+struct FactoryStoreRefPod {
+	uint32_t store_class;
+	uint8_t key[24];
+	uint32_t key_len;
+	uint8_t postimage_hash[32];
+};
+
+/// The prepare result: caller-owned `stores`/`writes` buffers with
+/// capacities; Rust fills at most the capacity and reports true counts.
+struct FactoryBatchPrepareOutPod {
+	// 0 ok, 1 refused, 2 read-only, 3 cap exceeded, 4 invalid,
+	// 5 not initialized, 6 internal.
+	uint32_t status;
+	uint64_t batch_id;
+	uint8_t prepared_hash[32];
+	uint32_t store_count;
+	uint32_t write_count;
+	FactoryStoreRefPod *stores;
+	uint32_t stores_cap;
+	FactoryInvWritePod *writes;
+	uint32_t writes_cap;
+};
+
+// === Recovery/status PODs (§6.1) ============================================
+
+/// The recovery result (scalars only; the Loaded path is applied to the
+/// simulation inside the call).
+struct FactoryRecoverOutPod {
+	// 0 fresh, 1 loaded, 2 prepared, 3 quarantined.
+	uint32_t plan;
+	uint32_t quarantine_reason;
+	// 0 roll-forward, 1 commit-only (plan == 2).
+	uint32_t prepared_resolution;
+	uint32_t prepared_store_count;
+	uint32_t verification_store_count;
+	uint64_t journal_valid_bytes;
+	uint64_t next_intent_id;
+	uint64_t committed_through_batch;
+	uint32_t machines_applied;
+	uint32_t machines_created;
+	uint32_t belts_applied;
+	uint32_t belts_created;
+	uint32_t logistics_applied;
+	uint32_t power_applied;
+	uint32_t fluid_applied;
+	uint8_t progression_applied;
+	uint8_t _pad[7];
+};
+
+struct FactoryPersistenceStatusPod {
+	uint8_t read_only;
+	uint32_t quarantine_reason;
+	uint64_t retention_bytes;
+	uint64_t next_intent_id;
+	uint64_t committed_through_batch;
+	uint8_t initialized;
+	uint8_t _pad[3];
+};
+
+// === Functions ===============================================================
+
+/// Attach a persistence manager to a world path (F08 §5 step 1).
+bool factory_persistence_init(void *handle, const char *world_path);
+
+/// Startup recovery. origin: 0 = proven-new world, 1 = existing/unknown.
+/// Returns 0 ok, 1 invalid, 2 internal, 3 read-only, 4 cap, 5 not init.
+uint32_t factory_persistence_recover(void *handle, uint32_t origin,
+		FactoryStoreProviderFn provider, void *provider_user_data,
+		FactoryRecoverOutPod *out);
+
+/// Apply one roll-forward store's postimage (recovery plan 2). Rust writes
+/// the expected postimage hash (32 bytes) to `out_postimage_hash` for
+/// readback verification. Returns 1 applied, 0 failed.
+uint32_t factory_prepared_apply(void *handle, uint32_t store_index,
+		FactoryStoreApplierFn applier, void *user_data,
+		uint8_t *out_postimage_hash);
+
+/// Verify one touched store of the prepared batch against its recorded
+/// postimage hash (provider captures the live store). *out_match receives 1
+/// on match. Returns 0 ok, 1 invalid, 2 internal, 5 not init.
+uint32_t factory_prepared_verify_store(void *handle, uint32_t store_index,
+		FactoryStoreProviderFn provider, void *provider_user_data,
+		uint8_t *out_match);
+
+/// Complete the recovery-resolved prepared batch (sole commit/close path).
+uint32_t factory_persistence_finish_prepared(void *handle);
+
+/// Save a snapshot; writes the snapshot ID. Returns 0 ok / 3 read-only /
+/// 5 not init.
+uint32_t factory_persistence_save_snapshot(void *handle, uint64_t *out_id);
+
+/// Maybe run the 60 s / 8 MiB checkpoint. Returns 1 ran, 0 deferred,
+/// 3 read-only.
+uint32_t factory_persistence_maybe_checkpoint(void *handle);
+
+/// The persistence status. Returns 0 ok, 1 invalid, 5 not init.
+uint32_t factory_persistence_status(void *handle,
+		FactoryPersistenceStatusPod *out);
+
+/// Canonicalize a raw store capture into its domain-separated §4.4 hash
+/// (readback verification). Returns 1 on success, 0 invalid.
+uint8_t factory_canonical_store_hash(uint32_t store_class,
+		const FactoryRawMapBlockPod *map_block,
+		const FactoryRawPlayerPod *player, uint8_t *out_hash);
+
+/// Prepare a drained batch (§0.3). Returns 0 ok (see out->status for the
+/// batch result), 1 invalid args, 2 internal.
+uint32_t factory_batch_prepare_locked(void *handle,
+		const FactoryBatchOpPod *ops, uint32_t op_count,
+		FactoryStoreProviderFn provider, void *provider_user_data,
+		FactoryBatchPrepareOutPod *out);
+
+/// Commit a prepared batch (sole commit/close path). Returns 0 ok,
+/// 1 invalid, 2 internal, 3 read-only, 5 not init.
+uint32_t factory_batch_commit_locked(void *handle, uint64_t batch_id);
+
+} // extern "C"

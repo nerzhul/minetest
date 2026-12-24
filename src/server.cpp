@@ -494,6 +494,19 @@ void Server::init()
 
 	m_game_settings = Settings::createLayer(SL_GAME);
 
+#ifdef BUILD_FACTUANTI_RUST
+	// F08 §6.1: the world-origin evidence for recovery — a world is proven
+	// new when the engine has not initialized it yet (world.mt absent);
+	// loadGameConfAndInitWorld creates it on the first run. An existing
+	// world directory without Rust snapshot/journal files is the legacy
+	// case (read-only quarantine), never a fresh start. The check must run
+	// BEFORE loadGameConfAndInitWorld creates world.mt.
+	const bool proven_new_world =
+			!fs::PathExists(m_path_world + DIR_DELIM "world.mt");
+#else
+	const bool proven_new_world = false;
+#endif
+
 	// Create world if it doesn't exist
 	try {
 		loadGameConfAndInitWorld(m_path_world,
@@ -622,6 +635,43 @@ void Server::init()
 	m_env = new ServerEnvironment(std::move(startup_server_map),
 		this, m_metrics_backend.get());
 	m_env->init();
+
+#ifdef BUILD_FACTUANTI_RUST
+	// F08 §5 step 8: attach the persistence adapter and run the startup
+	// recovery BEFORE any new mutation (the env lock is held above; the
+	// recovery probe reads the live native stores through it).
+	m_persistence = std::make_unique<factuanti::NativePersistenceAdapter>();
+	if (m_factory_bridge &&
+			m_persistence->init(m_factory_bridge->getHandle(), m_env,
+					m_path_world)) {
+		switch (m_persistence->recover(proven_new_world)) {
+		case factuanti::PersistenceRecovery::Fresh:
+			infostream << "Server: Factuanti persistence: fresh world, "
+					"journal anchored" << std::endl;
+			break;
+		case factuanti::PersistenceRecovery::Loaded:
+			infostream << "Server: Factuanti persistence: committed state "
+					"loaded and applied" << std::endl;
+			break;
+		case factuanti::PersistenceRecovery::Prepared:
+			infostream << "Server: Factuanti persistence: resolving the "
+					"unresolved prepared batch" << std::endl;
+			if (!m_persistence->completePreparedRecovery())
+				warningstream << "Server: Factuanti persistence: prepared-"
+						"batch resolution failed" << std::endl;
+			break;
+		case factuanti::PersistenceRecovery::Quarantined:
+			warningstream << "Server: Factuanti persistence: world "
+					"quarantined read-only (reason "
+					<< m_persistence->quarantineReason() << ")"
+					<< std::endl;
+			break;
+		}
+	} else {
+		warningstream << "Server: Factuanti persistence: init failed"
+				<< std::endl;
+	}
+#endif
 
 	m_inventory_mgr->setEnv(m_env);
 	m_clients.setEnv(m_env);
@@ -838,6 +888,20 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 			SendChatMessage(PEER_ID_INEXISTENT,
 					ChatMessage(CHATMESSAGE_TYPE_ANNOUNCE,
 							utf8_to_wide("[Factuanti] " + msg)));
+		}
+	}
+
+	// F08 §5 step 7: maybe run the 60 s / 8 MiB checkpoint (the Rust
+	// manager owns the deadline; a deferred call is a cheap guard). The
+	// checkpoint is pure Rust file I/O — no engine access, no env lock.
+	if (m_persistence && ++m_factory_persistence_counter >= 10) {
+		m_factory_persistence_counter = 0;
+		const int checkpoint = m_persistence->maybeCheckpoint();
+		if (checkpoint < 0 && !m_factory_persistence_warned) {
+			m_factory_persistence_warned = true;
+			warningstream << "Server: Factuanti persistence: checkpoint "
+					"failed (" << checkpoint << "); mutations may be "
+					"read-only" << std::endl;
 		}
 	}
 

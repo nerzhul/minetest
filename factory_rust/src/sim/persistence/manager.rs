@@ -1,0 +1,1067 @@
+// Persistence manager (F08 §5): the Rust-side owner of the snapshot/journal
+// lifecycle for one world — `<world>/factuanti_sim.dat` (+ `.bak`) and
+// `<world>/factuanti_journal.log`.
+//
+// Responsibilities (guide 11a F08 §5 steps 2–12, Rust side):
+// - startup recovery: read the durable file images, run the §6.1 decision
+//   engine, execute the Rust-side actions (tail truncation, compaction
+//   completion, fresh anchor) and hand the caller the state to restore;
+// - batch journaling: append the prepared/committed records under the caps
+//   (16 MiB journal, 8 MiB prepared+commit pair);
+// - snapshots: atomic replacement with the single validated backup (32 MiB
+//   cap);
+// - checkpoint/compaction: at the 8 MiB journal trigger or the 60 s deadline,
+//   write a new snapshot and a compacted journal with a fresh anchor bound to
+//   it, resetting the deadline only after the journal replacement is durable;
+// - retention: total Factuanti persistence ≤ 80 MiB; a cap excess stops
+//   mutation read-only rather than truncating state;
+// - read-only recovery mode: every mutator refuses explicitly while the world
+//   is quarantined.
+//
+// The C++ adapter owns the native engine stores (grouped per-database durable
+// saves, readback verification) and the stock-packet publication; this manager
+// owns the Rust save format only and never claims a native mutation succeeded.
+
+use super::journal::{CommitPayload, JournalAnchor, PreparedPayload};
+use super::journal_file::{
+    build_compacted_journal, scan_journal, write_journal_atomic, JournalWriter,
+};
+use super::manifest::DurableHashManifest;
+use super::recovery::{
+    plan_recovery, LoadedSnapshot, PreparedResolution, QuarantineReason, RecoveryInput,
+    RecoveryPlan, WorldOrigin,
+};
+use super::rust_delta::RustDelta;
+use super::snapshot::write_snapshot_atomic;
+use super::snapshot_file::{build_snapshot_record, SnapshotContext};
+use super::snapshot_payload::{SectionData, SnapshotPayload};
+use super::{sha256, PersistenceError, SHA256_LEN};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Steady-state Factuanti persistence cap (§4.1): 32 MiB snapshot + 32 MiB
+/// backup + 16 MiB journal = 80 MiB, excluding native engine saves.
+pub const RETENTION_CAP: u64 = 80 * 1024 * 1024;
+
+/// The checkpoint deadline (§4.1/§5 step 7): 60 s between durable checkpoints,
+/// measured from the last durable completed checkpoint (initially world
+/// recovery/creation completion). Milestone/admin/shutdown events do not reset
+/// it; only a durable journal replacement does.
+pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The physical file names inside the world directory (§4.1).
+pub const SNAPSHOT_FILE: &str = "factuanti_sim.dat";
+pub const BACKUP_FILE: &str = "factuanti_sim.dat.bak";
+pub const JOURNAL_FILE: &str = "factuanti_journal.log";
+
+/// The final recovery outcome handed to the caller (FFI/adapter).
+#[derive(Debug, Clone)]
+pub enum RecoveryStatus {
+    /// Proven legitimate new world: fresh Rust-owned state, journal anchored.
+    Fresh,
+    /// Load the committed state: the caller restores `snapshot` (when Some)
+    /// and replays `deltas` into the simulation; native stores are loaded by
+    /// the engine (native-wins for their data classes).
+    Loaded {
+        snapshot: Option<LoadedSnapshot>,
+        deltas: Vec<RustDelta>,
+        next_intent_id: u64,
+        committed_through_batch: u64,
+    },
+    /// The single unresolved prepared batch must be completed: for
+    /// `RollForward`, the caller writes the listed native postimages (grouped
+    /// per-database durable saves + readback verification) and then calls
+    /// `finish_prepared`; `CommitOnly` needs no native write.
+    /// `verification_stores` lists every touched store with its recorded
+    /// postimage hash: the adapter verifies each live store before the sole
+    /// commit append (§6.1).
+    Prepared {
+        journal_valid_bytes: u64,
+        resolution: PreparedResolution,
+        verification_stores: Vec<super::native_store::StoreImage>,
+    },
+    /// The world is quarantined read-only: mutations are refused, native data
+    /// stays intact for inspection/repair.
+    Quarantined { reason: QuarantineReason },
+}
+
+/// The result of one `recover` call.
+#[derive(Debug, Clone)]
+pub struct RecoveryOutcome {
+    pub status: RecoveryStatus,
+    pub read_only: bool,
+}
+
+/// The Rust-side persistence manager for one world (§4.1).
+pub struct PersistenceManager {
+    world_dir: PathBuf,
+    snapshot_path: PathBuf,
+    backup_path: PathBuf,
+    journal_path: PathBuf,
+    read_only: bool,
+    quarantine_reason: Option<QuarantineReason>,
+    /// The next snapshot ID to allocate (monotonic; the first is 1).
+    next_snapshot_id: u64,
+    /// The next batch ID to allocate (monotonic u64, Rust-owned).
+    next_batch_id: u64,
+    /// The last durable completed checkpoint (the 60 s deadline origin).
+    last_checkpoint: Instant,
+    checkpoint_interval: Duration,
+    /// The append-only journal writer (created during recovery; required for
+    /// every batch operation afterwards).
+    journal: Option<JournalWriter>,
+    /// The committed-through batch ID and durable high-water of the loaded
+    /// state (advanced by commits and checkpoints).
+    committed_through_batch: u64,
+    next_intent_id: u64,
+    /// The current native baseline manifest (§4.5): adopted from the loaded
+    /// snapshot, advanced to the poststate manifest at every commit.
+    manifest: DurableHashManifest,
+}
+
+impl PersistenceManager {
+    /// A manager for the world at `world_dir` (not yet recovered).
+    pub fn new(world_dir: impl Into<PathBuf>) -> Self {
+        let world_dir = world_dir.into();
+        Self {
+            snapshot_path: world_dir.join(SNAPSHOT_FILE),
+            backup_path: world_dir.join(BACKUP_FILE),
+            journal_path: world_dir.join(JOURNAL_FILE),
+            world_dir,
+            read_only: false,
+            quarantine_reason: None,
+            next_snapshot_id: 0,
+            next_batch_id: 1,
+            last_checkpoint: Instant::now(),
+            checkpoint_interval: CHECKPOINT_INTERVAL,
+            journal: None,
+            committed_through_batch: 0,
+            next_intent_id: 0,
+            manifest: DurableHashManifest::new(),
+        }
+    }
+
+    // === Accessors ===========================================================
+
+    pub fn world_dir(&self) -> &Path {
+        &self.world_dir
+    }
+
+    pub fn snapshot_path(&self) -> &Path {
+        &self.snapshot_path
+    }
+
+    pub fn journal_path(&self) -> &Path {
+        &self.journal_path
+    }
+
+    /// Whether the world is in read-only recovery mode (§5 step 9).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// The quarantine reason while read-only (None otherwise).
+    pub fn quarantine_reason(&self) -> Option<&QuarantineReason> {
+        self.quarantine_reason.as_ref()
+    }
+
+    /// The current durable high-water `next_intent_id` (§6.4).
+    pub fn next_intent_id(&self) -> u64 {
+        self.next_intent_id
+    }
+
+    /// The committed-through batch ID of the loaded state.
+    pub fn committed_through_batch(&self) -> u64 {
+        self.committed_through_batch
+    }
+
+    /// The current native baseline manifest (§4.5).
+    pub fn current_manifest(&self) -> &DurableHashManifest {
+        &self.manifest
+    }
+
+    /// Adopt a new baseline manifest (the poststate manifest after a commit).
+    pub fn set_manifest(&mut self, manifest: DurableHashManifest) {
+        self.manifest = manifest;
+    }
+
+    /// The ID of the current (latest written) snapshot; 0 when none exists.
+    pub fn current_snapshot_id(&self) -> u64 {
+        self.next_snapshot_id.saturating_sub(1)
+    }
+
+    /// Allocate the next monotonic batch ID (§4.6).
+    pub fn allocate_batch_id(&mut self) -> u64 {
+        let id = self.next_batch_id;
+        self.next_batch_id = self.next_batch_id.saturating_add(1);
+        id
+    }
+
+    /// Total Factuanti persistence bytes (snapshot + backup + journal),
+    /// excluding native engine saves (§4.1 retention accounting).
+    pub fn retention_bytes(&self) -> u64 {
+        file_len(&self.snapshot_path) + file_len(&self.backup_path) + file_len(&self.journal_path)
+    }
+
+    // === Recovery (§5 step 8) =================================================
+
+    /// Run startup recovery: read the durable file images, execute the §6.1
+    /// decision engine (including the Rust-side actions: tail truncation,
+    /// compaction completion, fresh anchor), and return the outcome. Call this
+    /// before any new mutation. The `probe` supplies the live canonical bytes
+    /// of each native store (the adapter reads them from the engine).
+    pub fn recover(
+        &mut self,
+        world_origin: WorldOrigin,
+        probe: super::StoreProbe,
+    ) -> Result<RecoveryOutcome, PersistenceError> {
+        let primary = read_optional_file(&self.snapshot_path)?;
+        let backup = read_optional_file(&self.backup_path)?;
+        let mut journal = read_optional_file(&self.journal_path)?;
+
+        // The truncation/resolve loop: Rust-side actions re-run the engine
+        // until the plan is stable. Bounded to avoid an infinite loop on a
+        // pathological file state (quarantine is the fallback).
+        let mut iterations = 0u32;
+        loop {
+            iterations += 1;
+            if iterations > 8 {
+                self.enter_read_only(QuarantineReason::JournalDamaged);
+                return Ok(RecoveryOutcome {
+                    status: RecoveryStatus::Quarantined {
+                        reason: QuarantineReason::JournalDamaged,
+                    },
+                    read_only: true,
+                });
+            }
+            let input = RecoveryInput {
+                snapshot_primary: primary.as_deref(),
+                snapshot_backup: backup.as_deref(),
+                journal: journal.as_deref(),
+                world_origin,
+                probe,
+            };
+            match plan_recovery(&input) {
+                RecoveryPlan::FreshStart => {
+                    self.initialize_fresh()?;
+                    return Ok(RecoveryOutcome {
+                        status: RecoveryStatus::Fresh,
+                        read_only: false,
+                    });
+                }
+                RecoveryPlan::LoadCommitted {
+                    snapshot,
+                    deltas,
+                    next_intent_id,
+                } => {
+                    self.adopt_loaded_state(&snapshot, next_intent_id)?;
+                    return Ok(RecoveryOutcome {
+                        status: RecoveryStatus::Loaded {
+                            snapshot: Some(snapshot),
+                            deltas,
+                            next_intent_id,
+                            committed_through_batch: self.committed_through_batch,
+                        },
+                        read_only: false,
+                    });
+                }
+                RecoveryPlan::FinishCompaction {
+                    snapshot,
+                    retained,
+                    next_intent_id,
+                } => {
+                    let committed = snapshot.committed_through_batch;
+                    self.finish_compaction(&snapshot, retained, next_intent_id)?;
+                    return Ok(RecoveryOutcome {
+                        status: RecoveryStatus::Loaded {
+                            snapshot: Some(snapshot),
+                            deltas: Vec::new(),
+                            next_intent_id,
+                            committed_through_batch: committed,
+                        },
+                        read_only: false,
+                    });
+                }
+                RecoveryPlan::TruncateUnpreparedTail { valid_bytes } => {
+                    // Execute the proven-unprepared tail removal (§4.2) and
+                    // re-plan against the truncated journal.
+                    let mut writer = JournalWriter::open_unchecked(&self.journal_path)?;
+                    writer.truncate_invalid_tail(valid_bytes)?;
+                    drop(writer);
+                    // Re-read the journal for the next iteration.
+                    journal = read_optional_file(&self.journal_path)?;
+                    continue;
+                }
+                RecoveryPlan::ResolvePrepared {
+                    journal_valid_bytes,
+                    resolution,
+                    verification_stores,
+                } => {
+                    // Hand the resolution to the caller: native postimages
+                    // (RollForward) are applied + durably saved + verified by
+                    // the adapter, then `finish_prepared` appends the sole
+                    // committed record.
+                    self.journal = None;
+                    return Ok(RecoveryOutcome {
+                        status: RecoveryStatus::Prepared {
+                            journal_valid_bytes,
+                            resolution,
+                            verification_stores,
+                        },
+                        read_only: false,
+                    });
+                }
+                RecoveryPlan::Quarantine { reason } => {
+                    self.enter_read_only(reason.clone());
+                    return Ok(RecoveryOutcome {
+                        status: RecoveryStatus::Quarantined { reason },
+                        read_only: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // === Prepared-batch completion (recovery) ================================
+
+    /// Complete an unresolved prepared batch after the caller applied and
+    /// durably saved its native postimages (RollForward) or verified them
+    /// (CommitOnly): truncate any non-durable journal tail, then append the
+    /// sole committed record for the batch (§6.1: `factory_batch_commit_locked`
+    /// is the single commit/close path; no recovery-specific second append).
+    pub fn finish_prepared(
+        &mut self,
+        journal_valid_bytes: u64,
+        resolution: &PreparedResolution,
+    ) -> Result<(), PersistenceError> {
+        if self.read_only {
+            return Err(PersistenceError::ReadOnly);
+        }
+        let spec = match resolution {
+            PreparedResolution::RollForward { commit, .. } => commit,
+            PreparedResolution::CommitOnly { commit } => commit,
+        };
+        // Reopen the journal: a validated open derives the unresolved
+        // prepared state from disk (the crash happened in another process,
+        // so this writer never appended the prepared record itself). When
+        // the tail is invalid, fall back to the unchecked open + truncation
+        // of the non-durable bytes (§4.2).
+        let mut writer = match JournalWriter::open_append(&self.journal_path) {
+            Ok(writer) => writer,
+            Err(_) => {
+                let mut writer = JournalWriter::open_unchecked(&self.journal_path)?;
+                if writer.journal_bytes() > journal_valid_bytes {
+                    writer.truncate_invalid_tail(journal_valid_bytes)?;
+                }
+                writer
+            }
+        };
+        // The prepared record's header carries the generation and the base
+        // snapshot the commit must repeat.
+        let bytes = fs::read(&self.journal_path).map_err(io_error)?;
+        let scan = scan_journal(&bytes);
+        let prepared = scan
+            .prepared_for(spec.batch_id)
+            .ok_or(PersistenceError::BadHeader)?;
+        let delta_bytes = spec.rust_delta.canonical_bytes()?;
+        let commit = CommitPayload {
+            batch_id: spec.batch_id,
+            prepared_record_sha256: spec.prepared_record_sha256,
+            rust_delta_sha256: sha256(&delta_bytes),
+            next_intent_id: spec.next_intent_id,
+            poststate_manifest_hash: spec.poststate_manifest_hash,
+        };
+        writer.append_committed(
+            &commit,
+            prepared.header.generation,
+            prepared.header.base_snapshot_id,
+        )?;
+        self.journal = Some(writer);
+        self.committed_through_batch = self.committed_through_batch.max(commit.batch_id);
+        self.next_intent_id = self.next_intent_id.max(commit.next_intent_id);
+        self.check_retention()
+    }
+
+    // === Batch journaling (§5 steps 4–6) =====================================
+
+    /// Append the prepared record of a batch (§5 step 4). Refuses while
+    /// read-only or while another prepared record is unresolved. Returns the
+    /// prepared record's trailer hash (referenced by the commit).
+    pub fn prepare_batch(
+        &mut self,
+        batch_id: u64,
+        generation: u64,
+        next_intent_id: u64,
+        base_snapshot_id: u64,
+        payload: &PreparedPayload,
+    ) -> Result<[u8; SHA256_LEN], PersistenceError> {
+        if self.read_only {
+            return Err(PersistenceError::ReadOnly);
+        }
+        let writer = self.journal_mut()?;
+        let hash = writer.append_prepared(
+            batch_id,
+            generation,
+            next_intent_id,
+            base_snapshot_id,
+            payload,
+        )?;
+        self.check_retention()?;
+        Ok(hash)
+    }
+
+    /// Append the sole committed record of a batch (§5 step 6) — the only
+    /// commit/close path after every native postimage is durable and read
+    /// back. The caller never appends a second record for the batch.
+    pub fn commit_batch(
+        &mut self,
+        commit: &CommitPayload,
+        generation: u64,
+        base_snapshot_id: u64,
+    ) -> Result<(), PersistenceError> {
+        if self.read_only {
+            return Err(PersistenceError::ReadOnly);
+        }
+        let writer = self.journal_mut()?;
+        writer.append_committed(commit, generation, base_snapshot_id)?;
+        self.committed_through_batch = self.committed_through_batch.max(commit.batch_id);
+        self.next_intent_id = self.next_intent_id.max(commit.next_intent_id);
+        self.check_retention()
+    }
+
+    // === Snapshots (§5 step 2) ===============================================
+
+    /// Write a new snapshot atomically (temp → fsync → validated `.bak`
+    /// rotation → rename → dir fsync) under the 32 MiB cap. Returns the new
+    /// snapshot ID and its record trailer hash (the anchor binding).
+    pub fn save_snapshot(
+        &mut self,
+        sections: Vec<SectionData>,
+        manifest: &DurableHashManifest,
+        committed_through_batch: u64,
+        next_intent_id: u64,
+    ) -> Result<(u64, [u8; SHA256_LEN]), PersistenceError> {
+        if self.read_only {
+            return Err(PersistenceError::ReadOnly);
+        }
+        let snapshot_id = self.next_snapshot_id.saturating_add(1);
+        let payload = SnapshotPayload {
+            snapshot_id,
+            manifest: manifest.clone(),
+            sections,
+        };
+        let ctx = SnapshotContext {
+            committed_through_batch,
+            next_intent_id,
+            base_snapshot_id: self.next_snapshot_id,
+            previous_record_sha256: [0; SHA256_LEN],
+        };
+        let record = build_snapshot_record(&payload, &ctx)?;
+        // The 32 MiB cap is enforced by the atomic writer before any
+        // replacement; a cap excess stops mutation read-only (§5 step 9).
+        write_snapshot_atomic(&self.snapshot_path, &record)?;
+        self.next_snapshot_id = snapshot_id;
+        let record_sha256 = record[record.len() - SHA256_LEN..]
+            .try_into()
+            .map_err(|_| PersistenceError::Truncated)?;
+        self.check_retention()?;
+        Ok((snapshot_id, record_sha256))
+    }
+
+    // === Checkpoint / compaction (§5 step 7) =================================
+
+    /// Checkpoint when the 8 MiB journal trigger or the 60 s deadline is
+    /// reached and no prepared record is unresolved: write the new snapshot,
+    /// then atomically replace the journal with a compacted image whose first
+    /// record is a fresh anchor bound to the new snapshot. The deadline resets
+    /// only after the journal replacement is durable. Returns whether a
+    /// checkpoint ran.
+    pub fn maybe_checkpoint(
+        &mut self,
+        sections: Vec<SectionData>,
+        manifest: &DurableHashManifest,
+        now: Instant,
+    ) -> Result<bool, PersistenceError> {
+        if self.read_only {
+            return Err(PersistenceError::ReadOnly);
+        }
+        // Evaluate the triggers without holding the journal borrow across
+        // the mutable snapshot write.
+        let (trigger, deadline_ok, unresolved) = {
+            let Some(journal) = self.journal.as_ref() else {
+                // Not recovered yet: nothing to checkpoint.
+                return Ok(false);
+            };
+            (
+                journal.needs_checkpoint(),
+                now.duration_since(self.last_checkpoint) >= self.checkpoint_interval,
+                journal.has_unresolved_prepared(),
+            )
+        };
+        if (!trigger && !deadline_ok) || unresolved {
+            return Ok(false);
+        }
+        // 1. The new snapshot (durable before the journal replacement).
+        let (snapshot_id, record_sha256) = self.save_snapshot(
+            sections,
+            manifest,
+            self.committed_through_batch,
+            self.next_intent_id,
+        )?;
+        // 2. The compacted journal: a fresh anchor bound to the new snapshot
+        //    record hash + only the proven later records (normally none: the
+        //    checkpoint runs between one commit and the next prepare).
+        let anchor = JournalAnchor {
+            snapshot_id,
+            snapshot_record_sha256: record_sha256,
+            committed_through_batch_id: self.committed_through_batch,
+            next_intent_id: self.next_intent_id,
+            native_manifest_hash: manifest.manifest_hash()?,
+        };
+        let retained = self.retained_records()?;
+        let image = build_compacted_journal(&anchor, &retained)?;
+        write_journal_atomic(&self.journal_path, &image)?;
+        // 3. Reopen the writer on the compacted journal.
+        self.journal = Some(JournalWriter::open_append(&self.journal_path)?);
+        // 4. Reset the deadline only after the journal replacement is durable.
+        self.last_checkpoint = now;
+        self.check_retention()?;
+        Ok(true)
+    }
+
+    // === Internals ===========================================================
+
+    fn journal_mut(&mut self) -> Result<&mut JournalWriter, PersistenceError> {
+        self.journal.as_mut().ok_or_else(|| {
+            PersistenceError::Io("persistence journal not initialized (run recover first)".into())
+        })
+    }
+
+    /// The records above the committed-through batch that a compaction retains
+    /// (§5 step 7: "followed only by proven later valid records").
+    fn retained_records(
+        &self,
+    ) -> Result<Vec<super::journal_file::JournalRecordRef>, PersistenceError> {
+        let bytes = fs::read(&self.journal_path).map_err(io_error)?;
+        let scan = scan_journal(&bytes);
+        Ok(scan
+            .records
+            .iter()
+            .filter(|r| r.header.batch_id > self.committed_through_batch)
+            .cloned()
+            .collect())
+    }
+
+    /// Enter read-only recovery mode (§5 step 9): every mutator refuses; the
+    /// engine's native data stays intact for inspection/repair.
+    fn enter_read_only(&mut self, reason: QuarantineReason) {
+        self.read_only = true;
+        self.quarantine_reason = Some(reason);
+    }
+
+    /// Fresh-world initialization (§6.1 last row): anchor a new journal chain
+    /// bound to "no snapshot yet" (snapshot ID 0, zero record hash) and reset
+    /// the durable high-waters. Absent native deposits stay `Uninitialized` —
+    /// the manager never creates or initializes deposit metadata.
+    fn initialize_fresh(&mut self) -> Result<(), PersistenceError> {
+        let empty_manifest = DurableHashManifest::new();
+        let anchor = JournalAnchor {
+            snapshot_id: 0,
+            snapshot_record_sha256: [0; SHA256_LEN],
+            committed_through_batch_id: 0,
+            next_intent_id: 0,
+            native_manifest_hash: empty_manifest.manifest_hash()?,
+        };
+        let mut writer = JournalWriter::open_append(&self.journal_path)?;
+        writer.write_anchor(&anchor)?;
+        self.journal = Some(writer);
+        self.next_snapshot_id = 0;
+        self.next_batch_id = 1;
+        self.committed_through_batch = 0;
+        self.next_intent_id = 0;
+        self.last_checkpoint = Instant::now();
+        self.check_retention()
+    }
+
+    /// Adopt a loaded state: open the journal for appending (creating a fresh
+    /// chain bound to the snapshot when the journal file is absent) and sync
+    /// the manager's IDs.
+    fn adopt_loaded_state(
+        &mut self,
+        snapshot: &LoadedSnapshot,
+        next_intent_id: u64,
+    ) -> Result<(), PersistenceError> {
+        self.next_snapshot_id = snapshot.snapshot_id;
+        self.committed_through_batch = snapshot.committed_through_batch;
+        self.next_intent_id = next_intent_id;
+        self.manifest = snapshot.manifest.clone();
+        self.next_batch_id = snapshot.committed_through_batch.saturating_add(1);
+        self.last_checkpoint = Instant::now();
+        // Open (or continue) the journal chain.
+        if file_len(&self.journal_path) == 0 {
+            // No journal file content: anchor a fresh chain bound to the
+            // loaded snapshot.
+            let anchor = JournalAnchor {
+                snapshot_id: snapshot.snapshot_id,
+                snapshot_record_sha256: snapshot.record_sha256,
+                committed_through_batch_id: snapshot.committed_through_batch,
+                next_intent_id,
+                native_manifest_hash: snapshot.manifest.manifest_hash()?,
+            };
+            let mut writer = JournalWriter::open_append(&self.journal_path)?;
+            writer.write_anchor(&anchor)?;
+            self.journal = Some(writer);
+        } else {
+            self.journal = Some(JournalWriter::open_append(&self.journal_path)?);
+            // Keep the batch allocator above every committed record.
+            let bytes = fs::read(&self.journal_path).map_err(io_error)?;
+            let scan = scan_journal(&bytes);
+            let highest = scan
+                .records
+                .iter()
+                .map(|r| r.header.batch_id)
+                .max()
+                .unwrap_or(snapshot.committed_through_batch);
+            self.next_batch_id = highest.saturating_add(1);
+        }
+        self.check_retention()
+    }
+
+    /// Finish a compaction-crash recovery (§6.1 anchor-mismatch row): install
+    /// the new anchor bound to the primary snapshot and retain only the proven
+    /// later records, atomically.
+    fn finish_compaction(
+        &mut self,
+        snapshot: &LoadedSnapshot,
+        retained: Vec<super::journal_file::JournalRecordRef>,
+        next_intent_id: u64,
+    ) -> Result<(), PersistenceError> {
+        let anchor = JournalAnchor {
+            snapshot_id: snapshot.snapshot_id,
+            snapshot_record_sha256: snapshot.record_sha256,
+            committed_through_batch_id: snapshot.committed_through_batch,
+            next_intent_id,
+            native_manifest_hash: snapshot.manifest.manifest_hash()?,
+        };
+        let image = build_compacted_journal(&anchor, &retained)?;
+        write_journal_atomic(&self.journal_path, &image)?;
+        self.journal = Some(JournalWriter::open_append(&self.journal_path)?);
+        self.next_snapshot_id = snapshot.snapshot_id;
+        self.committed_through_batch = snapshot.committed_through_batch;
+        self.next_intent_id = next_intent_id;
+        self.manifest = snapshot.manifest.clone();
+        self.next_batch_id = snapshot.committed_through_batch.saturating_add(1);
+        self.last_checkpoint = Instant::now();
+        self.check_retention()
+    }
+
+    /// Test-only: collapse the checkpoint interval so the deadline trigger
+    /// fires on the next `maybe_checkpoint` (deterministic deadline tests).
+    #[cfg(test)]
+    pub fn force_checkpoint_deadline_for_test(&mut self) {
+        self.checkpoint_interval = Duration::ZERO;
+    }
+
+    /// Enforce the 80 MiB retention cap (§4.1): a cap excess stops mutation
+    /// read-only rather than truncating state.
+    fn check_retention(&mut self) -> Result<(), PersistenceError> {
+        if self.retention_bytes() > RETENTION_CAP {
+            self.enter_read_only(QuarantineReason::CapExceeded);
+            return Err(PersistenceError::CapExceeded);
+        }
+        Ok(())
+    }
+}
+
+/// Read a file as an owned image; `Ok(None)` when absent (other I/O errors
+/// propagate — a readable-file failure is never silently treated as absence).
+fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, PersistenceError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error(e)),
+    }
+}
+
+fn file_len(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn io_error(error: std::io::Error) -> PersistenceError {
+    PersistenceError::Io(error.to_string())
+}
+#[cfg(test)]
+mod tests {
+    use super::super::journal::{CommitPayload, JournalAnchor, PreparedPayload};
+    use super::super::journal_file::{scan_journal, JournalTail};
+    use super::super::manifest::DurableHashManifest;
+    use super::super::native_store::{canonical_store_hash, StoreImage, StoreImageList};
+    use super::super::rust_delta::{section_version_for, DeltaSection, RustDelta};
+    use super::super::snapshot_file::parse_snapshot_record;
+    use super::super::snapshot_payload::SectionData;
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A unique temporary world directory per test, removed on drop.
+    struct TempWorld(PathBuf);
+
+    impl TempWorld {
+        fn new(tag: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!(
+                "factuanti_f08_manager_{tag}_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp world");
+            TempWorld(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempWorld {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A live native store probe over an in-memory map (interior mutability:
+    /// the test "adapter" updates the store between recovery phases).
+    type StoreMap = HashMap<(u32, Vec<u8>), Vec<u8>>;
+    struct ProbeStores(std::cell::RefCell<StoreMap>);
+
+    impl ProbeStores {
+        fn probe(&self, class: u32, key: &[u8]) -> Option<Vec<u8>> {
+            self.0.borrow().get(&(class, key.to_vec())).cloned()
+        }
+
+        fn set(&self, class: u32, key: &[u8], bytes: &[u8]) {
+            self.0
+                .borrow_mut()
+                .insert((class, key.to_vec()), bytes.to_vec());
+        }
+    }
+
+    fn sample_delta(base_snapshot: u64, base_batch: u64, next_intent: u64) -> Vec<u8> {
+        RustDelta {
+            base_snapshot_id: base_snapshot,
+            base_batch_id: base_batch,
+            next_intent_id: next_intent,
+            sections: vec![DeltaSection {
+                section_id: 5,
+                version: section_version_for(5).unwrap(),
+                bytes: vec![0x50, 0x02],
+            }],
+        }
+        .canonical_bytes()
+        .unwrap()
+    }
+
+    fn sample_prepared(delta: &[u8], images: &StoreImageList) -> PreparedPayload {
+        PreparedPayload {
+            operation_count: 1,
+            store_count: images.images.len() as u32,
+            manifest: DurableHashManifest::new(),
+            rust_delta: delta.to_vec(),
+            // The canonical encoding of the (empty) operation results — an
+            // empty byte slice is not valid framing.
+            operation_results: super::super::operation_results::OperationResults::default()
+                .canonical_bytes()
+                .unwrap(),
+            store_images: images.canonical_bytes().unwrap(),
+        }
+    }
+
+    #[test]
+    fn fresh_world_anchors_the_journal() {
+        let world = TempWorld::new("fresh");
+        let mut manager = PersistenceManager::new(world.path());
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let outcome = manager
+            .recover(WorldOrigin::ProvenNew, &|c, k| stores.probe(c, k))
+            .unwrap();
+        assert!(matches!(outcome.status, RecoveryStatus::Fresh));
+        assert!(!manager.is_read_only());
+
+        // The journal file exists and holds the zero-bound anchor.
+        let bytes = fs::read(world.path().join(JOURNAL_FILE)).unwrap();
+        let scan = scan_journal(&bytes);
+        assert_eq!(scan.tail, JournalTail::Complete);
+        let anchor = scan.anchor.unwrap();
+        let payload = JournalAnchor::from_canonical_bytes(&anchor.payload).unwrap();
+        assert_eq!(payload.snapshot_id, 0);
+        assert_eq!(payload.committed_through_batch_id, 0);
+        assert_eq!(payload.next_intent_id, 0);
+        // Retention accounting starts at the anchor size.
+        assert_eq!(manager.retention_bytes(), bytes.len() as u64);
+    }
+
+    #[test]
+    fn restart_restores_committed_state_without_duplication() {
+        // The WP1 exit core: a batch commits, the process "restarts" (a fresh
+        // manager over the same world), and recovery replays the committed
+        // delta exactly once with the correct high-water.
+        let world = TempWorld::new("restart");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        {
+            let mut manager = PersistenceManager::new(world.path());
+            manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+            let delta = sample_delta(0, 1, 2);
+            let payload = sample_prepared(&delta, &StoreImageList::default());
+            let batch = manager.allocate_batch_id();
+            let prepared_hash = manager.prepare_batch(batch, 1, 2, 0, &payload).unwrap();
+            let commit = CommitPayload {
+                batch_id: batch,
+                prepared_record_sha256: prepared_hash,
+                rust_delta_sha256: sha256(&delta),
+                next_intent_id: 2,
+                poststate_manifest_hash: [0; SHA256_LEN],
+            };
+            manager.commit_batch(&commit, 1, 0).unwrap();
+        }
+        // Restart: a fresh manager over the same world directory.
+        let mut manager = PersistenceManager::new(world.path());
+        let outcome = manager.recover(WorldOrigin::Existing, &probe).unwrap();
+        match outcome.status {
+            RecoveryStatus::Loaded {
+                snapshot,
+                deltas,
+                next_intent_id,
+                committed_through_batch,
+            } => {
+                // The zero-bound chain replays its single committed delta.
+                assert_eq!(deltas.len(), 1);
+                assert_eq!(next_intent_id, 2);
+                assert_eq!(committed_through_batch, 0);
+                assert_eq!(snapshot.unwrap().snapshot_id, 0);
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+        // The manager continues the same journal chain.
+        let batch = manager.allocate_batch_id();
+        assert_eq!(batch, 2);
+    }
+
+    #[test]
+    fn quarantined_legacy_world_rejects_every_mutator() {
+        let world = TempWorld::new("legacy");
+        // No Rust files: an existing world without snapshot/journal.
+        let mut manager = PersistenceManager::new(world.path());
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let outcome = manager
+            .recover(WorldOrigin::Existing, &|c, k| stores.probe(c, k))
+            .unwrap();
+        assert!(manager.is_read_only());
+        match outcome.status {
+            RecoveryStatus::Quarantined { reason } => {
+                assert_eq!(reason, QuarantineReason::LegacyWorldNoRustState);
+            }
+            other => panic!("expected Quarantined, got {other:?}"),
+        }
+        // Every mutator refuses explicitly (§5 step 9).
+        assert_eq!(
+            manager.save_snapshot(Vec::new(), &DurableHashManifest::new(), 0, 0),
+            Err(PersistenceError::ReadOnly)
+        );
+        assert_eq!(
+            manager.prepare_batch(
+                1,
+                0,
+                0,
+                0,
+                &sample_prepared(b"d", &StoreImageList::default())
+            ),
+            Err(PersistenceError::ReadOnly)
+        );
+        // No files were created or modified by the quarantined recovery.
+        assert!(!world.path().join(SNAPSHOT_FILE).exists());
+        assert!(!world.path().join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn checkpoint_writes_snapshot_and_compacts_journal() {
+        let world = TempWorld::new("checkpoint");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let mut manager = PersistenceManager::new(world.path());
+        manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+        // Commit one batch.
+        let delta = sample_delta(0, 1, 2);
+        let payload = sample_prepared(&delta, &StoreImageList::default());
+        let batch = manager.allocate_batch_id();
+        let prepared_hash = manager.prepare_batch(batch, 1, 2, 0, &payload).unwrap();
+        let commit = CommitPayload {
+            batch_id: batch,
+            prepared_record_sha256: prepared_hash,
+            rust_delta_sha256: sha256(&delta),
+            next_intent_id: 2,
+            poststate_manifest_hash: [0; SHA256_LEN],
+        };
+        manager.commit_batch(&commit, 1, 0).unwrap();
+
+        // Below the deadline and the byte trigger: no checkpoint.
+        let now = Instant::now();
+        assert!(!manager
+            .maybe_checkpoint(Vec::new(), &DurableHashManifest::new(), now)
+            .unwrap());
+
+        // Past the 60 s deadline: the checkpoint runs.
+        let later = now + CHECKPOINT_INTERVAL + Duration::from_secs(1);
+        assert!(manager
+            .maybe_checkpoint(
+                vec![SectionData {
+                    section_id: 5,
+                    version: section_version_for(5).unwrap(),
+                    bytes: vec![0x50],
+                }],
+                &DurableHashManifest::new(),
+                later
+            )
+            .unwrap());
+
+        // The snapshot file holds the new snapshot.
+        let snapshot_bytes = fs::read(world.path().join(SNAPSHOT_FILE)).unwrap();
+        let (header, payload) = parse_snapshot_record(&snapshot_bytes).unwrap();
+        assert_eq!(header.batch_id, 1, "committed-through batch");
+        assert_eq!(payload.snapshot_id, 1);
+        // The journal is compacted to its anchor: bound to snapshot 1.
+        let journal_bytes = fs::read(world.path().join(JOURNAL_FILE)).unwrap();
+        let scan = scan_journal(&journal_bytes);
+        assert_eq!(scan.tail, JournalTail::Complete);
+        assert!(scan.records.is_empty(), "covered records are discarded");
+        let anchor = JournalAnchor::from_canonical_bytes(&scan.anchor.unwrap().payload).unwrap();
+        assert_eq!(anchor.snapshot_id, 1);
+        assert_eq!(anchor.committed_through_batch_id, 1);
+        // An immediate second checkpoint does not run (deadline reset).
+        assert!(!manager
+            .maybe_checkpoint(Vec::new(), &DurableHashManifest::new(), later)
+            .unwrap());
+    }
+
+    #[test]
+    fn checkpoint_defers_with_unresolved_prepared() {
+        let world = TempWorld::new("defer");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let mut manager = PersistenceManager::new(world.path());
+        manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+        let delta = sample_delta(0, 1, 2);
+        let payload = sample_prepared(&delta, &StoreImageList::default());
+        let batch = manager.allocate_batch_id();
+        manager.prepare_batch(batch, 1, 2, 0, &payload).unwrap();
+        // An unresolved prepared record blocks the checkpoint (§5 step 7).
+        let later = Instant::now() + CHECKPOINT_INTERVAL + Duration::from_secs(1);
+        assert!(!manager
+            .maybe_checkpoint(Vec::new(), &DurableHashManifest::new(), later)
+            .unwrap());
+        assert!(!world.path().join(SNAPSHOT_FILE).exists());
+    }
+
+    #[test]
+    fn prepared_crash_recovers_and_completes() {
+        // Crash after prepare (no commit): recovery resolves the batch.
+        let world = TempWorld::new("prepared");
+        let key = b"block-key";
+        let pre = b"pre-bytes";
+        let post = b"post-bytes";
+        let mut stores_map = HashMap::new();
+        stores_map.insert((0u32, key.to_vec()), pre.to_vec());
+        let stores = ProbeStores(std::cell::RefCell::new(stores_map));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+
+        let delta = sample_delta(0, 1, 2);
+        let images = StoreImageList {
+            images: vec![StoreImage::new(
+                super::super::manifest::STORE_CLASS_MAP_BLOCK,
+                super::super::native_store::STORE_VERSION,
+                key.to_vec(),
+                pre.to_vec(),
+                post.to_vec(),
+            )
+            .unwrap()],
+        };
+        {
+            let mut manager = PersistenceManager::new(world.path());
+            manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+            let payload = sample_prepared(&delta, &images);
+            let batch = manager.allocate_batch_id();
+            manager.prepare_batch(batch, 1, 2, 0, &payload).unwrap();
+            // Crash: drop without committing.
+        }
+
+        // Recovery sees the unresolved prepared record; the live store still
+        // matches its preimage, so the plan rolls it forward.
+        let mut manager = PersistenceManager::new(world.path());
+        let outcome = manager.recover(WorldOrigin::Existing, &probe).unwrap();
+        let (journal_valid_bytes, resolution) = match outcome.status {
+            RecoveryStatus::Prepared {
+                journal_valid_bytes,
+                resolution,
+                ..
+            } => (journal_valid_bytes, resolution),
+            other => panic!("expected Prepared, got {other:?}"),
+        };
+        match &resolution {
+            PreparedResolution::RollForward { stores, commit } => {
+                assert_eq!(stores.len(), 1);
+                assert_eq!(commit.batch_id, 1);
+            }
+            other => panic!("expected RollForward, got {other:?}"),
+        }
+        // The adapter applies + durably saves the postimage, then completion
+        // appends the sole committed record.
+        stores.set(0, key, post);
+        manager
+            .finish_prepared(journal_valid_bytes, &resolution)
+            .unwrap();
+
+        // A second restart now loads the committed state.
+        let mut manager2 = PersistenceManager::new(world.path());
+        let outcome = manager2
+            .recover(WorldOrigin::Existing, &|c, k| stores.probe(c, k))
+            .unwrap();
+        match outcome.status {
+            RecoveryStatus::Loaded { deltas, .. } => {
+                assert_eq!(deltas.len(), 1, "the resolved batch replays once");
+            }
+            other => panic!("expected Loaded after completion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retention_accounting_covers_all_three_files() {
+        let world = TempWorld::new("retention");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let mut manager = PersistenceManager::new(world.path());
+        manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+        let journal_len = fs::metadata(world.path().join(JOURNAL_FILE)).unwrap().len();
+        assert_eq!(manager.retention_bytes(), journal_len);
+        // A snapshot save adds the snapshot file to the accounting.
+        let (id, _) = manager
+            .save_snapshot(Vec::new(), &DurableHashManifest::new(), 0, 0)
+            .unwrap();
+        assert_eq!(id, 1);
+        let snap_len = fs::metadata(world.path().join(SNAPSHOT_FILE))
+            .unwrap()
+            .len();
+        assert_eq!(manager.retention_bytes(), journal_len + snap_len);
+        // The cap constant matches the §4.1 arithmetic.
+        assert_eq!(RETENTION_CAP, 32 * 1024 * 1024 * 2 + 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn canonical_store_hash_matches_image_hashes() {
+        // The probe/hash path used by recovery: the live canonical bytes hash
+        // to the same domain-separated value the images recorded.
+        let bytes = b"canonical-map-bytes";
+        let hash = canonical_store_hash(0, bytes).unwrap();
+        let image = StoreImage::new(0, 1, b"k".to_vec(), bytes.to_vec(), bytes.to_vec()).unwrap();
+        assert_eq!(image.preimage_sha256, hash);
+    }
+}

@@ -1,0 +1,161 @@
+// F08 NativePersistenceAdapter (guide 11a F08 §0.3): the thin C++ side of
+// the Factuanti persistence lifecycle. Owns nothing authoritative — the Rust
+// PersistenceManager owns the save format; this adapter captures canonical
+// native stores from the engine, applies approved field-scoped postimages,
+// performs the grouped per-database durable save and verifies readback
+// hashes. It never makes an independent gameplay decision and never retains
+// a parallel authoritative simulation.
+
+#pragma once
+
+#include "factuanti/factory_persistence.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "irr_v3d.h"
+
+struct FactoryHandle;
+class ServerEnvironment;
+
+namespace factuanti {
+
+/// The recovery outcome handed to the Server wiring (§6.1).
+enum class PersistenceRecovery {
+	/// Proven legitimate new world: fresh Rust-owned state.
+	Fresh,
+	/// Committed state loaded and applied to the simulation.
+	Loaded,
+	/// An unresolved prepared batch must be completed through
+	/// `completePreparedRecovery()` (native apply + grouped save +
+	/// readback + sole commit append).
+	Prepared,
+	/// Read-only quarantine: mutations are refused, native data stays
+	/// intact for inspection/repair. The reason is in `status()`.
+	Quarantined,
+};
+
+class NativePersistenceAdapter {
+public:
+	NativePersistenceAdapter() = default;
+	~NativePersistenceAdapter() = default;
+	NativePersistenceAdapter(const NativePersistenceAdapter &) = delete;
+	NativePersistenceAdapter &operator=(const NativePersistenceAdapter &) = delete;
+
+	/// Attach to a bridge handle + engine environment and bind the Rust
+	/// persistence manager to `world_path` (F08 §5 step 1).
+	bool init(FactoryHandle *handle, ServerEnvironment *env,
+			const std::string &world_path);
+
+	/// Startup recovery (BEFORE any new mutation): runs the §6.1 decision
+	/// engine with the live native-store provider. The Loaded path is
+	/// applied to the simulation inside the FFI call.
+	PersistenceRecovery recover(bool proven_new_world);
+
+	/// Complete a Prepared recovery: apply the roll-forward postimages
+	/// through the engine applier, grouped durable save per database,
+	/// readback hash verification, then the sole commit append + Rust delta
+	/// application. For CommitOnly resolutions only verification + commit
+	/// run. Returns false when any step fails (the world stays read-only
+	/// via the Rust manager's own guards).
+	bool completePreparedRecovery();
+
+	/// Save a snapshot of the current committed Rust state (admin/shutdown
+	/// path). Returns false on failure (previous good state intact).
+	bool saveSnapshot();
+
+	/// Maybe run the 60 s / 8 MiB checkpoint (call periodically from the
+	/// step loop). Returns 1 when a checkpoint ran, 0 when deferred,
+	/// negative on error/read-only.
+	int maybeCheckpoint();
+
+	/// Whether the world is in read-only recovery mode (§5 step 9).
+	bool isReadOnly();
+
+	/// The quarantine reason (0 when not quarantined; log-friendly).
+	uint32_t quarantineReason();
+
+	/// Batch boundary (F04/F08 §0.3): prepare a drained batch from hints
+	/// collected OUTSIDE the locks. Returns false on FFI-level errors; the
+	/// batch result is `out.status` (0 ok, 1 refused, 2 read-only, 3 cap,
+	/// 4 invalid, 5 not initialized, 6 internal).
+	bool batchPrepare(const std::vector<FactoryBatchOpPod> &hints,
+			FactoryBatchPrepareOutPod &out);
+
+	/// Commit a prepared batch after the native apply is durable and every
+	/// touched store's readback verified. Returns false on failure.
+	bool batchCommit(uint64_t batch_id);
+
+	/// Apply a prepare result's native apply plan (nodemeta inventory
+	/// writes). Returns the number of writes applied. Must run with the
+	/// environment locked.
+	uint32_t applyWrites(const FactoryInvWritePod *writes,
+			uint32_t count);
+
+	/// Grouped durable save of the touched map blocks (one database; the
+	/// engine save is acknowledged only after its durable write succeeds).
+	/// Returns false when any block failed.
+	bool saveMapBlocks(const std::vector<v3s16> &block_positions);
+
+	/// Readback verification of one touched store: capture the live
+	/// canonical bytes, hash them (§4.4) and compare against the expected
+	/// postimage hash. Returns true when they match.
+	bool verifyStoreHash(const std::vector<uint8_t> &key,
+			const std::array<uint8_t, 32> &expected_hash);
+
+	/// The distinct map block positions touched by a write plan.
+	std::vector<v3s16> touchedBlocks(const FactoryInvWritePod *writes,
+			uint32_t count) const;
+
+private:
+	// The provider thunk (static → member scratch): serves the live native
+	// store for a (class, key) probe. `user_data` carries the adapter.
+	static uint8_t providerThunk(uint32_t store_class, const uint8_t *key,
+			uint32_t key_len, FactoryRawMapBlockPod *out_map,
+			FactoryRawPlayerPod *out_player, void *user_data);
+
+	// Capture a map block store (key = 12 bytes = 3 × i32 LE block coords)
+	// into the member scratch; returns 1 when the block is loaded.
+	uint8_t captureMapBlock(const uint8_t *key, uint32_t key_len,
+			FactoryRawMapBlockPod &out);
+
+	// The applier context: collects the touched block positions while the
+	// postimages are applied.
+	struct ApplyContext {
+		ServerEnvironment *env = nullptr;
+		std::vector<v3s16> touched_blocks;
+	};
+
+	// The applier thunk: applies a decoded postimage's raw fields to the
+	// engine (field-scoped: only differing values are written).
+	static uint8_t applierThunk(uint32_t store_class, const uint8_t *key,
+			uint32_t key_len, const FactoryRawMapBlockPod *map_block,
+			const FactoryRawPlayerPod *player, void *user_data);
+
+	// Apply one map block postimage; returns false on failure.
+	bool applyMapBlock(const FactoryRawMapBlockPod &pod,
+			ApplyContext &ctx);
+
+	FactoryHandle *m_handle = nullptr;
+	ServerEnvironment *m_env = nullptr;
+
+	// Member scratch for the provider/applier PODs: the out POD's pointers
+	// must remain valid until the calling FFI function returns.
+	mutable std::vector<FactoryRawNodePod> m_nodes;
+	mutable std::vector<FactoryRawMetaPod> m_meta;
+	mutable std::vector<FactoryRawSlotPod> m_slots;
+	mutable std::vector<FactoryRawListPod> m_lists;
+	mutable std::vector<std::vector<uint8_t>> m_meta_keys;
+	mutable std::vector<std::vector<uint8_t>> m_meta_values;
+	mutable std::vector<std::vector<uint8_t>> m_list_names;
+
+	// The pending Prepared recovery (from `recover()`), completed by
+	// `completePreparedRecovery()`.
+	FactoryRecoverOutPod m_recover_out;
+	bool m_has_pending_recovery = false;
+};
+
+} // namespace factuanti

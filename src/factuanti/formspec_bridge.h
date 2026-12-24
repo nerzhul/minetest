@@ -52,6 +52,12 @@ bool handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
 		v3s16 pos, const StringMap &fields);
 
 /// Suivi des formspecs ouverts (pour le rafraîchissement).
+/// F02 step 1: stamp the fixed v1 formspec version tag. An existing leading
+/// `formspec_version[...]` tag is replaced with `formspec_version[1]`;
+/// otherwise the tag is prepended. The rest of the layout stays
+/// byte-identical (`box[]` and the current elements are valid in v1).
+std::string stampFormspecVersion(const std::string &formspec);
+
 void trackFormspec(FactoryBridge *bridge, uint16_t peer_id, v3s16 pos,
 		const std::string &formspec);
 void untrackFormspec(FactoryBridge *bridge, uint16_t peer_id, v3s16 pos);

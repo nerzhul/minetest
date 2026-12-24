@@ -430,6 +430,11 @@ impl FluidGridManager {
         }
     }
 
+    /// Iterate all fluid nodes (F08 section 4 capture).
+    pub fn nodes(&self) -> impl Iterator<Item = &FluidNode> {
+        self.nodes.values()
+    }
+
     pub fn get_node(&self, pos: BlockPos) -> Option<&FluidNode> {
         self.nodes.get(&pos)
     }

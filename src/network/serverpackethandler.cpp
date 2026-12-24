@@ -6,6 +6,7 @@
 #include "server.h"
 #include "serverenvironment.h"
 #ifdef BUILD_FACTUANTI_RUST
+#include "factuanti/factory_bridge.h"
 #include "factuanti/formspec_bridge.h"
 #include "factuanti/placement.h"
 #endif
@@ -751,6 +752,21 @@ void Server::handleCommand_InventoryAction(NetworkPacket* pkt)
 		return;
 	}
 
+	// F02 step 5: the typed Rust veto for every Factuanti nodemeta edit —
+	// beside check_inv_access (done per location above) and BEFORE
+	// a->apply(...). Denial applies nothing; the full inventory re-send
+	// repairs the client prediction (the engine's normal bad-prediction
+	// repair path).
+#ifdef BUILD_FACTUANTI_RUST
+	if (m_factory_bridge &&
+			!factuanti::vetoInventoryAction(m_factory_bridge.get(), a.get())) {
+		infostream << "TOSERVER_INVENTORY_ACTION: Factuanti veto denied for "
+				<< player->getName() << std::endl;
+		SendInventory(player, true);
+		return;
+	}
+#endif
+
 	// Do the action
 	a->apply(m_inventory_mgr.get(), playersao, this);
 }
@@ -1318,6 +1334,9 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 			std::string formspec = factuanti::getFormspecForNode(
 					m_factory_bridge.get(), m_env, p);
 			if (!formspec.empty()) {
+				// F02 step 1: every emitted Factuanti form carries the
+				// fixed v1 tag (layouts stay byte-identical apart from it).
+				formspec = factuanti::stampFormspecVersion(formspec);
 				const std::string formname =
 						factuanti::buildFormspecFormname(p);
 				SendShowFormspecMessage(peer_id, formspec, formname);
@@ -1522,11 +1541,39 @@ void Server::handleCommand_InventoryFields(NetworkPacket* pkt)
 					const bool quit = quit_it != fields.end() &&
 							quit_it->second == "true";
 					if (quit)
+						// A valid `quit` untracks even when the checks
+						// below fail — and never accepts a mutating field.
 						factuanti::untrackFormspec(
 								m_factory_bridge.get(), peer_id, pos);
+					if (!quit) {
+						// F02 step 2: revalidate the engine security
+						// BEFORE any Rust prepare — privilege, eye-to-node
+						// distance and node existence. The last-shown form
+						// name (checked above) is the only client-supplied
+						// position trusted; a hostile submit is a no-op.
+						if (!checkPriv(player->getName(), "interact")) {
+							actionstream << player->getName()
+									<< " submitted a factory formspec "
+									"without 'interact' privilege"
+									<< std::endl;
+							return;
+						}
+						const v3f node_pos = intToFloat(pos, BS);
+						const f32 d = playersao->getEyePosition()
+										  .getDistanceFrom(node_pos);
+						if (!checkInteractDistance(player, d,
+								"factory formspec")) {
+							return;
+						}
+						const MapNode node = m_env->getMap().getNode(pos);
+						if (node.getContent() == CONTENT_IGNORE) {
+							// The node was removed: never accept.
+							return;
+						}
+					}
 					factuanti::handleFormspecSubmit(
 							m_factory_bridge.get(), m_env, pos, fields);
-					return; // traité par le factory (Lua idle)
+					return; // handled by the factory core (game Lua is idle)
 				}
 			}
 #endif

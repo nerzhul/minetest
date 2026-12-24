@@ -337,6 +337,11 @@ impl PowerGridManager {
     }
 
     /// Power node at a position (tests/debug/future FFI).
+    /// Iterate all power nodes (F08 section 3 capture).
+    pub fn nodes(&self) -> impl Iterator<Item = &PowerNode> {
+        self.nodes.values()
+    }
+
     pub fn get_node(&self, pos: BlockPos) -> Option<&PowerNode> {
         self.nodes.get(&pos)
     }
