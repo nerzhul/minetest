@@ -1,5 +1,16 @@
 # Plan : support multi-dimensions (maps multiples) dans Luanti
 
+> **OUT OF SCOPE for the approved Factuanti pack (audit 2026-12-24).** This design requires a
+> protocol/client change (`TOCLIENT_SET_DIMENSION`, a dimension id per map), which violates the
+> Factuanti non-negotiable constraint of an unmodified stock Luanti client and an unchanged network
+> protocol (`factuanti-roadmap.md` §2). It is **not ranked** in
+> `factuanti-roadmap.md` §5 and must not be implemented as part of F01–F25. Rocket v1
+> explicitly excludes any true separate dimension (roadmap §6). Kept here only as a future design
+> study. NOTE: this document is in French, contrary to `AGENTS.md` §1 (all repository content must
+> be in English); translate before any implementation is authorized.
+
+---
+
 Document de travail consolidé issue de l'étude d'architecture (branche `master`, protocole 55).
 Objectif : permettre à un monde d'héberger **plusieurs dimensions** avec **mapgens différents par
 dimension**, une **téléportation des joueurs** entre dimensions, **une seule DB partagée**, des

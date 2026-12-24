@@ -1,7 +1,8 @@
 # Factuanti — F20–F25 Implementation Guide: World Systems
 
-**Status:** PLANNED; implementation guide, not evidence that the features exist.
-**Revision:** r7 — aligned with the approved `factuanti-11-approved-roadmap.md`, its resolved contracts and the final cross-guide review.
+**Status:** PLANNED; implementation guide, not evidence that the features exist. None of F20–F25 has
+started. Execution order is in `factuanti-roadmap.md` §5 (WP7).
+**Revision:** r7 — aligned with the approved `factuanti-roadmap.md`, its resolved contracts and the final cross-guide review.
 **Scope:** exactly F20–F25: oil-field biome/liquid nodes, pumping/finite oil/fluid safety/
 refining, gangue terrain, geological scanner, abstract logistics and global weather.
 **Verification status:** as of the 2026-12-24 audit the direct Rust suite is **193/193 passed** and
@@ -91,7 +92,7 @@ or save layouts change; hook/FFI removal alone does not require one.
    no neutral error return is reported as success. Current release-abort comments/configuration
    are old WIP to replace, not behavior to preserve.
 
-### 0.3 Storage-of-record homes (roadmap §5.1, literal)
+### 0.3 Storage-of-record homes (roadmap §6.2, literal)
 
 | Data class | Storage-of-record and ordinary recovery |
 |---|---|
@@ -214,7 +215,7 @@ for absent fields.
     unresolved. Milestone, admin and shutdown close immediately. There is no aborted branch after
     `prepared`.
 
-### 0.6 Recovery, retention, checkpoint and performance (roadmap §5 literally)
+### 0.6 Recovery, retention, checkpoint and performance (roadmap §6.3 literally)
 
 16. **Start read-only.** Run the planned `factory_batch_recover_locked` recovery boundary before new
     mutations, loading durable native stores plus the newest valid Rust snapshot/journal.
@@ -281,7 +282,7 @@ for absent fields.
     prove full-native recovery without a side queue. Recovery must never duplicate items; work not
     covered by a valid journal is explicitly reported, never silently reconstructed.
 
-### 0.7 Command ownership and privilege contract (roadmap §7, exact)
+### 0.7 Command ownership and privilege contract (roadmap §6.5, exact)
 
 22. **F02 supplies only the generic thin engine command/auth/packet adapter.** Each feature owns
     its Rust command handler. There is no F17 dispatcher prerequisite and no F10/F17 ownership
@@ -993,7 +994,7 @@ packet; no recycling recipe in v1; no second Rust inventory or terrain authority
 - Normal `interact`, distance, build and protection rules apply to **every** target through the
   same F01/F02 ordinary-placement authorization path. There is no Factuanti-specific privilege.
 - F08 is a registered dependency. Because map and player databases are distinct, landfill uses
-  pre-mutation refusal before `prepared` and roadmap §5.3 roll-forward/quarantine after `prepared`,
+  pre-mutation refusal before `prepared` and roadmap §6.3 roll-forward/quarantine after `prepared`,
   never an ad-hoc rollback.
 
 ### Current evidence (verified; dirty WIP is present-to-verify)
@@ -1137,7 +1138,7 @@ follows the post-prepare stop/recovery rule rather than being converted into a p
        `factory_sync_machine_inventories_locked` and closes generation once for the mutating batch.
        The caller publishes those actual results before releasing locks and performs no second
        delta/mirror/generation close.
-5. **Apply pre-mutation refusal and roadmap §5.3 recovery.** An unexpected validation/CAS mismatch
+5. **Apply pre-mutation refusal and roadmap §6.3 recovery.** An unexpected validation/CAS mismatch
    before `prepared` rejects the whole batch with no mutation; expected per-request refusals are
    computed zero-postimage outcomes. After `prepared`, any apply mismatch, save failure or
    uncertain durability stops all mutation, leaves the record `prepared` and enters read-only

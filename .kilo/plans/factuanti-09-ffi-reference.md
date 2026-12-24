@@ -4,7 +4,7 @@ Source of truth for existing APIs: `factory_rust/src/ffi.rs` and its C++ mirrors
 `src/factuanti/factory_bridge.h`. Line counts are intentionally omitted because they drift.
 
 Approved future internal ABI and transaction designs are specified by
-`factuanti-11-approved-roadmap.md` and guides
+`factuanti-roadmap.md` and guides
 `factuanti-11a-implementation-foundation.md`, `factuanti-11b-implementation-content.md` and
 `factuanti-11c-implementation-world-systems.md`. Those documents are plans, not evidence that
 an API exists. Update this reference during each implementation; do not copy planned functions

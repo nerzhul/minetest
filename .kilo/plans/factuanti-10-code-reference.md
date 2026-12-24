@@ -3,7 +3,7 @@
 This document describes integration points that exist now. Use symbol names as the stable
 reference; line numbers drift as the fork evolves.
 
-Approved future work is planned in `factuanti-11-approved-roadmap.md` and the detailed guides
+Approved future work is planned in `factuanti-roadmap.md` and the detailed guides
 `factuanti-11a-implementation-foundation.md`, `factuanti-11b-implementation-content.md` and
 `factuanti-11c-implementation-world-systems.md`. Do not treat their proposed hooks or APIs as
 current evidence; update this reference when the corresponding implementation lands.

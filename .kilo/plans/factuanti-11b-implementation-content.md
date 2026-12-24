@@ -1,6 +1,6 @@
 # Factuanti — Implementation Guide 11b: Progression, Content, Factory Depth and Endgame (F10–F19)
 
-**Status:** PLANNED (aligned with the approved `factuanti-11-approved-roadmap.md`), except the F10
+**Status:** PLANNED (aligned with the approved `factuanti-roadmap.md`), except the F10
 rule engine, node `unlock_tier` mapping and read-only tech-tree view, which have **landed staged**
 (`#[allow(dead_code)]`, Rust-tested, unwired for enforcement) — see the status banner below.
 No other feature in this guide is claimed to be implemented.
@@ -17,7 +17,7 @@ a thin registration/event/canonical-snapshot/CAS/apply/packet adapter.
 > read-only tech-tree view + `/factuanti_tech` via the F02 command transport, the F06 full 24-craft
 > player set, and the F08 persistence foundation. **F10 enforcement (server-side rejection of
 > locked crafts/placements/recipes) is NOT done** and remains the gating work; F11–F19 are
-> untouched. Execution order is in `factuanti-12-prioritized-backlog.md`.
+> untouched. Execution order is in `factuanti-roadmap.md` §5.
 `content/node_defs.rs` now exists for F01 exact-name classification of the current 37 nodes, with
 three passing direct tests; feature-specific fields and nodes referenced below remain planned
 extensions. Other dirty source and the untracked gangue PNG are **present-to-verify WIP**, never
@@ -105,7 +105,7 @@ that they exist. Every existing signature must be re-verified against source bef
     inventories or presentation. Every such feature requires real C++ adapter integration and a
     stock-client scenario through F09.
 
-### 0.2 Storage homes and ordinary recovery (roadmap §5.1 — literal)
+### 0.2 Storage homes and ordinary recovery (roadmap §6.2 — literal)
 
 | Data class | Storage-of-record | Rust role and ordinary recovery |
 |---|---|---|
@@ -124,7 +124,7 @@ items are the explicit Rust-owned exception; their configuration remains native.
 the last valid committed record may be lost, but an ambiguous native/Rust mismatch is never guessed:
 follow §0.3 or quarantine.
 
-#### Deposit initialization (roadmap §6 — fixed)
+#### Deposit initialization (roadmap §6.6 — fixed)
 
 Absent required ore/oil fields are explicitly **`Uninitialized`**; initialized zero is valid
 exhaustion, while partial or contradictory present fields are corrupt. Read-only scanners and
@@ -144,7 +144,7 @@ inspections/views are read-only. F07 owns the shared initialization codecs, F16 
 player-facing **ore** inspection, and F21 owns oil pump extraction. Native apply/save/readback and
 the single `factory_batch_commit_locked` sequence remain exactly as specified in §0.3.
 
-### 0.3 Canonical batch journal, durability and recovery (roadmap §5.2–§5.3 — literal)
+### 0.3 Canonical batch journal, durability and recovery (roadmap §6.3 — literal)
 
 Every production, extraction or transfer batch that changes native Factuanti state together with
 authoritative Rust state uses this protocol. Rust-only batches use the same prepared/committed
@@ -422,7 +422,7 @@ pub struct TransferResult {
   durable C and native revalidation, not disposable caches.
 - Intents use the generation-checked result stream; no independent poll side queue exists. Use **one
   adapter transaction per drained batch**. Revalidate every intent individually and isolate its
-  expected refusal/actual result with a pre-`prepared` temporary-poststate savepoint, as roadmap §8
+  expected refusal/actual result with a pre-`prepared` temporary-poststate savepoint, as roadmap §6.4
   requires. The single `factory_batch_commit_locked` verifies actual native readback/results against
   the prepared hashes/results, appends `committed` itself, then applies the prepared Rust delta,
   encodes actual transfer results through internal `factory_transfer_result_locked`, synchronizes
@@ -958,7 +958,7 @@ buffers or merging them into F24's separate chest network, or a protocol/Lua cha
   Target: native machine/chest inventories are storage-of-record, Rust mirrors are derived, and all
   native-boundary moves use the shared transfer contract. Rust-owned belt items, underground queues,
   and physical sorter/merger/splitter buffers in transit remain Rust snapshot/journal state under
-  roadmap §5.1; their physical logistics configuration remains native nodemeta.
+  roadmap §6.2; their physical logistics configuration remains native nodemeta.
 - `FactorySim::add_machine` in `sim/mod.rs` currently inserts into `machines` and unconditionally
   pushes the position into `machines_by_chunk`; it also creates the machine's power node. Duplicate
   placement/delta events can therefore cause duplicate ticking. This is present-to-verify WIP, not a
@@ -1129,7 +1129,7 @@ This is a **required implementation task with acceptance tests**:
    sites/tests in the same change.
 3. **Retain and persist** belt items, underground queues, and the existing physical
    sorter/merger/splitter in-transit buffers—including item IDs, counts, metadata and progress—in
-   Rust snapshot/journal storage through F08, as roadmap §5.1/§6 requires. Their configuration stays
+   Rust snapshot/journal storage through F08, as roadmap §6.2/§6.6 requires. Their configuration stays
    native nodemeta and is rebuilt only as a derived mirror. Retention is mandatory: do not remove
    them, replace them with native inventories, or merge them into F24's separate world-shared
    nodemeta-chest network in v1.
@@ -1375,14 +1375,14 @@ extending stack PODs merely to synchronize module names, or bypassing F10/F11/F1
   `nodes.rs`, `sim/` or `ui/formspec.rs`. `Machine` currently has input/output arrays, progress and
   recipe ID; `FactorySim::set_machine_recipe` checks only machine type and resets progress.
 - Current `ItemStack`/`SimItemStackPod`-style transport carries item ID and count, not canonical
-  item metadata. Native map_block canonical images in roadmap §5.2 do include item metadata. Target:
+  item metadata. Native map_block canonical images in roadmap §6.3 do include item metadata. Target:
   keep module identity in F03's unified registry and native item stacks; never strip metadata to fit
   an internal POD.
 - A previous source audit found `PlayerSAO::getStaticData` is fatal (`src/server/player_sao.cpp`)
   and RemotePlayer saving does not serialize SAO metadata as a reliable general settings store.
   Re-verify before implementation; this guide does **not** prescribe that API. The target is an
   explicit server-side per-player settings slot in Rust snapshot/journal state keyed by player name.
-- Native machine/chest inventories are storage-of-record under roadmap §5.1. The new native
+- Native machine/chest inventories are storage-of-record under roadmap §6.2. The new native
   `modules` list therefore follows the same native-wins ordinary-recovery rule; Rust's module mirror
   and any node-metadata ID cache are derived.
 
@@ -2569,7 +2569,7 @@ prerequisite. Temperature is status/warning only in v1.
 - F10's current milestone table contains a placeholder reactor node name. The target F10 functional
   event sink fires only from actual committed reactor EU production, never from placing a node with a
   placeholder name.
-- `factuanti-07c-phase-6c-rocket.md` fixes the reactor pattern as **3x3x2 casing** with controller
+- The approved phase 6c pattern (`factuanti-roadmap.md` §8.2) fixes the reactor pattern as **3x3x2 casing** with controller
   `factuanti:nuclear_reactor_core`, and the launch-pad pattern as **5x5x1 concrete foundation** with
   controller `factuanti:launch_pad_core`. It requires invalid structures to shut down immediately,
   full output to hold without fuel consumption, and temperature to remain display/warning state only.
@@ -3220,13 +3220,15 @@ decrements atomically, with concurrent native-hash revalidation permitting exact
 
 ## 13. Implementation maintenance and verification register
 
-1. **Authority and freshness:** the approved `factuanti-11-approved-roadmap.md` supersedes older
-   C++-authoritative instructions. Re-read roadmap §5 and §7–§10 immediately before implementing or
+1. **Authority and freshness:** the approved `factuanti-roadmap.md` supersedes older
+   C++-authoritative instructions. Re-read `factuanti-roadmap.md` (§6 contracts, §7 waves, §8
+   acceptance) and the relevant guide section immediately before implementing or
    finishing a feature, then re-grep the actual Rust/C++ source. Current evidence is a snapshot, not
    a reason to preserve legacy game logic.
 2. **Honest WIP status:** this audit ran the direct Rust suite (**193/193 passed**) and the current
-   C++ `[factuanti]` suite (**36 cases (3 unexecuted), last recorded 30/368**). The F01 node-classification
-   registry has direct test evidence but no C++ consumer. Other dirty Rust/C++ files and the
+   C++ `[factuanti]` suite (**36 cases**, 3 unexecuted, last recorded run 30/368). The F01
+   node-classification registry now has a C++ consumer (the `Server::onMapEditEvent` reginfo
+   dispatch), though the map-event path still lacks a direct unit test. Other dirty Rust/C++ files and the
    untracked gangue PNG are present-to-verify WIP, never completed integration. Do not mark
    journal recovery, every real adapter path, stock-client, scale, latency or 72-hour acceptance
    as verified without executed evidence.
