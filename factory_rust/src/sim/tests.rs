@@ -238,6 +238,97 @@ fn furnace_completes_cycle() {
     assert_eq!(taken.count, 2);
 }
 
+/// Tick once through the async worker WITHOUT applying pending cycles (the
+/// production path applies them through the drained-batch commit; the
+/// synchronous `tick_blocking` applies them through `apply_ready_cycles`).
+/// Used to observe the F04 hint-only worker contract directly.
+fn tick_once_raw(sim: &mut FactorySim) {
+    let _ = sim.request_tick(0.05);
+    let mut spins = 0u32;
+    while sim
+        .tick_in_progress
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        std::thread::yield_now();
+        spins += 1;
+        if spins > 10_000_000 {
+            break;
+        }
+    }
+    sim.apply_results();
+}
+
+#[test]
+fn hint_only_worker_defers_cycle_mutation_to_commit() {
+    // F04 hint-only worker: the worker advances progress and marks the cycle
+    // pending, but never consumes inputs or produces outputs itself. The
+    // drained-batch commit (mirrored here by `apply_ready_cycles`) owns the
+    // authoritative mutation.
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Furnace);
+    power_machine(&mut sim, p);
+    assert!(sim.set_machine_recipe(p, 0)); // iron_ore -> iron_ingot, 60 ticks
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+        },
+        0,
+    );
+
+    // Tick exactly to the cycle boundary without applying pending cycles.
+    for _ in 0..60 {
+        tick_once_raw(&mut sim);
+    }
+
+    // The worker marked the cycle pending and did NOT mutate the inventories.
+    let machine = sim.get_machine(p).expect("machine present");
+    assert!(machine.cycle_pending, "the completed cycle is pending");
+    assert_eq!(machine.progress, 60, "progress held at the cycle length");
+    assert!(
+        machine
+            .input
+            .iter()
+            .any(|s| s.item_id == ITEM_IRON_ORE && s.count == 1),
+        "the worker did NOT consume the input"
+    );
+    assert!(
+        machine.output.iter().all(|s| s.is_empty()),
+        "the worker did NOT produce the output"
+    );
+
+    // A further tick must not re-advance or re-hint while pending.
+    tick_once_raw(&mut sim);
+    let machine = sim.get_machine(p).expect("machine present");
+    assert!(machine.cycle_pending, "still pending after an extra tick");
+    assert_eq!(
+        machine.progress, 60,
+        "progress did not advance while pending"
+    );
+
+    // Applying the ready cycles (what the batch commit does) mutates state.
+    sim.apply_ready_cycles();
+    let machine = sim.get_machine(p).expect("machine present");
+    assert!(!machine.cycle_pending, "the pending cycle is cleared");
+    assert_eq!(machine.progress, 0, "progress reset after the cycle");
+    assert!(
+        machine
+            .output
+            .iter()
+            .any(|s| s.item_id == ITEM_IRON_INGOT && s.count == 1),
+        "the commit produced the ingot"
+    );
+    assert!(
+        machine
+            .input
+            .iter()
+            .all(|s| s.item_id != ITEM_IRON_ORE || s.count == 0),
+        "the commit consumed the input"
+    );
+}
+
 #[test]
 fn furnace_emits_cycle_complete_delta() {
     let mut sim = sim_with_threads();

@@ -196,25 +196,6 @@ pub fn compute_ore_purity(seed: u64, x: i16, y: i16, z: i16, ore_name: &str) -> 
     50 // unreachable: weights always sum to more than zero
 }
 
-/// Raw item matching a deposit and its purity, e.g. "factuanti:ore_iron" +
-/// 50 -> "factuanti:raw_iron_ore_normal". None when the ore is unknown.
-pub fn raw_item_name(ore_name: &str, purity: u8) -> Option<String> {
-    let grade = if purity >= 100 {
-        "pure"
-    } else if purity >= 75 {
-        "rich"
-    } else if purity >= 50 {
-        "normal"
-    } else {
-        "impure"
-    };
-
-    ORE_RAW_ITEMS
-        .iter()
-        .find(|(node, _)| *node == ore_name)
-        .map(|(_, base)| format!("{}_{}", base, grade))
-}
-
 /// Deposit units withdrawn by a single manual dig (tunable content constant).
 pub const MANUAL_DIG_UNITS: i32 = 1;
 
@@ -310,6 +291,210 @@ pub fn plan_manual_dig(
 /// None for an unknown ore.
 pub fn initial_amount(ore_name: &str) -> Option<u32> {
     find_ore_deposit(ore_name).map(|(_, def)| def.initial_amount)
+}
+
+// === F07 step 1: the single OreIdentity resolver =============================
+//
+// One fail-closed resolver for every Factuanti deposit node. Drilling, manual
+// digging, purity, depletion, discovery, scanner queries and deposit
+// presentation all resolve through `parse_ore_identity`; the former C++
+// prefix check and the separate exact-name guesses are retired in favour of
+// this single authority (guide 11a F07 §F07 step 1).
+//
+// Today only the eight canonical base deposits exist. F16 adds the approved
+// visual-stage node names as explicit entries mapping to the same base
+// identity; until then every resolved identity is `OreStage::Base`.
+
+/// The visual stage of a deposit node. `Base` is the canonical generated ore;
+/// F16 will add the approved discovery/visual stages (each maps back to its
+/// canonical base + raw-item identity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OreStage {
+    Base,
+}
+
+/// The resolved identity of a deposit node: its canonical base node, the raw
+/// item base the grade suffix is appended to, and the visual stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OreIdentity {
+    /// Canonical base deposit node, e.g. "factuanti:ore_iron".
+    pub canonical_base_node: &'static str,
+    /// Raw item base, e.g. "factuanti:raw_iron_ore" (the grade suffix is
+    /// appended by the caller, exactly as before).
+    pub raw_item_base: &'static str,
+    /// The visual stage this node represents.
+    pub stage: OreStage,
+}
+
+/// Resolve a node name to its `OreIdentity`. FAILS CLOSED: an unknown name
+/// (not a canonical base deposit, and — once F16 lands — not an approved
+/// visual stage) yields `None`; callers must refuse rather than guess. This
+/// is the single deposit-name authority replacing the prefix check.
+pub fn parse_ore_identity(node_name: &str) -> Option<OreIdentity> {
+    // A canonical base deposit: it must carry both a deposit definition (the
+    // purity/magnitude data) and a raw-item base. Both tables are keyed by the
+    // exact node name, so an unknown or partial name fails closed.
+    let (_, def) = find_ore_deposit(node_name)?;
+    let (_, raw_item_base) = ORE_RAW_ITEMS.iter().find(|(node, _)| *node == node_name)?;
+    Some(OreIdentity {
+        canonical_base_node: def.node_name,
+        raw_item_base,
+        stage: OreStage::Base,
+    })
+}
+
+/// True when `node_name` resolves to a known deposit identity (base today,
+/// visual stages once F16 lands). This replaces the former prefix check at
+/// every call site that only needed "is this a deposit node".
+pub fn is_ore_identity(node_name: &str) -> bool {
+    parse_ore_identity(node_name).is_some()
+}
+
+/// Raw item matching a deposit and its purity, e.g. "factuanti:ore_iron" +
+/// 50 -> "factuanti:raw_iron_ore_normal". None when the ore is unknown.
+/// Resolves through the single `OreIdentity` authority.
+pub fn raw_item_name(ore_name: &str, purity: u8) -> Option<String> {
+    let identity = parse_ore_identity(ore_name)?;
+    let grade = if purity >= 100 {
+        "pure"
+    } else if purity >= 75 {
+        "rich"
+    } else if purity >= 50 {
+        "normal"
+    } else {
+        "impure"
+    };
+    Some(format!("{}_{}", identity.raw_item_base, grade))
+}
+
+// === F07 step 2: the native deposit counter state model ======================
+//
+// The native metadata is the finite-counter storage of record once a deposit
+// is initialized. Its four required fields are `ore_type` (canonical base ore
+// identity), `ore_purity` (25/50/75/100), `ore_max` and `ore_remaining`.
+// `DepositAmount` is derived from the PRESENCE and VALIDITY of those fields:
+//
+//   - all required fields absent          -> Uninitialized (first inspection /
+//                                            extraction initializes atomically);
+//   - all present and valid               -> Initialized (native-wins counter);
+//   - any partial, unknown, contradictory,
+//     zero-max or remaining>max set       -> Invalid (corrupt: quarantine path,
+//                                            never completed, clamped or
+//                                            overwritten).
+//
+// Absence is NOT `remaining = 0`, and invalid present data is never treated as
+// absent (guide 11a F07 §F07).
+
+/// The initialization state of a native ore deposit counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepositAmount {
+    /// All required fields absent: never initialized.
+    Uninitialized,
+    /// All required fields present and valid: the native counter is the
+    /// storage of record.
+    Initialized {
+        /// Deposit grade (25/50/75/100).
+        purity: u8,
+        /// Capacity of the deposit when initialized.
+        max: u32,
+        /// Units still in the deposit (never greater than `max`).
+        remaining: u32,
+    },
+    /// Partial, unknown, contradictory, zero-max or remaining>max: corrupt.
+    /// The quarantine path owns this; it is never completed or clamped.
+    Invalid,
+}
+
+/// Derive the `DepositAmount` from the four raw native metadata field values.
+/// Each argument is the field's stored string, or `None` when the key is
+/// absent from the node metadata. FAILS CLOSED: any partial set (some fields
+/// present, some absent) or any present-but-invalid value (unknown `ore_type`,
+/// purity outside 25/50/75/100, zero `ore_max`, or `ore_remaining` greater
+/// than `ore_max`) yields `DepositAmount::Invalid` — never a guess, clamp or
+/// completion.
+pub fn deposit_amount_from_metadata(
+    ore_type: Option<&str>,
+    ore_purity: Option<&str>,
+    ore_max: Option<&str>,
+    ore_remaining: Option<&str>,
+) -> DepositAmount {
+    // All four absent: a genuinely uninitialized deposit.
+    if ore_type.is_none() && ore_purity.is_none() && ore_max.is_none() && ore_remaining.is_none() {
+        return DepositAmount::Uninitialized;
+    }
+    // Any field present requires ALL four present; a partial set is corrupt.
+    let (Some(type_s), Some(purity_s), Some(max_s), Some(remaining_s)) =
+        (ore_type, ore_purity, ore_max, ore_remaining)
+    else {
+        return DepositAmount::Invalid;
+    };
+    // ore_type must resolve through the single identity authority.
+    if parse_ore_identity(type_s).is_none() {
+        return DepositAmount::Invalid;
+    }
+    // Purity must be one of the four grades.
+    let purity: u8 = match purity_s.parse() {
+        Ok(v) if v == 25 || v == 50 || v == 75 || v == 100 => v,
+        _ => return DepositAmount::Invalid,
+    };
+    // Max must be positive (a zero-max deposit is corrupt, not empty).
+    let max: u32 = match max_s.parse() {
+        Ok(v) if v > 0 => v,
+        _ => return DepositAmount::Invalid,
+    };
+    // Remaining must be present, numeric and never exceed max.
+    let remaining: u32 = match remaining_s.parse() {
+        Ok(v) if v <= max => v,
+        _ => return DepositAmount::Invalid,
+    };
+    DepositAmount::Initialized {
+        purity,
+        max,
+        remaining,
+    }
+}
+
+/// The depletion tier of an initialized deposit, used by presentation and by
+/// the extraction rules to reason about how much is left. Derived with the
+/// roadmap thresholds under `u64` arithmetic (guide 11a F07 step 2):
+///
+///   - `Full`   when `remaining * 100 > ore_max * 66`;
+///   - `Medium` when above 33% and at most 66%;
+///   - `Low`    when nonzero and at most 33%;
+///   - `Stone`  at an initialized zero counter.
+///
+/// An `Uninitialized` deposit has no authoritative amount (and an `Invalid`
+/// one is corrupt), so neither yields a tier — `deposit_depletion` returns
+/// `None` for both. `Uninitialized` is never mistaken for `Stone`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepositDepletion {
+    Full,
+    Medium,
+    Low,
+    Stone,
+}
+
+/// The depletion tier of a deposit, or `None` when it has no authoritative
+/// amount (uninitialized or corrupt). Pure rule: no native mutation.
+pub fn deposit_depletion(amount: DepositAmount) -> Option<DepositDepletion> {
+    let (max, remaining) = match amount {
+        DepositAmount::Initialized { max, remaining, .. } => (max, remaining),
+        DepositAmount::Uninitialized | DepositAmount::Invalid => return None,
+    };
+    if remaining == 0 {
+        return Some(DepositDepletion::Stone);
+    }
+    // u64 arithmetic: remaining * 100 and max * 66/33 must not overflow for
+    // the full u32 range of a native counter.
+    let r = u64::from(remaining);
+    let m = u64::from(max);
+    if r * 100 > m * 66 {
+        Some(DepositDepletion::Full)
+    } else if r * 100 > m * 33 {
+        Some(DepositDepletion::Medium)
+    } else {
+        Some(DepositDepletion::Low)
+    }
 }
 
 #[cfg(test)]
@@ -482,6 +667,259 @@ mod tests {
         assert_eq!(initial_amount("factuanti:ore_coal"), Some(5000));
         assert_eq!(initial_amount("factuanti:ore_uranium"), Some(500));
         assert_eq!(initial_amount("factuanti:ore_unknown"), None);
+    }
+
+    #[test]
+    fn ore_identity_resolves_every_base_node() {
+        // F07 step 1: every canonical base deposit resolves through the single
+        // OreIdentity authority to its own base node, its raw-item base and the
+        // Base stage.
+        let expected: [(&str, &str); 8] = [
+            ("factuanti:ore_coal", "factuanti:raw_coal"),
+            ("factuanti:ore_iron", "factuanti:raw_iron_ore"),
+            ("factuanti:ore_copper", "factuanti:raw_copper_ore"),
+            ("factuanti:ore_limestone", "factuanti:raw_limestone"),
+            ("factuanti:ore_silica", "factuanti:raw_silica"),
+            ("factuanti:ore_silver", "factuanti:raw_silver_ore"),
+            ("factuanti:ore_gold", "factuanti:raw_gold_ore"),
+            ("factuanti:ore_uranium", "factuanti:raw_uranium_ore"),
+        ];
+        for (node, raw_base) in expected {
+            let id = parse_ore_identity(node).unwrap_or_else(|| panic!("{} must resolve", node));
+            assert_eq!(id.canonical_base_node, node);
+            assert_eq!(id.raw_item_base, raw_base);
+            assert_eq!(id.stage, OreStage::Base);
+            assert!(is_ore_identity(node));
+        }
+    }
+
+    #[test]
+    fn ore_identity_fails_closed_on_unknown_names() {
+        // The resolver is the single deposit-name authority: an unknown,
+        // prefix-only or non-deposit name yields None (never a guess).
+        assert!(parse_ore_identity("factuanti:ore_").is_none()); // prefix only
+        assert!(parse_ore_identity("factuanti:ore_future").is_none()); // not a base
+        assert!(parse_ore_identity("factuanti:stone").is_none());
+        assert!(parse_ore_identity("").is_none());
+        assert!(parse_ore_identity("default:stone").is_none());
+        assert!(!is_ore_identity("factuanti:ore_unknown"));
+        // A name that is a raw item, not a deposit node, is not an identity.
+        assert!(parse_ore_identity("factuanti:raw_iron_ore").is_none());
+    }
+
+    #[test]
+    fn ore_identity_is_consistent_with_legacy_prefix_check() {
+        // For the eight base nodes the new exact resolver and the old prefix
+        // check agree; the resolver is strictly tighter (it rejects names that
+        // merely start with the prefix but are not real deposits).
+        for (node, _) in [
+            ("factuanti:ore_coal", ""),
+            ("factuanti:ore_iron", ""),
+            ("factuanti:ore_uranium", ""),
+        ] {
+            assert_eq!(is_ore_identity(node), is_ore_node_name(node));
+        }
+        // A prefix-shaped but unknown name: the old check said yes, the new
+        // resolver correctly says no.
+        assert!(is_ore_node_name("factuanti:ore_notreal"));
+        assert!(!is_ore_identity("factuanti:ore_notreal"));
+    }
+
+    #[test]
+    fn raw_item_name_routes_through_ore_identity() {
+        // The raw-item mapping is unchanged, but now resolved via OreIdentity.
+        assert_eq!(
+            raw_item_name("factuanti:ore_iron", 50),
+            Some("factuanti:raw_iron_ore_normal".to_string())
+        );
+        assert_eq!(raw_item_name("factuanti:ore_notreal", 50), None);
+    }
+
+    #[test]
+    fn deposit_amount_all_absent_is_uninitialized() {
+        // A genuinely uninitialized deposit: every required field absent.
+        assert_eq!(
+            deposit_amount_from_metadata(None, None, None, None),
+            DepositAmount::Uninitialized
+        );
+    }
+
+    #[test]
+    fn deposit_amount_all_valid_is_initialized() {
+        assert_eq!(
+            deposit_amount_from_metadata(
+                Some("factuanti:ore_iron"),
+                Some("50"),
+                Some("3000"),
+                Some("2500")
+            ),
+            DepositAmount::Initialized {
+                purity: 50,
+                max: 3000,
+                remaining: 2500
+            }
+        );
+        // Boundary: remaining == max (full) and remaining == 0 (initialized but
+        // exhausted) are both valid Initialized states — 0 is NOT "absent".
+        assert_eq!(
+            deposit_amount_from_metadata(
+                Some("factuanti:ore_coal"),
+                Some("100"),
+                Some("5000"),
+                Some("5000")
+            ),
+            DepositAmount::Initialized {
+                purity: 100,
+                max: 5000,
+                remaining: 5000
+            }
+        );
+        assert_eq!(
+            deposit_amount_from_metadata(
+                Some("factuanti:ore_uranium"),
+                Some("25"),
+                Some("500"),
+                Some("0")
+            ),
+            DepositAmount::Initialized {
+                purity: 25,
+                max: 500,
+                remaining: 0
+            }
+        );
+    }
+
+    #[test]
+    fn deposit_amount_partial_set_is_invalid() {
+        // Any partial set (some present, some absent) is corrupt, never
+        // completed or treated as absent.
+        assert_eq!(
+            deposit_amount_from_metadata(
+                Some("factuanti:ore_iron"),
+                None,
+                Some("3000"),
+                Some("10")
+            ),
+            DepositAmount::Invalid
+        );
+        assert_eq!(
+            deposit_amount_from_metadata(None, Some("50"), Some("3000"), Some("10")),
+            DepositAmount::Invalid
+        );
+        assert_eq!(
+            deposit_amount_from_metadata(
+                Some("factuanti:ore_iron"),
+                Some("50"),
+                Some("3000"),
+                None
+            ),
+            DepositAmount::Invalid
+        );
+    }
+
+    #[test]
+    fn deposit_amount_invalid_values_are_invalid() {
+        // Unknown ore_type: does not resolve through the identity authority.
+        assert_eq!(
+            deposit_amount_from_metadata(
+                Some("factuanti:ore_notreal"),
+                Some("50"),
+                Some("100"),
+                Some("10")
+            ),
+            DepositAmount::Invalid
+        );
+        // Purity outside the four grades.
+        assert_eq!(
+            deposit_amount_from_metadata(
+                Some("factuanti:ore_iron"),
+                Some("33"),
+                Some("100"),
+                Some("10")
+            ),
+            DepositAmount::Invalid
+        );
+        // Zero max is corrupt (not "empty").
+        assert_eq!(
+            deposit_amount_from_metadata(
+                Some("factuanti:ore_iron"),
+                Some("50"),
+                Some("0"),
+                Some("0")
+            ),
+            DepositAmount::Invalid
+        );
+        // remaining > max is contradictory.
+        assert_eq!(
+            deposit_amount_from_metadata(
+                Some("factuanti:ore_iron"),
+                Some("50"),
+                Some("100"),
+                Some("101")
+            ),
+            DepositAmount::Invalid
+        );
+        // Non-numeric values.
+        assert_eq!(
+            deposit_amount_from_metadata(
+                Some("factuanti:ore_iron"),
+                Some("fifty"),
+                Some("100"),
+                Some("10")
+            ),
+            DepositAmount::Invalid
+        );
+    }
+
+    #[test]
+    fn deposit_depletion_uninitialized_and_invalid_have_no_tier() {
+        // An uninitialized deposit has no authoritative amount (never mistaken
+        // for Stone); a corrupt one is not authoritative either.
+        assert_eq!(deposit_depletion(DepositAmount::Uninitialized), None);
+        assert_eq!(deposit_depletion(DepositAmount::Invalid), None);
+    }
+
+    #[test]
+    fn deposit_depletion_thresholds_and_boundaries() {
+        let tier = |max: u32, remaining: u32| {
+            deposit_depletion(DepositAmount::Initialized {
+                purity: 50,
+                max,
+                remaining,
+            })
+        };
+        // Initialized zero is Stone (exhausted), not "low".
+        assert_eq!(tier(100, 0), Some(DepositDepletion::Stone));
+        // At most 33% -> Low. 33/100 == 33% exactly is still Low ("at most").
+        assert_eq!(tier(100, 33), Some(DepositDepletion::Low));
+        assert_eq!(tier(100, 1), Some(DepositDepletion::Low));
+        // Above 33% and at most 66% -> Medium. 34/100 -> Medium; 66/100 ==
+        // 66% exactly is still Medium ("at most 66%").
+        assert_eq!(tier(100, 34), Some(DepositDepletion::Medium));
+        assert_eq!(tier(100, 66), Some(DepositDepletion::Medium));
+        // Above 66% -> Full. 67/100 -> Full.
+        assert_eq!(tier(100, 67), Some(DepositDepletion::Full));
+        assert_eq!(tier(100, 100), Some(DepositDepletion::Full));
+    }
+
+    #[test]
+    fn deposit_depletion_uses_u64_arithmetic_without_overflow() {
+        // A full-range native counter must not overflow the threshold math.
+        // remaining == max (both u32::MAX) is Full: max*66 and remaining*100
+        // are computed in u64.
+        let full = deposit_depletion(DepositAmount::Initialized {
+            purity: 100,
+            max: u32::MAX,
+            remaining: u32::MAX,
+        });
+        assert_eq!(full, Some(DepositDepletion::Full));
+        // A tiny max with a large remaining still classifies without wrapping.
+        let big = deposit_depletion(DepositAmount::Initialized {
+            purity: 50,
+            max: 1,
+            remaining: u32::MAX,
+        });
+        assert_eq!(big, Some(DepositDepletion::Full));
     }
 
     #[test]

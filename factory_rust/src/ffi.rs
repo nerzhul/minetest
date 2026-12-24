@@ -16,6 +16,7 @@ use crate::sim::{BlockPos, FactorySim, ItemStack, MachineType};
 use std::os::raw::c_char;
 use std::os::raw::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -29,6 +30,27 @@ pub struct FactoryHandle {
     /// FFI surface. The rayon worker never touches either mutex (it works on
     /// clones + Arc queues).
     persistence: Mutex<Option<PersistenceState>>,
+    /// F04 `SimWriteTransaction` guard discipline: the owning thread token of
+    /// the active write transaction (0 = none). Every `_locked` mutation FFI
+    /// fails fast unless this equals the calling thread's token, so an unlocked
+    /// or cross-thread mutation attempt can never slip past the drained-batch
+    /// boundary. The token is never the simulation/persistence mutex (which are
+    /// acquired per call under the guard); it only records ownership.
+    write_tx_owner: AtomicU64,
+}
+
+/// Per-thread owner token for the `SimWriteTransaction` guard. Each thread gets
+/// a stable, unique non-zero u64 (lazily assigned from a global counter). The
+/// address-free counter keeps the token deterministic and never 0.
+static NEXT_WRITE_TX_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static WRITE_TX_TOKEN: u64 = NEXT_WRITE_TX_TOKEN.fetch_add(1, Ordering::Relaxed) + 1;
+}
+
+/// The calling thread's write-transaction owner token (never 0).
+fn write_tx_token() -> u64 {
+    WRITE_TX_TOKEN.with(|t| *t)
 }
 
 const FACTORY_MAGIC: u32 = 0xFACC_7709;
@@ -57,6 +79,12 @@ struct PendingBatch {
     rust_delta: Vec<u8>,
     /// The poststate native manifest advanced by the batch (§4.6).
     poststate_manifest: DurableHashManifest,
+    /// Every touched native store with its recorded pre/postimage hashes and
+    /// keys. `factory_batch_verify_preimages_locked` re-probes the live stores
+    /// against these preimage hashes (the commit-time CAS revalidation): a
+    /// mismatch after `prepared` stops mutation and leaves the record prepared
+    /// for read-only recovery.
+    store_images: Vec<StoreImage>,
 }
 
 /// The recovery-resolved prepared batch awaiting `finish_prepared`.
@@ -99,6 +127,7 @@ pub extern "C" fn factory_init() -> *mut FactoryHandle {
             magic: FACTORY_MAGIC,
             sim: Mutex::new(FactorySim::new(num_threads)),
             persistence: Mutex::new(None),
+            write_tx_owner: AtomicU64::new(0),
         });
         Box::into_raw(handle)
     }))
@@ -1806,6 +1835,119 @@ pub unsafe extern "C" fn factory_ore_raw_item_name(
     .unwrap_or(std::ptr::null())
 }
 
+/// F07 step 1: the single ore-deposit identity resolver, exported for C++.
+/// True only when `name` resolves to a known canonical base deposit (or an
+/// approved F16 visual stage once those land); unknown names fail closed. This
+/// is what replaces the former C++ `factuanti:ore_` prefix check (F07 step
+/// 13): a caller that only needs "is this a deposit node" consumes this instead
+/// of guessing by prefix.
+///
+/// # Safety
+/// `name` must be a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_is_ore_identity(name: *const c_char) -> bool {
+    if name.is_null() {
+        return false;
+    }
+    let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+        return false;
+    };
+    content::ores::is_ore_identity(name)
+}
+
+/// F07 step 2: derive the native deposit-counter state from the four raw
+/// metadata fields (each pointer null = the key is absent). Returns
+/// 0 = Uninitialized, 1 = Initialized, 2 = Invalid (corrupt). The C++
+/// native-storage adapter consumes this to decide whether a deposit is
+/// uninitialized (first use initializes it atomically), the storage of record
+/// (Initialized), or corrupt (quarantine). The initialized purity/max/remaining
+/// are read from the same metadata by the caller; this only classifies.
+///
+/// # Safety
+/// Each pointer must be null or a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_deposit_amount_state(
+    ore_type: *const c_char,
+    ore_purity: *const c_char,
+    ore_max: *const c_char,
+    ore_remaining: *const c_char,
+) -> i32 {
+    // Owned Strings avoid any borrow lifetimes across the FFI boundary.
+    unsafe fn field(p: *const c_char) -> Option<String> {
+        if p.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(p)
+            .to_str()
+            .ok()
+            .map(|s| s.to_string())
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let ot = field(ore_type);
+        let op = field(ore_purity);
+        let om = field(ore_max);
+        let or = field(ore_remaining);
+        match content::ores::deposit_amount_from_metadata(
+            ot.as_deref(),
+            op.as_deref(),
+            om.as_deref(),
+            or.as_deref(),
+        ) {
+            content::ores::DepositAmount::Uninitialized => 0,
+            content::ores::DepositAmount::Initialized { .. } => 1,
+            content::ores::DepositAmount::Invalid => 2,
+        }
+    }))
+    .unwrap_or(2)
+}
+
+/// F07 step 2: the depletion tier of a native deposit, derived from the four
+/// raw metadata fields (each pointer null = key absent). Returns -1 when there
+/// is no authoritative tier (uninitialized or corrupt), else 0 = Stone, 1 =
+/// Low, 2 = Medium, 3 = Full (roadmap thresholds under u64 arithmetic). The
+/// presentation / native-storage adapter consumes this; it never invents a
+/// tier for an absent or corrupt counter.
+///
+/// # Safety
+/// Each pointer must be null or a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_deposit_depletion(
+    ore_type: *const c_char,
+    ore_purity: *const c_char,
+    ore_max: *const c_char,
+    ore_remaining: *const c_char,
+) -> i32 {
+    unsafe fn field(p: *const c_char) -> Option<String> {
+        if p.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(p)
+            .to_str()
+            .ok()
+            .map(|s| s.to_string())
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let ot = field(ore_type);
+        let op = field(ore_purity);
+        let om = field(ore_max);
+        let or = field(ore_remaining);
+        let amount = content::ores::deposit_amount_from_metadata(
+            ot.as_deref(),
+            op.as_deref(),
+            om.as_deref(),
+            or.as_deref(),
+        );
+        match content::ores::deposit_depletion(amount) {
+            None => -1,
+            Some(content::ores::DepositDepletion::Stone) => 0,
+            Some(content::ores::DepositDepletion::Low) => 1,
+            Some(content::ores::DepositDepletion::Medium) => 2,
+            Some(content::ores::DepositDepletion::Full) => 3,
+        }
+    }))
+    .unwrap_or(-1)
+}
+
 /// Plan a conservative manual dig (F07/6b.2). `remaining` is the current
 /// native counter, `purity` the deposit grade and `inventory_fits` whether the
 /// player main inventory accepts the full yield. The raw drop name is fetched
@@ -1931,6 +2073,9 @@ const PREP_STATUS_CAP: u32 = 3;
 const PREP_STATUS_INVALID: u32 = 4;
 const PREP_STATUS_NOT_INITIALIZED: u32 = 5;
 const PREP_STATUS_INTERNAL: u32 = 6;
+/// F04 guard discipline: the call was made without the active
+/// SimWriteTransaction owned by the calling thread (fail fast).
+const PREP_STATUS_NO_TRANSACTION: u32 = 7;
 
 /// General FFI statuses (recover/finish/save/checkpoint/status calls).
 const PERSIST_STATUS_OK: u32 = 0;
@@ -1939,6 +2084,12 @@ const PERSIST_STATUS_INTERNAL: u32 = 2;
 const PERSIST_STATUS_READ_ONLY: u32 = 3;
 const PERSIST_STATUS_CAP: u32 = 4;
 const PERSIST_STATUS_NOT_INITIALIZED: u32 = 5;
+/// F04 guard discipline: the call was made without the active
+/// SimWriteTransaction owned by the calling thread (fail fast).
+const PERSIST_STATUS_NO_TRANSACTION: u32 = 6;
+/// Commit-time CAS revalidation: a touched store's live canonical hash no
+/// longer matches its recorded preimage (native changed after `prepared`).
+const PERSIST_STATUS_CAS_MISMATCH: u32 = 7;
 
 /// The dual lock guard pair: the sim mutex FIRST, the persistence mutex
 /// second (one documented lock order across the whole FFI surface).
@@ -1975,6 +2126,88 @@ unsafe fn dual_lock(handle: *mut FactoryHandle) -> Option<DualGuards<'static>> {
             >(persistence),
         )
     })
+}
+
+// === F04 SimWriteTransaction guard discipline (§F04 step 1 / §4) ============
+//
+// A write transaction is the locked scope a drained batch runs in. The C++
+// adapter opens it AFTER holding `EnvAutoLock` (lock order: engine environment
+// first, Rust side second) and closes it BEFORE releasing `EnvAutoLock`
+// (reverse order). The guard records the owning thread; every `_locked`
+// mutation FFI fails fast unless the calling thread owns the active transaction,
+// so an unlocked or cross-thread mutation attempt is refused on every thread.
+// Startup/no-guard registration is explicit and is never a mutation path.
+
+/// Open the write transaction on `handle` for the calling thread. Requires the
+/// caller to already hold the engine `EnvAutoLock` (C++ contract; Rust records
+/// ownership and enforces the `_locked` boundary). At most one transaction is
+/// active per handle: a nested or cross-thread `begin` fails.
+///
+/// Returns true when the transaction is open for the calling thread.
+///
+/// # Safety
+/// `handle` from `factory_init` (or null).
+#[no_mangle]
+pub unsafe extern "C" fn factory_write_transaction_begin(handle: *mut FactoryHandle) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return false;
+        }
+        let h = &*handle;
+        if h.magic != FACTORY_MAGIC {
+            return false;
+        }
+        let token = write_tx_token();
+        // CAS 0 -> token: at most one active transaction per handle. A second
+        // begin (nested on the same thread, or a different thread) loses the
+        // race and fails fast.
+        h.write_tx_owner
+            .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }))
+    .unwrap_or(false)
+}
+
+/// Close the write transaction on `handle`. Only the owning thread may close
+/// it; a mismatched `end` fails and leaves the transaction (the caller must not
+/// proceed to release `EnvAutoLock` over an open guard it does not own).
+///
+/// Returns true when the transaction was closed by its owner.
+///
+/// # Safety
+/// `handle` from `factory_init` (or null).
+#[no_mangle]
+pub unsafe extern "C" fn factory_write_transaction_end(handle: *mut FactoryHandle) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return false;
+        }
+        let h = &*handle;
+        if h.magic != FACTORY_MAGIC {
+            return false;
+        }
+        let token = write_tx_token();
+        h.write_tx_owner
+            .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }))
+    .unwrap_or(false)
+}
+
+/// True when the calling thread currently owns the active write transaction of
+/// `handle`. Every `_locked` mutation FFI requires this and fails fast otherwise.
+///
+/// # Safety
+/// `handle` from `factory_init` (or null).
+unsafe fn write_transaction_active(handle: *mut FactoryHandle) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let h = &*handle;
+    if h.magic != FACTORY_MAGIC {
+        return false;
+    }
+    h.write_tx_owner.load(Ordering::Acquire) == write_tx_token()
 }
 
 /// Canonicalize a raw C++ store capture into the §4.4 canonical form.
@@ -2817,6 +3050,12 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         if handle.is_null() || out.is_null() {
             return PREP_STATUS_INVALID;
         }
+        // F04 guard discipline: a drained-batch prepare is a mutation path and
+        // requires the active SimWriteTransaction owned by the calling thread.
+        // Fail fast otherwise (no silent unlocked mutation).
+        if !write_transaction_active(handle) {
+            return PREP_STATUS_NO_TRANSACTION;
+        }
         // Sanity bound: the drained-batch window is bounded by the journal
         // caps; refuse absurd counts instead of allocating wildly.
         if op_count > 4096 {
@@ -3136,6 +3375,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             prepared_record_sha256: prepared_hash,
             rust_delta: delta_bytes,
             poststate_manifest,
+            store_images: images.images.clone(),
         });
         out_pod.status = PREP_STATUS_OK;
         out_pod.batch_id = batch_id;
@@ -3186,6 +3426,11 @@ pub unsafe extern "C" fn factory_batch_commit_locked(
     batch_id: u64,
 ) -> u32 {
     catch_unwind(AssertUnwindSafe(|| {
+        // F04 guard discipline: the sole commit/close path is a mutation and
+        // requires the active SimWriteTransaction owned by the calling thread.
+        if !write_transaction_active(handle) {
+            return PERSIST_STATUS_NO_TRANSACTION;
+        }
         let Some((mut sim, mut persistence)) = dual_lock(handle) else {
             return PERSIST_STATUS_INVALID;
         };
@@ -3239,6 +3484,58 @@ pub unsafe extern "C" fn factory_batch_commit_locked(
     }))
     .unwrap_or(PERSIST_STATUS_INTERNAL)
 }
+
+/// Commit-time native CAS revalidation (F04 §5 step 7 / roadmap §6.3 step 3):
+/// after `prepared` and BEFORE the native apply, re-probe every touched store
+/// and compare its live canonical hash against the recorded preimage hash. A
+/// mismatch (or an unreadable store) means the native state changed since the
+/// prepare: the caller must STOP — no apply, no commit — leaving the record
+/// `prepared` so recovery enters read-only (§6.1). Returns 0 when every
+/// preimage still matches; `PERSIST_STATUS_CAS_MISMATCH` on the first
+/// divergent/unreadable store; the general error statuses otherwise.
+///
+/// # Safety
+/// `handle` valid; the provider runs inside the locked scope and must not
+/// re-enter the FFI.
+#[no_mangle]
+pub unsafe extern "C" fn factory_batch_verify_preimages_locked(
+    handle: *mut FactoryHandle,
+    provider: Option<FactoryStoreProviderFn>,
+    provider_user_data: *mut c_void,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        // F04 guard discipline: the CAS revalidation runs inside the write
+        // transaction that spans prepare -> apply -> commit.
+        if !write_transaction_active(handle) {
+            return PERSIST_STATUS_NO_TRANSACTION;
+        }
+        let Some((_sim, persistence)) = dual_lock(handle) else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let Some(slot) = persistence.as_ref() else {
+            return PERSIST_STATUS_NOT_INITIALIZED;
+        };
+        let Some(pending) = slot.pending.as_ref() else {
+            return PERSIST_STATUS_INVALID;
+        };
+        let probe = make_probe(provider, provider_user_data);
+        for image in &pending.store_images {
+            let Some(live) = probe(image.store_class, &image.key) else {
+                // Unreadable: never guessed — treat as a CAS mismatch.
+                return PERSIST_STATUS_CAS_MISMATCH;
+            };
+            let Ok(hash) = canonical_store_hash(image.store_class, &live) else {
+                return PERSIST_STATUS_INTERNAL;
+            };
+            if hash != image.preimage_sha256 {
+                return PERSIST_STATUS_CAS_MISMATCH;
+            }
+        }
+        PERSIST_STATUS_OK
+    }))
+    .unwrap_or(PERSIST_STATUS_INTERNAL)
+}
+
 #[cfg(test)]
 mod ffi_persistence_tests {
     use super::*;
@@ -3421,6 +3718,10 @@ mod ffi_persistence_tests {
             );
         });
 
+        // F04 guard discipline: the drained batch runs inside one write
+        // transaction (prepare -> native apply -> commit), opened on this thread.
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+
         // Prepare the drained batch: one cycle-complete hint.
         let ops = [FactoryBatchOpPod {
             kind: OP_KIND_CYCLE_COMPLETE,
@@ -3477,6 +3778,7 @@ mod ffi_persistence_tests {
         // The adapter applied + saved + verified; commit (sole close path).
         let st = unsafe { factory_batch_commit_locked(handle, batch_id) };
         assert_eq!(st, PERSIST_STATUS_OK);
+        assert!(unsafe { factory_write_transaction_end(handle) });
         let journal = std::fs::read(world.path().join("factuanti_journal.log")).unwrap();
         let scan = super::super::sim::persistence::journal_file::scan_journal(&journal);
         assert!(scan.unresolved_prepared().is_none());
@@ -3499,6 +3801,128 @@ mod ffi_persistence_tests {
         unsafe {
             factory_destroy(handle);
             factory_destroy(handle2);
+        }
+    }
+
+    #[test]
+    fn batch_cas_revalidation_detects_native_change() {
+        let world = TempWorld::new("cas");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        // Seed a furnace and its block's native pre-state (unique position so
+        // the thread-local test store never collides with another case).
+        let pos = BlockPos {
+            x: 11,
+            y: 64,
+            z: -21,
+        };
+        let (_recipe_id, input_item, _output_item) = seed_furnace(handle, pos);
+        let key = block_store_key(pos);
+        TEST_STORES.with(|s| {
+            s.borrow_mut().insert(
+                key.clone(),
+                vec![
+                    (
+                        block_store_list_name(pos, "input"),
+                        vec![(0u32, input_item as u32, 1u32)],
+                    ),
+                    (block_store_list_name(pos, "output"), vec![]),
+                ],
+            );
+        });
+
+        // Open the transaction and prepare the drained batch.
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [FactoryBatchOpPod {
+            kind: OP_KIND_CYCLE_COMPLETE,
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            _pad: 0,
+        }];
+        let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 64,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the batch prepares");
+
+        // CAS revalidation with the native store untouched: every preimage
+        // still matches.
+        assert_eq!(
+            unsafe {
+                factory_batch_verify_preimages_locked(
+                    handle,
+                    Some(test_provider),
+                    std::ptr::null_mut(),
+                )
+            },
+            PERSIST_STATUS_OK
+        );
+
+        // Simulate a concurrent native edit to the touched store (a player
+        // changed the input stack). The live hash now diverges from the
+        // recorded preimage.
+        TEST_STORES.with(|s| {
+            s.borrow_mut().insert(
+                key.clone(),
+                vec![
+                    (
+                        block_store_list_name(pos, "input"),
+                        vec![(0u32, input_item as u32, 99u32)],
+                    ),
+                    (block_store_list_name(pos, "output"), vec![]),
+                ],
+            );
+        });
+
+        // The CAS revalidation now detects the mismatch: the caller must stop
+        // (no apply, no commit) and leave the record prepared for read-only
+        // recovery (§6.1).
+        assert_eq!(
+            unsafe {
+                factory_batch_verify_preimages_locked(
+                    handle,
+                    Some(test_provider),
+                    std::ptr::null_mut(),
+                )
+            },
+            PERSIST_STATUS_CAS_MISMATCH
+        );
+
+        // The batch was never committed: the prepared record stays unresolved.
+        let journal = std::fs::read(world.path().join("factuanti_journal.log")).unwrap();
+        let scan = super::super::sim::persistence::journal_file::scan_journal(&journal);
+        assert!(scan.unresolved_prepared().is_some());
+
+        unsafe {
+            factory_write_transaction_end(handle);
+            factory_destroy(handle);
         }
     }
 
@@ -3630,9 +4054,131 @@ mod ffi_persistence_tests {
 
         unsafe { factory_destroy(handle) };
     }
-}
 
-/// The typed Rust inventory-edit veto (F02 step 5): allow/deny for one
+    // === F04 SimWriteTransaction guard discipline ===========================
+
+    #[test]
+    fn locked_batch_calls_fail_fast_without_transaction() {
+        let world = TempWorld::new("guard_notx");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        // Prepare without an open transaction: fail fast, no mutation, no
+        // journal record. Capture the journal baseline first.
+        let journal_before =
+            std::fs::read(world.path().join("factuanti_journal.log")).unwrap_or_default();
+        let mut prep = zeroed::<FactoryBatchPrepareOutPod>();
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                std::ptr::null(),
+                0,
+                None,
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_NO_TRANSACTION);
+
+        // Commit without an open transaction: fail fast.
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, 1) },
+            PERSIST_STATUS_NO_TRANSACTION
+        );
+
+        // The refused calls wrote nothing: the journal is byte-identical and
+        // holds no unresolved prepared record.
+        let journal_after =
+            std::fs::read(world.path().join("factuanti_journal.log")).unwrap_or_default();
+        assert_eq!(
+            journal_before, journal_after,
+            "refused calls mutated nothing"
+        );
+        let scan = super::super::sim::persistence::journal_file::scan_journal(&journal_after);
+        assert!(scan.unresolved_prepared().is_none());
+
+        unsafe { factory_destroy(handle) };
+    }
+
+    #[test]
+    fn write_transaction_nested_begin_and_unowned_end_fail() {
+        let handle = factory_init();
+        // begin on this thread succeeds.
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        // A nested begin (same thread) fails: at most one active transaction.
+        assert!(!unsafe { factory_write_transaction_begin(handle) });
+        // end on the owning thread succeeds.
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        // end without an open transaction fails.
+        assert!(!unsafe { factory_write_transaction_end(handle) });
+        unsafe { factory_destroy(handle) };
+    }
+
+    #[test]
+    fn write_transaction_cross_thread_locked_call_fails() {
+        let world = TempWorld::new("guard_xthread");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        // Open the transaction on THIS thread.
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+
+        // A different thread calling the locked prepare must fail fast (it does
+        // not own the transaction), even though the transaction is active. The
+        // handle crosses as a `usize` (Send) and is cast back inside the thread.
+        let handle_addr = handle as usize;
+        let result = std::thread::spawn(move || {
+            let h = handle_addr as *mut FactoryHandle;
+            let mut prep = zeroed::<FactoryBatchPrepareOutPod>();
+            unsafe {
+                factory_batch_prepare_locked(
+                    h,
+                    std::ptr::null(),
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                    &mut prep,
+                )
+            }
+        })
+        .join()
+        .expect("cross-thread prepare must not panic");
+        assert_eq!(result, PREP_STATUS_NO_TRANSACTION);
+
+        // The owning thread can still close its transaction.
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe { factory_destroy(handle) };
+    }
+
+    #[test]
+    fn write_transaction_invalid_handles_fail() {
+        // Null handle: begin/end refuse.
+        assert!(!unsafe { factory_write_transaction_begin(std::ptr::null_mut()) });
+        assert!(!unsafe { factory_write_transaction_end(std::ptr::null_mut()) });
+        // Bogus handle (wrong magic): refuse without touching memory.
+        let bogus = Box::into_raw(Box::new(FactoryHandle {
+            magic: 0xDEAD_BEEF,
+            sim: Mutex::new(FactorySim::new(1)),
+            persistence: Mutex::new(None),
+            write_tx_owner: AtomicU64::new(0),
+        }));
+        assert!(!unsafe { factory_write_transaction_begin(bogus) });
+        assert!(!unsafe { factory_write_transaction_end(bogus) });
+        unsafe {
+            drop(Box::from_raw(bogus));
+        }
+    }
+}
 /// NODEMETA list of a client inventory action. The engine adapter calls it
 /// beside `check_inv_access` and BEFORE `a->apply(...)`; denial applies
 /// nothing and the engine's inventory re-send repairs the client prediction.

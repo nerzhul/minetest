@@ -81,7 +81,33 @@ uint32_t factory_ore_initial_amount(const char *name);
 int32_t factory_ore_manual_dig_units();
 
 /// True when the node name is a Factuanti ore deposit.
+/// Legacy prefix check ("factuanti:ore_*"); superseded by
+/// factory_is_ore_identity for callers that need the fail-closed exact
+/// resolution. Retained only for the conservative manual-dig guard.
 bool factory_is_ore_node_name(const char *name);
+
+/// F07 step 1: the single ore-deposit identity resolver. True only when
+/// `name` resolves to a known canonical base deposit (or an approved F16
+/// visual stage once those land); unknown names fail closed. This replaces the
+/// prefix check at every "is this a deposit node" call site.
+bool factory_is_ore_identity(const char *name);
+
+/// F07 step 2: classify the native deposit-counter state from the four raw
+/// metadata fields (each null = key absent). Returns 0 = Uninitialized,
+/// 1 = Initialized, 2 = Invalid (corrupt). The native-storage adapter uses
+/// this to decide atomic first-use initialization vs storage-of-record vs
+/// quarantine.
+int32_t factory_deposit_amount_state(const char *ore_type,
+		const char *ore_purity, const char *ore_max,
+		const char *ore_remaining);
+
+/// F07 step 2: the depletion tier of a native deposit from the four raw
+/// metadata fields (each null = key absent). Returns -1 when there is no
+/// authoritative tier (uninitialized or corrupt), else 0 = Stone, 1 = Low,
+/// 2 = Medium, 3 = Full. Never invents a tier for an absent/corrupt counter.
+int32_t factory_deposit_depletion(const char *ore_type,
+		const char *ore_purity, const char *ore_max,
+		const char *ore_remaining);
 
 } // extern "C"
 
@@ -94,8 +120,9 @@ s32 metaGetInt(const NodeMetadata &meta, const std::string &key);
 /// Writes an integer field to node metadata as a base-10 string.
 void metaSetInt(NodeMetadata &meta, const std::string &key, s32 value);
 
-/// True when the node name is a Factuanti ore deposit ("factuanti:ore_*").
-/// Thin adapter over the Rust classification authority.
+/// True when the node name resolves to a known Factuanti ore deposit. Thin
+/// adapter over the single Rust OreIdentity authority (fail-closed exact
+/// resolution; the legacy prefix check is retired).
 bool isOreNodeName(const std::string &name);
 
 /// Deterministic deposit purity (25/50/75/100 %) from the world seed, the

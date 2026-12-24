@@ -31,7 +31,9 @@ void metaSetInt(NodeMetadata &meta, const std::string &key, s32 value)
 
 bool isOreNodeName(const std::string &name)
 {
-	return factory_is_ore_node_name(name.c_str());
+	// F07 step 1: the single fail-closed OreIdentity resolver is the deposit-
+	// name authority; the legacy prefix check is retired here.
+	return factory_is_ore_identity(name.c_str());
 }
 
 u8 computeOrePurity(u64 seed, v3s16 pos, const std::string &ore_name)

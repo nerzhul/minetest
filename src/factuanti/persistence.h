@@ -38,6 +38,30 @@ enum class PersistenceRecovery {
 	Quarantined,
 };
 
+/// F04 `SimWriteTransaction` (guide 11a F04 step 1 / §4): the locked write
+/// scope a drained batch runs in. Opens the Rust write transaction on
+/// construction — the caller MUST already hold the engine `EnvAutoLock` (lock
+/// order: environment first, Rust side second) — and closes it on destruction
+/// (reverse order). Non-copyable. While open, every `_locked` mutation FFI is
+/// guarded to this thread and fails fast otherwise.
+class SimWriteTransaction {
+public:
+	explicit SimWriteTransaction(FactoryHandle *handle);
+	~SimWriteTransaction();
+
+	SimWriteTransaction(const SimWriteTransaction &) = delete;
+	SimWriteTransaction &operator=(const SimWriteTransaction &) = delete;
+
+	/// True when the transaction opened successfully (the caller may proceed
+	/// with the drained batch). False means the guard is not held (a nested or
+	/// cross-thread begin, or an invalid handle) and mutations must not run.
+	bool isOpen() const { return m_open; }
+
+private:
+	FactoryHandle *m_handle = nullptr;
+	bool m_open = false;
+};
+
 class NativePersistenceAdapter {
 public:
 	NativePersistenceAdapter() = default;
@@ -88,6 +112,17 @@ public:
 	/// Commit a prepared batch after the native apply is durable and every
 	/// touched store's readback verified. Returns false on failure.
 	bool batchCommit(uint64_t batch_id);
+
+	/// Run one drained batch through the full durable cycle (F04 §0.3 /
+	/// roadmap §6.3): open the `SimWriteTransaction`, prepare, CAS-revalidate
+	/// the touched preimages, apply the native writes, grouped durable save,
+	/// readback verification, then the sole commit. Returns true only when the
+	/// batch committed. The caller MUST hold the engine `EnvAutoLock`.
+	///
+	/// On a prepare refusal / CAS mismatch / save or readback failure the batch
+	/// is NOT committed: the prepared record (when it exists) is left for the
+	/// §6.1 recovery decision table (roll-forward or read-only quarantine).
+	bool runDrainedBatch(const std::vector<FactoryBatchOpPod> &hints);
 
 	/// Apply a prepare result's native apply plan (nodemeta inventory
 	/// writes). Returns the number of writes applied. Must run with the

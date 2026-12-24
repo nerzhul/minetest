@@ -879,6 +879,27 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 		ScopeProfiler sp(g_profiler, "Server: factory applyDeltas", SPT_AVG);
 		EnvAutoLock envlock(this);
 		m_factory_bridge->pollAndApplyDeltas(m_env);
+		// F04 drained-batch live path: the hint-only worker collected the
+		// recipe-cycle completions during the poll; run them through the
+		// durable batch boundary (one adapter transaction: prepare → CAS →
+		// apply → grouped save → readback → sole commit) under the same lock.
+		if (m_persistence) {
+			const std::vector<v3s16> cycle_positions =
+					m_factory_bridge->drainCyclePositions();
+			if (!cycle_positions.empty()) {
+				std::vector<FactoryBatchOpPod> hints;
+				hints.reserve(cycle_positions.size());
+				for (const v3s16 &p : cycle_positions) {
+					FactoryBatchOpPod op{};
+					op.kind = 1; // OP_KIND_CYCLE_COMPLETE
+					op.x = p.X;
+					op.y = p.Y;
+					op.z = p.Z;
+					hints.push_back(op);
+				}
+				m_persistence->runDrainedBatch(hints);
+			}
+		}
 	}
 
 	// Factuanti: diffuse les messages de jalons atteints (phase 6) —

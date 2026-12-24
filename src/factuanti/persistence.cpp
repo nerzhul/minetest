@@ -502,6 +502,26 @@ bool NativePersistenceAdapter::completePreparedRecovery()
 	return true;
 }
 
+// === F04 SimWriteTransaction (guide 11a F04 step 1 / §4) =====================
+
+SimWriteTransaction::SimWriteTransaction(FactoryHandle *handle) : m_handle(handle)
+{
+	// The caller must already hold the engine EnvAutoLock (lock order:
+	// environment first, Rust side second). Opening the Rust write transaction
+	// guards every `_locked` mutation FFI to this thread; a nested or
+	// cross-thread begin fails closed.
+	if (m_handle)
+		m_open = factory_write_transaction_begin(m_handle);
+}
+
+SimWriteTransaction::~SimWriteTransaction()
+{
+	// Reverse lock order: close the Rust transaction before the caller releases
+	// EnvAutoLock.
+	if (m_open && m_handle)
+		factory_write_transaction_end(m_handle);
+}
+
 // === Batch boundary ===========================================================
 
 bool NativePersistenceAdapter::batchPrepare(
@@ -535,6 +555,75 @@ bool NativePersistenceAdapter::batchCommit(uint64_t batch_id)
 		return false;
 	}
 	return factory_batch_commit_locked(m_handle, batch_id) == 0;
+}
+
+bool NativePersistenceAdapter::runDrainedBatch(
+		const std::vector<FactoryBatchOpPod> &hints)
+{
+	if (!m_handle || hints.empty()) {
+		return false;
+	}
+
+	// F04 guard: the whole drained batch runs inside one write transaction.
+	// The caller holds EnvAutoLock; the guard closes on every exit path.
+	SimWriteTransaction tx(m_handle);
+	if (!tx.isOpen()) {
+		errorstream << "Factuanti: persistence: write transaction refused "
+				"(nested or cross-thread) — batch skipped" << std::endl;
+		return false;
+	}
+
+	// 1. Prepare: Rust dry-runs the hints, captures the native pre/postimages
+	//    and durably writes the prepared record. A refusal or an FFI error
+	//    leaves no durable mutation and nothing to commit.
+	FactoryBatchPrepareOutPod out;
+	if (!batchPrepare(hints, out)) {
+		return false;
+	}
+
+	// 2. Commit-time CAS revalidation: every touched store must still match
+	//    its recorded preimage. A mismatch (or unreadable store) stops here —
+	//    the prepared record is left for the §6.1 recovery decision table.
+	const uint32_t cas = factory_batch_verify_preimages_locked(m_handle,
+			providerThunk, this);
+	if (cas != 0) {
+		errorstream << "Factuanti: persistence: CAS revalidation failed ("
+				<< cas << ") — batch left prepared, not committed"
+				<< std::endl;
+		return false;
+	}
+
+	// 3. Apply the approved native writes (field-scoped, full slot values).
+	applyWrites(out.writes, out.write_count);
+
+	// 4. Grouped durable save of the touched map blocks (one database; the
+	//    engine save is acknowledged only after its durable write succeeds).
+	const std::vector<v3s16> blocks =
+			touchedBlocks(out.writes, out.write_count);
+	if (!blocks.empty() && !saveMapBlocks(blocks)) {
+		errorstream << "Factuanti: persistence: grouped map save failed — "
+				"batch left prepared, not committed" << std::endl;
+		return false;
+	}
+
+	// 5. Readback verification: every touched store must hash to its recorded
+	//    postimage before the sole commit append.
+	for (uint32_t i = 0; i < out.store_count; ++i) {
+		const FactoryStoreRefPod &ref = out.stores[i];
+		const std::vector<uint8_t> key(ref.key, ref.key + ref.key_len);
+		std::array<uint8_t, 32> expected;
+		std::memcpy(expected.data(), ref.postimage_hash, expected.size());
+		if (!verifyStoreHash(key, expected)) {
+			errorstream << "Factuanti: persistence: readback verification "
+					"failed for store " << i << " — not committing"
+					<< std::endl;
+			return false;
+		}
+	}
+
+	// 6. The sole commit/close: append the committed record and apply the Rust
+	//    delta. The caller performs no second append/close.
+	return batchCommit(out.batch_id);
 }
 
 // === Native apply plan + grouped save ========================================

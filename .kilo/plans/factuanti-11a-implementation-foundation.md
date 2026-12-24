@@ -1,6 +1,6 @@
 # Factuanti — Rust-first Foundation Implementation Guide (F01–F09)
 
-**Status:** IN PROGRESS. The F01/F03/F05/F06 cores, F02 steps 1/2/5, F04 steps 1+4, the F07 deposit rules (steps 1–3), the F08 persistence **lifecycle** (WP1) and the F09 Tier-1 skeleton (WP3) have landed and are committed; no F01–F09 feature has completed its full real-adapter + stock-client acceptance yet. Each feature section carries its own status banner — those are current.
+**Status:** IN PROGRESS. The F01/F03/F05/F06 cores, F02 steps 1/2/5, F04 steps 1/3/4 + the `SimWriteTransaction` guard, commit-time CAS and the drained-batch live path, the F07 deposit rules (roadmap steps 1–3) + the guide-step-1 `OreIdentity` resolver + the guide-step-2 deposit state/depletion classifier, the F08 persistence **lifecycle** (WP1) and the F09 Tier-1 skeleton with 11 executed rows (WP3) have landed and are committed; no F01–F09 feature has completed its full real-adapter + stock-client acceptance yet. Each feature section carries its own status banner — those are current.
 **Authority:** `factuanti-roadmap.md` is the approved scope authority. This guide covers exactly F01–F09. Later feature IDs appear only as interface and dependency constraints.
 **Evidence convention:** “Current evidence” describes the source snapshot inspected for this revision. “Present-to-verify WIP” describes dirty working-tree work that must be inspected and tested, not completed integration. “Target” symbols are proposed implementation interfaces, not claims about the current tree. Tuning values and unexecuted tests are labeled.
 
@@ -15,6 +15,27 @@
 > matrix. Suites: Rust **288/288**, C++ `[factuanti]` **36 cases**, `[factuanti_e2e]` **3 cases**.
 > The per-feature "Current evidence" blocks below are audit-time snapshots — each feature section's
 > status banner is current. Execution order is in `factuanti-roadmap.md` §5.
+
+> **Status banner (2026-12-24, drained-batch live path).** Landed on top of `03609a559`: F04
+> step 3 (hint-only recipe worker — a completed cycle holds progress at the cycle length and
+> marks `cycle_pending`; the worker never consumes or produces, `FactorySim::apply_ready_cycles`
+> is the synchronous reference and the batch commit the production path), the `SimWriteTransaction`
+> owner-thread guard (per-thread token, `factory_write_transaction_begin/end`, every `_locked`
+> mutation FFI fails fast without it), commit-time CAS revalidation
+> (`factory_batch_verify_preimages_locked` — pre/postimage hashes recorded per touched store;
+> mismatch or unreadable store stops mutation and leaves the record prepared for §6.1 read-only
+> recovery) and the drained-batch live path (`NativePersistenceAdapter::runDrainedBatch`:
+> guard → prepare → CAS → field-scoped apply → grouped map save → readback → sole commit, wired
+> from `Server::AsyncRunStep`; miners keep the eager `applyCycleComplete` path until WP4). F07
+> guide steps 1–2 (rule layer): the single fail-closed `OreIdentity` resolver
+> (`parse_ore_identity`/`is_ore_identity` + `factory_is_ore_identity`; the C++ prefix check is
+> retired in `isOreNodeName`) and the native deposit state/depletion classifier
+> (`DepositAmount`/`deposit_amount_from_metadata`/`deposit_depletion` + the
+> `factory_deposit_amount_state`/`factory_deposit_depletion` FFI). F09 Tier-1 executed rows:
+> F02 hostile-formspec rejection, F03 full-registry round-trip, F04 CAS mismatch → read-only
+> recovery, F04 prepare/commit crash → roll-forward, F05 boiler dual registration. Suites: Rust
+> **305/305**, C++ `[factuanti]` **36 cases / 681 assertions**, `[factuanti_e2e]` **8 cases /
+> 442 assertions**.
 
 ## 0. Common authority, storage, and transaction contracts
 
@@ -427,13 +448,17 @@ F03 has no roadmap prerequisite. F04/F05/F06/F07/F08 consume it directly; F11 wa
 
 ## F04 — Stack, container, batch transaction, and generation integrity
 
-> **Status (2026-12-24):** steps 1+4 landed — release `panic="unwind"`, worker
+> **Status (2026-12-24):** steps 1/3/4 landed — release `panic="unwind"`, worker
 > `catch_unwind` + RAII `TickGuard`; worker deltas travel inside `TickResults` and publish/drop
 > together generation-safely; every generation bump purges older undrained queue entries
-> (stale + same-generation tests). The batch substrate landed with F08
-> (`factory_batch_prepare/commit_locked`). Remaining: `SimWriteTransaction` guard discipline,
-> drained-batch live collection in `AsyncRunStep`, commit-time CAS, steps 5–13; the legacy
-> `applyCycleComplete` path stays live until the F09 proof.
+> (stale + same-generation tests). The hint-only recipe worker holds progress at the cycle length
+> and marks `cycle_pending` (the batch commit owns consumption/production); the
+> `SimWriteTransaction` owner-thread guard, commit-time CAS revalidation
+> (`factory_batch_verify_preimages_locked`) and the drained-batch live path (`runDrainedBatch`
+> wired from `AsyncRunStep`) have landed with in-process CAS/roll-forward proof. The batch
+> substrate landed with F08 (`factory_batch_prepare/commit_locked`). Remaining: step 2 (real
+> bridge/stock-client proofs), steps 5–13; miners keep the legacy `applyCycleComplete` path until
+> WP4.
 
 
 ### 1. Objective and non-goals
@@ -768,11 +793,16 @@ Roadmap register: F06 needs F01, F03, and F05; implementation also uses F04/F08 
 
 ## F07 — Single-authority ore deposits, conservative digging, and drill discovery
 
-> **Status (2026-12-24):** steps 1–3 landed — deposit rules in `content/ores.rs`
+> **Status (2026-12-24):** roadmap steps 1–3 landed — deposit rules in `content/ores.rs`
 > (8 definitions, deterministic purity hash, raw-item mapping, conservative 1-unit dig planner
 > with full-inventory refusal), drill discovery by base resource id, clear-drill-on-exhaustion.
-> Remaining: the shared-counter/CAS model (steps 4+, with F04/F08), `OreIdentity` and the
-> two-miner test.
+> Guide steps 1–2 (rule layer) landed: the single fail-closed `OreIdentity` resolver
+> (`parse_ore_identity`/`is_ore_identity`; the C++ prefix check is retired in `isOreNodeName`,
+> the legacy FFI survives only for the manual-dig guard) and the native deposit state/depletion
+> classifier (`DepositAmount`, `deposit_amount_from_metadata`, `deposit_depletion` + the
+> `factory_deposit_amount_state`/`factory_deposit_depletion` FFI). Remaining: guide steps 3–13 —
+> the shared-counter model, atomic first-use initialization inside the locked batch, the locked
+> miner/manual-dig codecs, miner hint-only migration and the two-miner test (WP4).
 
 
 ### 1. Objective and non-goals

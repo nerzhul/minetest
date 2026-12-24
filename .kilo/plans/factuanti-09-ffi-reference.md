@@ -143,10 +143,11 @@ progression view), dispatches it and shows the returned formspec via the stock
 dispatcher. The privilege query (`command_required_priv`) is staged in Rust without an FFI until a
 priv-gated command lands; `/factuanti_tech` is every-player (no gate).
 
-## Ore deposits — Rust content authority (F07 steps 1–3)
+## Ore deposits — Rust content authority (F07 steps 1–3 + guide steps 1–2)
 
 `factory_rust/src/content/ores.rs` is the single authority for the deposit definitions, the
-deterministic purity draw, the raw-item mapping and the conservative manual-dig plan. These are
+deterministic purity draw, the raw-item mapping, the conservative manual-dig plan, the fail-closed
+`OreIdentity` resolver and the native deposit state/depletion classifier. These are
 static content queries (no simulation handle). The C++ `ore_registration.cpp` is a thin
 native-storage adapter: it registers the Rust definitions with the stock `OreManager`, reads and
 writes the node metadata counter and applies the Rust plans.
@@ -159,7 +160,10 @@ writes the node metadata counter and applies the Rust plans.
 | `factory_plan_manual_dig(remaining, purity, name, inventory_fits)` | Conservative manual-dig plan (`OreDigPlanPod`: decision 0/1/2/3, new_remaining, exhausts) |
 | `factory_ore_initial_amount(name)` | Deposit units when freshly generated (0 for an unknown ore) |
 | `factory_ore_manual_dig_units()` | Deposit units withdrawn by one manual dig (tunable content constant, currently 1) |
-| `factory_is_ore_node_name(name)` | True for a Factuanti ore deposit name |
+| `factory_is_ore_node_name(name)` | Legacy prefix check (`factuanti:ore_*`); retained only for the conservative manual-dig guard — superseded by `factory_is_ore_identity` |
+| `factory_is_ore_identity(name)` | The single fail-closed deposit-name authority (F07 step 1): true only for canonical base deposits (F16 visual stages once they land); unknown names fail closed |
+| `factory_deposit_amount_state(ore_type, ore_purity, ore_max, ore_remaining)` | Classify the native deposit-counter state from the four raw metadata fields (each null = absent): 0 Uninitialized, 1 Initialized, 2 Invalid (corrupt — never completed, clamped or overwritten) |
+| `factory_deposit_depletion(ore_type, ore_purity, ore_max, ore_remaining)` | Depletion tier of a native deposit: -1 no authoritative tier (uninitialized/corrupt), else 0 Stone, 1 Low, 2 Medium, 3 Full (u64 threshold math) |
 
 POD ABI mirrors (`OreDepositPod` 32 bytes, `OreDigPlanPod` 12 bytes) are declared in
 `ore_registration.h` and locked by `static_assert`s in `test_factuanti.cpp` plus the Rust
@@ -264,8 +268,10 @@ function returns (member scratch, not stack).
 | `factory_persistence_save_snapshot(handle, out_id)` | Atomic snapshot write (32 MiB cap, `.bak` rotation) |
 | `factory_persistence_maybe_checkpoint(handle)` | 60 s / 8 MiB checkpoint: snapshot + compacted journal with a fresh anchor |
 | `factory_persistence_status(handle, out)` | Read-only flag, quarantine reason, retention bytes, high-waters |
-| `factory_batch_prepare_locked(handle, ops, count, provider, user_data, out)` | Drained-batch prepare: dry-run, canonical pre/postimages, prepared record, apply plan |
-| `factory_batch_commit_locked(handle, batch_id)` | Sole commit/close: committed record + Rust delta + manifest/high-water advance |
+| `factory_batch_prepare_locked(handle, ops, count, provider, user_data, out)` | Drained-batch prepare: dry-run, canonical pre/postimages, prepared record, apply plan; requires the active write transaction (status 7 otherwise) |
+| `factory_batch_commit_locked(handle, batch_id)` | Sole commit/close: committed record + Rust delta + manifest/high-water advance; requires the active write transaction |
+| `factory_write_transaction_begin(handle)` / `factory_write_transaction_end(handle)` | F04 `SimWriteTransaction` guard: open/close the per-thread owner-token write transaction (at most one active per handle; nested or cross-thread `begin` fails). The C++ RAII `SimWriteTransaction` (persistence.h) opens it after `EnvAutoLock` and closes it before release; every `_locked` mutation FFI fails fast without it |
+| `factory_batch_verify_preimages_locked(handle, provider, user_data)` | Commit-time CAS revalidation: re-probes every touched store against its recorded preimage hash. 0 when all match, 7 (`PERSIST_STATUS_CAS_MISMATCH`) on the first divergent/unreadable store — the caller must stop (no apply, no commit) and leave the record prepared for §6.1 read-only recovery |
 | `factory_canonical_store_hash(class, map_pod, player_pod, out_hash)` | Canonicalize a raw capture + domain-separated §4.4 hash (readback) |
 | `factory_inventory_edit_veto_locked(handle, pod)` | F02 step 5 typed allow/deny for one NODEMETA list (output writes denied) |
 | `factory_item_id_from_name(name)` | Registry id of an item name (0 unknown) — adapter capture path |
@@ -293,10 +299,12 @@ revisions. The approved designs are:
 
 F10's progression rule engine (tier ceilings, rules U1/U2/U3/M1, the inert M5/M6 sinks and the
 `FactorySim` unlock queries) has landed Rust-internally in `content/progression.rs`; it has no
-FFI/C++ mirror yet. The persistence FFI and the F02 inventory-edit veto have landed (tabled
-above); the remaining enforcement FFI (F10 gating vetoes, drained-batch live collection,
-`SimWriteTransaction` discipline) arrives with the WP2/WP5 remainders and will be tabled here
-only when its Rust entry point, C++ mirror, POD assertions and tests land together.
+FFI/C++ mirror yet. The persistence FFI, the F02 inventory-edit veto, the `SimWriteTransaction`
+discipline, the commit-time CAS revalidation and the drained-batch live path (recipe machines;
+miners keep the eager cycle path until WP4) have landed (tabled above); the remaining enforcement
+FFI (F10 gating vetoes, miner/manual-dig locked codecs, F17 stats) arrives with the WP2/WP4/WP5
+remainders and will be tabled here only when its Rust entry point, C++ mirror, POD assertions and
+tests land together.
 
 Add each new function to the current-API tables only when its Rust entry point, C++ mirror,
 POD assertions and tests land together.

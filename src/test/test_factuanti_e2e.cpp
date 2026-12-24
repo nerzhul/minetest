@@ -22,6 +22,7 @@
 #include "factuanti/formspec_bridge.h"
 #include "inventorymanager.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -59,6 +60,89 @@ struct ScenarioRow {
 	bool executed;
 };
 
+/// A minimal in-process native map-block store stand-in for the Tier-1 rows
+/// that need a provider-backed batch (the engine map is not available in a
+/// Catch2 unit test). It serves one block store with an `input`/`output`
+/// inventory pair, mirroring the synthetic store in test_factuanti.cpp.
+struct E2ESyntheticStore {
+	std::vector<uint8_t> block_key;
+	std::vector<uint8_t> input_key;
+	std::vector<uint8_t> output_key;
+	// Mutable input stack: `mutateInput` changes it so the live store matches
+	// neither the prepared preimage nor the postimage (the CAS-mismatch row).
+	uint32_t input_item = 10; // iron_ore
+	uint32_t input_count = 1;
+	std::vector<FactoryRawSlotPod> input_slots;
+	FactoryRawListPod lists[2];
+	FactoryRawMapBlockPod block_pod;
+
+	void setup(const v3s16 &machine_pos)
+	{
+		const int32_t bx = static_cast<int32_t>(
+				std::floor(machine_pos.X / 16.0));
+		const int32_t by = static_cast<int32_t>(
+				std::floor(machine_pos.Y / 16.0));
+		const int32_t bz = static_cast<int32_t>(
+				std::floor(machine_pos.Z / 16.0));
+		uint8_t key[12];
+		std::memcpy(key, &bx, 4);
+		std::memcpy(key + 4, &by, 4);
+		std::memcpy(key + 8, &bz, 4);
+		auto prefixed = [](const uint8_t *key12, const char *name) {
+			std::vector<uint8_t> out(key12, key12 + 12);
+			out.push_back(0x00);
+			out.insert(out.end(), name, name + std::strlen(name));
+			return out;
+		};
+		block_key.assign(key, key + 12);
+		input_key = prefixed(key, "input");
+		output_key = prefixed(key, "output");
+		rebuild();
+	}
+
+	/// (Re)build the slot/list PODs from the mutable input stack. The POD
+	/// pointers must stay valid until the provider call returns, so they are
+	/// rebuilt together with any change to `input_slots`.
+	void rebuild()
+	{
+		input_slots.clear();
+		if (input_count > 0)
+			input_slots.push_back(
+					FactoryRawSlotPod{0, input_item, input_count, 0});
+		lists[0] = FactoryRawListPod{input_key.data(),
+				static_cast<uint32_t>(input_key.size()), 4,
+				static_cast<uint32_t>(input_slots.size()),
+				input_slots.data()};
+		lists[1] = FactoryRawListPod{output_key.data(),
+				static_cast<uint32_t>(output_key.size()), 4, 0, nullptr};
+		block_pod = FactoryRawMapBlockPod{nullptr, 0, nullptr, 0, lists, 2};
+	}
+
+	/// Simulate a concurrent native edit landing between `prepared` and the
+	/// commit: the input stack changes, so the live store no longer hashes to
+	/// the recorded preimage (nor to the postimage).
+	void mutateInput()
+	{
+		input_count = 99;
+		rebuild();
+	}
+
+	static uint8_t provide(uint32_t store_class, const uint8_t *key,
+			uint32_t key_len, FactoryRawMapBlockPod *out_map,
+			FactoryRawPlayerPod *out_player, void *user_data)
+	{
+		(void)out_player;
+		auto *self = static_cast<E2ESyntheticStore *>(user_data);
+		if (!self || store_class != 0 || !key)
+			return 0;
+		if (key_len != self->block_key.size() ||
+				std::memcmp(self->block_key.data(), key, key_len) != 0)
+			return 0; // only the synthetic block store exists
+		*out_map = self->block_pod;
+		return 1;
+	}
+};
+
 const ScenarioRow SCENARIO_MATRIX[] = {
 	// F01 — native placement and prediction.
 	{"F01", "placement hook classifies via Rust reginfo (map event)", "1",
@@ -72,18 +156,20 @@ const ScenarioRow SCENARIO_MATRIX[] = {
 			"1", true},
 	{"F02", "veto allow path applies exactly once (actual result)", "1",
 			false}, // UNEXECUTED: needs a real InventoryAction apply
-	{"F02", "hostile formspec fields rejected without panic", "1", false},
+	{"F02", "hostile formspec fields rejected without panic", "1",
+			true}, // executed: the hostile-input row below
 	// F03 — sparse item IDs / unified registry.
 	{"F03", "every node-backed ID round-trips through the real adapter",
-			"1", false},
+			"1", true}, // executed: the full-registry round-trip row below
 	// F04 — batch/generation integrity.
 	{"F04", "drained batch: one adapter transaction per batch", "1", false},
 	{"F04", "stale results+deltas dropped together on generation bump",
 			"1", true}, // proven in the Rust suite; C++ handler proof pending
-	{"F04", "CAS mismatch after prepared -> read-only recovery", "1", false},
+	{"F04", "CAS mismatch after prepared -> read-only recovery", "1",
+			true}, // executed: the CAS row below drives the real FFI
 	// F05 — boiler dual registration / fueled generator.
 	{"F05", "boiler registers exactly one machine + one fluid node", "1",
-			false},
+			true}, // executed: the dual-role registration row below
 	// F06 — native crafting / survival acquisition.
 	{"F06", "craft action veto + SURVIVAL.md progression", "3", false},
 	// F07 — deposit authority.
@@ -166,10 +252,13 @@ TEST_CASE("Factuanti: F09 Tier-1 — F08 fresh world + batch round trip "
 	out.writes_cap = 64;
 	// No provider in this row: the prepare refuses on the unreadable store
 	// (fail-closed) — the journal-level round trip is proven with the
-	// provider in the Rust suite and in test_factuanti.cpp.
+	// provider in the Rust suite and in test_factuanti.cpp. The prepare runs
+	// inside one F04 write transaction (the guard discipline).
+	CHECK(factory_write_transaction_begin(handle));
 	CHECK(factory_batch_prepare_locked(handle, &op, 1, nullptr, nullptr,
 			&out) == 0);
 	CHECK(out.status == 4); // invalid: the touched store is unreadable
+	CHECK(factory_write_transaction_end(handle));
 
 	// A provider-backed prepare needs the synthetic store; assert the
 	// refusal instead (the honest in-process proof without engine data).
@@ -232,6 +321,284 @@ TEST_CASE("Factuanti: F09 Tier-1 — F02 stamp + veto executed rows",
 	hostile.to_list = "output";
 	hostile.count = 64;
 	CHECK(!factuanti::vetoInventoryAction(&bridge, &hostile));
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — F04 CAS mismatch after prepared → "
+		"read-only recovery (executed row)",
+		"[factuanti_e2e]")
+{
+	// Row: a native edit landing between `prepared` and the commit makes the
+	// live store match neither the recorded preimage nor the postimage. The
+	// commit-time CAS revalidation detects it and refuses to commit; the
+	// prepared record stays unresolved, and the next recovery quarantines the
+	// whole world read-only (guide 11a §6.1 / F04 §5 step 7).
+	E2EWorld world("cas");
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+	FactoryHandle *handle = bridge.getHandle();
+	REQUIRE(handle != nullptr);
+	CHECK(factory_persistence_init(handle, world.path.c_str()) != 0);
+
+	FactoryRecoverOutPod rec;
+	std::memset(&rec, 0, sizeof(rec));
+	CHECK(factory_persistence_recover(handle, 0, nullptr, nullptr, &rec) == 0);
+	CHECK(rec.plan == 0); // fresh
+
+	// Seed a furnace (recipe 0: iron_ore → iron_ingot) + one input, and the
+	// synthetic native pre-state of its block store.
+	const v3s16 pos(7, 70, -11);
+	CHECK(factory_add_machine(handle, pos.X, pos.Y, pos.Z, MTP_FURNACE));
+	CHECK(factory_set_recipe(handle, pos.X, pos.Y, pos.Z, 0));
+	CHECK(factory_machine_put_input(handle, pos.X, pos.Y, pos.Z, 10, 1, 0));
+	E2ESyntheticStore store;
+	store.setup(pos);
+
+	// Prepare the drained batch inside one write transaction.
+	CHECK(factory_write_transaction_begin(handle));
+	FactoryBatchOpPod op{};
+	op.kind = 1; // OP_KIND_CYCLE_COMPLETE
+	op.x = pos.X;
+	op.y = pos.Y;
+	op.z = pos.Z;
+	std::vector<FactoryStoreRefPod> stores(8);
+	std::vector<FactoryInvWritePod> writes(64);
+	FactoryBatchPrepareOutPod out;
+	std::memset(&out, 0, sizeof(out));
+	out.stores = stores.data();
+	out.stores_cap = 8;
+	out.writes = writes.data();
+	out.writes_cap = 64;
+	CHECK(factory_batch_prepare_locked(handle, &op, 1,
+			E2ESyntheticStore::provide, &store, &out) == 0);
+	CHECK(out.status == 0);
+	CHECK(out.store_count == 1);
+
+	// CAS revalidation with the store untouched: every preimage matches.
+	CHECK(factory_batch_verify_preimages_locked(handle,
+			E2ESyntheticStore::provide, &store) == 0);
+
+	// A concurrent native edit changes the input stack; the live store now
+	// matches neither the preimage nor the postimage.
+	store.mutateInput();
+	CHECK(factory_batch_verify_preimages_locked(handle,
+			E2ESyntheticStore::provide, &store) == 7); // CAS mismatch
+
+	// The batch is NOT committed: close the transaction leaving the record
+	// prepared (unresolved).
+	CHECK(factory_write_transaction_end(handle));
+
+	// Restart over the same world: recovery finds the unresolved prepared
+	// batch whose touched store matches neither image → read-only quarantine.
+	factuanti::FactoryBridge bridge2;
+	REQUIRE(bridge2.isInitialized());
+	FactoryHandle *handle2 = bridge2.getHandle();
+	CHECK(factory_persistence_init(handle2, world.path.c_str()) != 0);
+	FactoryRecoverOutPod rec2;
+	std::memset(&rec2, 0, sizeof(rec2));
+	CHECK(factory_persistence_recover(handle2, 0,
+			E2ESyntheticStore::provide, &store, &rec2) == 0);
+	CHECK(rec2.plan == 3); // Quarantined (read-only)
+	CHECK(rec2.quarantine_reason != 8); // not the legacy-world reason
+
+	// The quarantined world refuses further mutation.
+	uint64_t snapshot_id = 0;
+	CHECK(factory_persistence_save_snapshot(handle2, &snapshot_id) == 3);
+
+	// The bridges own their handles: ~FactoryBridge destroys them (no manual
+	// factory_destroy here — that would double-free).
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — F08 crash after prepared → recovery plans "
+		"roll-forward completion (executed evidence)",
+		"[factuanti_e2e]")
+{
+	// Crash-point row (partial, in-process): a crash AFTER the durable
+	// `prepared` write but BEFORE the native apply/commit, with the native
+	// store still matching its recorded preimage. Recovery must identify the
+	// unresolved prepared batch and plan its completion (roll-forward), i.e.
+	// return the Prepared plan — not Fresh, Loaded, or Quarantine. (The
+	// native apply + sole commit of the roll-forward need the engine applier;
+	// the decision itself is what this row proves.) Together with the CAS row
+	// (changed store → quarantine) and the restart-load row (committed →
+	// Loaded), this covers the prepared/commit crash points of the §6.1 table.
+	E2EWorld world("prepared");
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+	FactoryHandle *handle = bridge.getHandle();
+	REQUIRE(handle != nullptr);
+	CHECK(factory_persistence_init(handle, world.path.c_str()) != 0);
+
+	FactoryRecoverOutPod rec;
+	std::memset(&rec, 0, sizeof(rec));
+	CHECK(factory_persistence_recover(handle, 0, nullptr, nullptr, &rec) == 0);
+	CHECK(rec.plan == 0); // fresh
+
+	const v3s16 pos(9, 70, -13);
+	CHECK(factory_add_machine(handle, pos.X, pos.Y, pos.Z, MTP_FURNACE));
+	CHECK(factory_set_recipe(handle, pos.X, pos.Y, pos.Z, 0));
+	CHECK(factory_machine_put_input(handle, pos.X, pos.Y, pos.Z, 10, 1, 0));
+	E2ESyntheticStore store;
+	store.setup(pos);
+
+	CHECK(factory_write_transaction_begin(handle));
+	FactoryBatchOpPod op{};
+	op.kind = 1; // OP_KIND_CYCLE_COMPLETE
+	op.x = pos.X;
+	op.y = pos.Y;
+	op.z = pos.Z;
+	std::vector<FactoryStoreRefPod> stores(8);
+	std::vector<FactoryInvWritePod> writes(64);
+	FactoryBatchPrepareOutPod out;
+	std::memset(&out, 0, sizeof(out));
+	out.stores = stores.data();
+	out.stores_cap = 8;
+	out.writes = writes.data();
+	out.writes_cap = 64;
+	CHECK(factory_batch_prepare_locked(handle, &op, 1,
+			E2ESyntheticStore::provide, &store, &out) == 0);
+	CHECK(out.status == 0);
+	// Crash here: the prepared record is durable, the native apply/commit never
+	// ran. Close the transaction without committing.
+	CHECK(factory_write_transaction_end(handle));
+
+	// Restart over the same world with the store still at its preimage:
+	// recovery plans completion of the unresolved prepared batch.
+	factuanti::FactoryBridge bridge2;
+	REQUIRE(bridge2.isInitialized());
+	FactoryHandle *handle2 = bridge2.getHandle();
+	CHECK(factory_persistence_init(handle2, world.path.c_str()) != 0);
+	FactoryRecoverOutPod rec2;
+	std::memset(&rec2, 0, sizeof(rec2));
+	CHECK(factory_persistence_recover(handle2, 0,
+			E2ESyntheticStore::provide, &store, &rec2) == 0);
+	CHECK(rec2.plan == 2); // Prepared: completion (roll-forward) planned
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — F03 every registry ID round-trips through "
+		"the real adapter (executed row)",
+		"[factuanti_e2e]")
+{
+	// Row: the F03 unified item registry's id<->name mapping is lossless
+	// through the real C++ adapter. FactoryBridge builds its id->name /
+	// name->id maps from the Rust registry over the SPARSE id space (raw-ore
+	// variants and gangue live at high ids that factory_item_count() would
+	// truncate), so every occupied id must round-trip id->name->id and
+	// name->id->id with no collision and no truncation. Node-backed items are
+	// a subset of the registry, so a full-registry round-trip covers them.
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+
+	const u32 id_space = factory_item_id_space();
+	REQUIRE(id_space > 0);
+
+	u32 round_tripped = 0;
+	u32 max_id = 0;
+	for (u32 id = 0; id < id_space; ++id) {
+		const char *name = factory_item_name(static_cast<uint16_t>(id));
+		if (!name || !name[0])
+			continue; // empty (gap) id slot — the sparse space has holes
+		const std::string item_name(name);
+		const uint16_t uid = static_cast<uint16_t>(id);
+		// The adapter's id->name map agrees with the FFI source of truth...
+		CHECK(bridge.itemIdToName(uid) == item_name);
+		// ...and the name round-trips losslessly through both the adapter map
+		// and the FFI resolver (no collision, no wrong id, no truncation).
+		CHECK(bridge.itemNameToId(item_name) == uid);
+		CHECK(factory_item_id_from_name(item_name.c_str()) == uid);
+		++round_tripped;
+		max_id = id;
+	}
+
+	// A meaningful registry round-tripped, and the sparse high range (which
+	// only an id-SPACE iteration reaches) is occupied — proving the adapter
+	// does not truncate the high ids.
+	CHECK(round_tripped > 0);
+	CHECK(max_id >= 200u);
+
+	// The round-trip count equals the number of occupied slots (every occupied
+	// id was checked exactly once; none silently skipped).
+	u32 occupied = 0;
+	for (u32 id = 0; id < id_space; ++id) {
+		const char *name = factory_item_name(static_cast<uint16_t>(id));
+		if (name && name[0])
+			++occupied;
+	}
+	CHECK(round_tripped == occupied);
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — F05 boiler dual registration "
+		"(executed row)",
+		"[factuanti_e2e]")
+{
+	// Row: the boiler is the dual-role node — it registers exactly one machine
+	// role (Boiler) AND one fluid-node role (Boiler, water -> steam) through the
+	// same Rust node-registration authority (factory_node_registration_info)
+	// that the C++ placement / fluid adapters consume. A pure machine (furnace)
+	// carries the machine role only; an unregistered name carries neither
+	// (fail-closed), so the fluid role is specific to the boiler, not universal.
+	NodeRegInfoPod boiler =
+			factory_node_registration_info("factuanti:boiler");
+	CHECK(boiler.machine_type == MTP_BOILER); // exactly one machine role
+	CHECK(boiler.fluid_type == 3);            // FluidNodeType::Boiler — one fluid role
+
+	NodeRegInfoPod furnace =
+			factory_node_registration_info("factuanti:furnace_mk1");
+	CHECK(furnace.machine_type == MTP_FURNACE);
+	CHECK(furnace.fluid_type == 255); // machine only — not a fluid node
+
+	NodeRegInfoPod unknown =
+			factory_node_registration_info("factuanti:not_a_node");
+	CHECK(unknown.machine_type == 255);
+	CHECK(unknown.fluid_type == 255); // fail-closed for an unregistered name
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — F02 hostile formspec input rejected "
+		"without panic (executed row)",
+		"[factuanti_e2e]")
+{
+	// Row: the formspec input boundaries reject hostile/malformed content
+	// gracefully (no crash, no accepted garbage). A client controls the
+	// formname it submits and the formspec string the server may render, so
+	// both parsing paths must fail closed.
+	v3s16 pos(0, 0, 0);
+
+	// A well-formed formname parses to its position.
+	CHECK(factuanti::parseFormspecFormname("factuanti 10 20 30", &pos));
+	CHECK(pos == v3s16(10, 20, 30));
+
+	// Hostile / malformed formnames are rejected (false), never panic:
+	// empty, prefix-only, non-numeric, too few, too many, out-of-range
+	// integers, and a wrong prefix.
+	CHECK(!factuanti::parseFormspecFormname("", &pos));
+	CHECK(!factuanti::parseFormspecFormname("factuanti", &pos));
+	CHECK(!factuanti::parseFormspecFormname("factuanti ", &pos));
+	CHECK(!factuanti::parseFormspecFormname("factuanti a b c", &pos));
+	CHECK(!factuanti::parseFormspecFormname("factuanti 1 2", &pos));
+	CHECK(!factuanti::parseFormspecFormname("factuanti 1 2 3 4", &pos));
+	CHECK(!factuanti::parseFormspecFormname(
+			"factuanti 99999999999999999999 0 0", &pos));
+	CHECK(!factuanti::parseFormspecFormname("factuanti -1 -2 -3x", &pos));
+	CHECK(!factuanti::parseFormspecFormname("other 1 2 3", &pos));
+	CHECK(!factuanti::parseFormspecFormname(
+			"factuanti\x00garbage 1 2 3", &pos));
+
+	// stampFormspecVersion never panics on hostile content and always yields a
+	// v1-stamped (or empty) string.
+	CHECK(factuanti::stampFormspecVersion("") == "");
+	CHECK(factuanti::stampFormspecVersion("size[8,9]") ==
+			"formspec_version[1]size[8,9]");
+	// An existing (hostile) leading tag is replaced, not doubled.
+	CHECK(factuanti::stampFormspecVersion(
+			"formspec_version[9]listelem[0,0;1,1;a]") ==
+			"formspec_version[1]listelem[0,0;1,1;a]");
+	// An unterminated hostile tag does not crash; it is simply prefixed.
+	const std::string hostile =
+			factuanti::stampFormspecVersion("formspec_version[");
+	CHECK(hostile.rfind("formspec_version[1]", 0) == 0);
+	// Arbitrary binary-ish content is stamped without panic.
+	const std::string binary = factuanti::stampFormspecVersion(
+			std::string("a\x01\x02]", 4));
+	CHECK(binary.rfind("formspec_version[1]", 0) == 0);
 }
 
 #endif // BUILD_FACTUANTI_RUST

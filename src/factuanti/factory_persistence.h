@@ -212,14 +212,37 @@ uint8_t factory_canonical_store_hash(uint32_t store_class,
 		const FactoryRawPlayerPod *player, uint8_t *out_hash);
 
 /// Prepare a drained batch (§0.3). Returns 0 ok (see out->status for the
-/// batch result), 1 invalid args, 2 internal.
+/// batch result), 1 invalid args, 2 internal, 7 no active write transaction
+/// (F04 guard discipline — fail fast).
 uint32_t factory_batch_prepare_locked(void *handle,
 		const FactoryBatchOpPod *ops, uint32_t op_count,
 		FactoryStoreProviderFn provider, void *provider_user_data,
 		FactoryBatchPrepareOutPod *out);
 
 /// Commit a prepared batch (sole commit/close path). Returns 0 ok,
-/// 1 invalid, 2 internal, 3 read-only, 5 not init.
+/// 1 invalid, 2 internal, 3 read-only, 5 not initialized, 7 no active write
+/// transaction (F04 guard discipline — fail fast).
 uint32_t factory_batch_commit_locked(void *handle, uint64_t batch_id);
+
+/// F04 SimWriteTransaction guard discipline: the locked write scope a drained
+/// batch runs in. The adapter opens it AFTER holding the engine EnvAutoLock
+/// (lock order: environment first, Rust side second) and closes it BEFORE
+/// releasing EnvAutoLock (reverse order). At most one transaction is active per
+/// handle; a nested or cross-thread begin fails. Every `_locked` mutation FFI
+/// fails fast (status 7) unless the calling thread owns the active transaction.
+/// Returns true on success.
+bool factory_write_transaction_begin(void *handle);
+bool factory_write_transaction_end(void *handle);
+
+/// Commit-time native CAS revalidation (F04 §5 step 7): after `prepared` and
+/// BEFORE the native apply, re-probe every touched store and compare its live
+/// canonical hash against the recorded preimage hash. Returns 0 when every
+/// preimage still matches, 7 (PERSIST_STATUS_CAS_MISMATCH) on the first
+/// divergent/unreadable store — the caller must then STOP (no apply, no
+/// commit), leaving the record prepared so recovery enters read-only. Also
+/// returns 1 invalid, 2 internal, 3 read-only, 5 not initialized, 7 no active
+/// write transaction.
+uint32_t factory_batch_verify_preimages_locked(void *handle,
+		FactoryStoreProviderFn provider, void *provider_user_data);
 
 } // extern "C"

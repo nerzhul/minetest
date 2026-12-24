@@ -113,14 +113,20 @@ path beside it.
   prepare/commit, 60 s / 8 MiB checkpoint with compaction, 80 MiB retention accounting, read-only
   mode). `FactorySim` gained `capture_persistence_sections`/`restore_persistence_sections` and the
   durable `next_intent_id`. The guarded FFI surface (`ffi.rs`: `factory_persistence_*`,
-  `factory_batch_prepare/commit_locked`, `factory_prepared_apply/verify_store`,
+  `factory_batch_prepare/commit_locked`, `factory_batch_verify_preimages_locked`,
+  `factory_write_transaction_begin/end`, `factory_prepared_apply/verify_store`,
   `factory_canonical_store_hash`, `factory_inventory_edit_veto_locked`,
   `factory_item_id_from_name`) is mirrored in `src/factuanti/factory_persistence.h` +
   `factory_bridge.h`; the C++ `NativePersistenceAdapter` (`src/factuanti/persistence.cpp/h`)
   captures canonical map-block stores, applies field-scoped postimages, performs grouped
-  `ServerMap::saveBlock` saves and verifies readback hashes; `server.cpp` wires startup recovery
+  `ServerMap::saveBlock` saves and verifies readback hashes. The F04 drained-batch live path is
+  landed: `SimWriteTransaction` (RAII, owner-thread guard) wraps `runDrainedBatch`
+  (prepare → commit-time CAS revalidation → field-scoped apply → grouped save → readback → sole
+  commit), and `Server::AsyncRunStep` drains the hint-only recipe-worker cycle positions
+  (`FactoryBridge::drainCyclePositions`) into it under the same `EnvAutoLock`; miners keep the
+  eager `applyCycleComplete` path until WP4. `server.cpp` also wires startup recovery
   (`world.mt`-based origin evidence) and the step-loop checkpoint. `src/test/
-  test_factuanti_e2e.cpp` hosts the F09 Tier-1 scenario matrix. The Rust suite stands at 288
+  test_factuanti_e2e.cpp` hosts the F09 Tier-1 scenario matrix. The Rust suite stands at 305
   tests; a live dedicated-server run proved fresh start → 60 s checkpoint → restart-load.
 
 Registration order matters: ore definitions must be installed before
@@ -138,7 +144,7 @@ Registration order matters: ore definitions must be installed before
 | Formspec submission | `Server::handleCommand_InventoryFields()` in `src/network/serverpackethandler.cpp`: checks the last shown form name, but still needs distance/privilege revalidation |
 | Native inventory edits | `nodemeta:<pos>` formspec lists and `TOSERVER_INVENTORY_ACTION`; no custom drag-and-drop protocol |
 | Factuanti commands | `Server::handleChat()` in `src/server.cpp`: intercepts `/factuanti_tech` (read-only progression view, every-player) and the `/giveme` dev command. The tech command dispatches through `FactoryBridge::dispatchCommand` → `factory_dispatch_command` to the Rust `command.rs` feature-handler registry and shows the returned read-only formspec via the stock `TOCLIENT_SHOW_FORMSPEC` path (F02 generic transport / F10 step 7). Feature owners register handlers in `command.rs`; F02 owns no game rules. |
-| Delta application | `FactoryBridge::pollAndApplyDeltas()` and `applyDelta()` in `src/factuanti/factory_bridge.cpp` |
+| Delta application | `FactoryBridge::pollAndApplyDeltas()` and `applyDelta()` in `src/factuanti/factory_bridge.cpp`; recipe-cycle completions are collected as drained-batch hints (`drainCyclePositions`) and run by `Server::AsyncRunStep` through `NativePersistenceAdapter::runDrainedBatch` (one durable adapter transaction per batch, inside one `SimWriteTransaction`); miners keep the eager `applyCycleComplete` path until WP4 |
 | Deposit depletion | `FactoryBridge::applyMinerOreDepletion()` in `src/factuanti/factory_bridge.cpp` |
 
 Factuanti formspecs currently omit `formspec_version[...]`; clients therefore parse them as

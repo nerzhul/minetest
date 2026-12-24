@@ -1517,7 +1517,11 @@ TEST_CASE("Factuanti: FFI — batch prepare/commit (F08/F04 substrate)",
 		CHECK(probe_out.list_count == 2);
 	}
 
-	// Prepare the drained batch: one cycle-complete hint.
+	// Prepare the drained batch: one cycle-complete hint. The batch runs
+	// inside one F04 write transaction (prepare -> commit); the guard is
+	// opened on this thread.
+	CHECK(factory_write_transaction_begin(handle));
+
 	FactoryBatchOpPod op;
 	std::memset(&op, 0, sizeof(op));
 	op.kind = 1; // OP_KIND_CYCLE_COMPLETE
@@ -1560,6 +1564,11 @@ TEST_CASE("Factuanti: FFI — batch prepare/commit (F08/F04 substrate)",
 	CHECK(std::filesystem::exists(
 			world.path + "/factuanti_journal.log"));
 
+	// Commit-time CAS revalidation: the synthetic store is untouched, so every
+	// recorded preimage still matches.
+	CHECK(factory_batch_verify_preimages_locked(handle,
+			SyntheticStore::provide, &store) == 0);
+
 	// Commit (sole close path): the simulation applies the batch delta.
 	CHECK(factory_batch_commit_locked(handle, out.batch_id) == 0);
 
@@ -1567,6 +1576,9 @@ TEST_CASE("Factuanti: FFI — batch prepare/commit (F08/F04 substrate)",
 			factory_machine_take_output(handle, X, Y, Z, 10);
 	CHECK(taken.item_id == 20); // iron_ingot
 	CHECK(taken.count == 1);
+
+	// Close the write transaction (reverse lock order).
+	CHECK(factory_write_transaction_end(handle));
 
 	factory_destroy(handle);
 }

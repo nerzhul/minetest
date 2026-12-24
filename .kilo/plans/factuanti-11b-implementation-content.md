@@ -43,8 +43,8 @@ that they exist. Every existing signature must be re-verified against source bef
    coordinate durable engine saves; emit stock packets from Rust view models. It contains no
    Factuanti game rule or second authoritative simulation.
 3. **Player-edit veto:** for every client-originated edit to a Factuanti `nodemeta` inventory,
-   `Server::handleCommand_InventoryAction` calls the planned F04 boundary
-   `factory_inventory_edit_veto_locked` (a typed Rust allow/deny query, not a current API claim)
+   `Server::handleCommand_InventoryAction` calls the F04 boundary
+   `factory_inventory_edit_veto_locked` (a typed Rust allow/deny query — landed, F02 step 5)
    beside `check_inv_access` and **before** `a->apply(...)`. C++ checks distance/privileges/
    protection; Rust checks item/list/unlock/metadata rules. Denial applies nothing, increments no
    counter and triggers normal client prediction repair. A newly discovered path that cannot be
@@ -67,8 +67,8 @@ that they exist. Every existing signature must be re-verified against source bef
    hint and commit.
 7. **One transaction and one commit/close helper per drained batch:** never take one global-lock
    transaction per machine or intent. Acquire `EnvAutoLock` before the Rust simulation lock and hold
-   one planned F04 `SimWriteTransaction` guard scope (11a's target name, not a current API claim)
-   across baseline, prepare, native apply/save/readback and the single
+   one F04 `SimWriteTransaction` guard scope (landed — the owner-thread write guard; see
+   `factuanti-09-ffi-reference.md`) across baseline, prepare, native apply/save/readback and the single
    `factory_batch_commit_locked` call. That helper verifies actual native readback against prepared
    hashes/results, durably appends the `committed` record itself, then applies the prepared Rust delta
    in memory, synchronizes derived mirrors, closes generation once when required, and returns actual
@@ -357,7 +357,8 @@ as F07's miner and deposit-initialization codecs may run only inside these commo
 independent transactions or generation owners. Do not invent feature-specific C++
 `factory_cycle_*`/`factory_refinery_*` rules drivers, unlocked equivalents or per-machine
 transactions; delete obsolete ones with their consumers. Guides 11a, 11b and 11c use this same
-planned `SimWriteTransaction` and common locked boundary; never add a second guard or unlocked alias.
+`SimWriteTransaction` (landed — see `factuanti-09-ffi-reference.md`) and common locked boundary;
+never add a second guard or unlocked alias.
 
 F12 and F24 share one logical transfer model, whether Rust-native or a temporary FFI POD:
 

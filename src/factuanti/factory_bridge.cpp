@@ -110,6 +110,11 @@ void FactoryBridge::pollAndApplyDeltas(ServerEnvironment *env)
 	if (!m_handle || !env)
 		return;
 
+	// F04 drained-batch live path: start each poll with a fresh hint set. The
+	// Server drains these into runDrainedBatch right after this call; clearing
+	// here also bounds the set if no persistence adapter drains it.
+	m_pending_cycle_positions.clear();
+
 	const u32 count = factory_poll_deltas(m_handle, m_delta_buffer.get(),
 			m_delta_buffer_capacity);
 	if (count == 0)
@@ -126,6 +131,15 @@ void FactoryBridge::pollAndApplyDeltas(ServerEnvironment *env)
 		}
 	}
 	m_applying_deltas = false;
+}
+
+std::vector<v3s16> FactoryBridge::drainCyclePositions()
+{
+	// Move the collected hints out (the Server runs them through the durable
+	// batch); the member is left empty for the next poll.
+	std::vector<v3s16> positions;
+	positions.swap(m_pending_cycle_positions);
+	return positions;
 }
 
 void FactoryBridge::applyDelta(const SimDeltaPod &delta,
@@ -154,9 +168,21 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 		}
 		break;
 	}
-	case DTP_CYCLE_COMPLETE:
-		applyCycleComplete(delta, env);
+	case DTP_CYCLE_COMPLETE: {
+		// F04 hint-only worker: a recipe-machine cycle completion is collected
+		// as a drained-batch hint — the durable batch (runDrainedBatch) owns the
+		// authoritative native+Rust mutation. Miners keep the eager native
+		// deposit/output path until F07 (WP4) reworks deposit authority.
+		const NodeDefManager *nodedef =
+				env->getGameDef()->getNodeDefManager();
+		const std::string name = nodedef->get(map.getNode(pos)).name;
+		if (machineTypeFromNodeName(name) == MTP_MINER) {
+			applyCycleComplete(delta, env);
+		} else {
+			m_pending_cycle_positions.push_back(pos);
+		}
 		break;
+	}
 	case DTP_NODE_CHANGE: {
 		const char *name = delta.payload.node_change.new_node_name;
 		if (!name || !name[0])

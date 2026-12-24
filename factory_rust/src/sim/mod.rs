@@ -1177,6 +1177,9 @@ impl FactorySim {
                             machine.miner_target_item = record.miner_target_item;
                             machine.miner_ore_remaining = record.miner_ore_remaining;
                             machine.miner_ore_purity = record.miner_ore_purity;
+                            // A restored record is a committed state: it never
+                            // carries a pending (uncommitted) cycle.
+                            machine.cycle_pending = false;
                             report.machines_applied += 1;
                         } else {
                             let mut machine = Machine::new(pos, machine_type);
@@ -1770,6 +1773,47 @@ impl FactorySim {
             }
         }
         self.apply_results();
+        // F04 hint-only worker: the synchronous path has no drained-batch
+        // commit, so apply any cycle-completion poststates directly here (the
+        // production async path applies them through `factory_batch_commit_locked`).
+        self.apply_ready_cycles();
+    }
+
+    /// Apply the validated poststate of every machine whose recipe cycle is
+    /// pending (F04 hint-only worker). Used by the synchronous test path and as
+    /// the reference for what the drained-batch commit applies through the Rust
+    /// delta. A pending cycle that no longer validates (e.g. its output filled
+    /// in the interim) is discarded — nothing was consumed or produced — so the
+    /// machine re-evaluates on the next tick instead of stalling.
+    pub fn apply_ready_cycles(&mut self) {
+        use crate::sim::persistence::operation_results::OP_STATUS_APPLIED;
+        let ready: Vec<BlockPos> = self
+            .machines
+            .iter()
+            .filter(|(_, m)| m.cycle_pending)
+            .map(|(p, _)| *p)
+            .collect();
+        for pos in ready {
+            let dry = self.dry_run_cycle(pos);
+            let Some(machine) = self.machines.get_mut(&pos) else {
+                continue;
+            };
+            match dry.poststate {
+                Some(post) if dry.status == OP_STATUS_APPLIED => {
+                    machine.input = post.input;
+                    machine.output = post.output;
+                    machine.state = post.state;
+                    machine.progress = post.progress;
+                    machine.cycle_pending = false;
+                }
+                _ => {
+                    // Not applied: discard the pending cycle (no mutation was
+                    // made) and let the machine re-evaluate next tick.
+                    machine.cycle_pending = false;
+                    machine.progress = 0;
+                }
+            }
+        }
     }
 }
 

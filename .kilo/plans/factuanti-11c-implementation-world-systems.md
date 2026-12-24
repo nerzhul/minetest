@@ -149,8 +149,8 @@ for absent fields.
     value is a correctness-test cap, not a production throughput target; production may tune it
     within the byte cap and 50 ms window.
 13. **Use one transaction per drained batch, not per machine/offer/intent.** Acquire
-    `EnvAutoLock` first, then construct the **planned 11a/11b** non-copyable
-    `SimWriteTransaction` (not a claim about a current symbol), which acquires the Rust simulation
+    `EnvAutoLock` first, then construct the **landed** non-copyable `SimWriteTransaction`
+    (owner-thread write guard; see `factuanti-09-ffi-reference.md`), which acquires the Rust simulation
     lock second. Hold that one scope through baseline verification, dry-run/prepare, apply/save,
     actual-result reporting, commit and mirror/generation synchronization; destruction releases the
     Rust lock and then `EnvAutoLock` in reverse order. Require a mutable transaction reference at
@@ -315,7 +315,8 @@ for absent fields.
     it. F21 owns the wave-2 type-safe fluid-network API; fluid-consuming F11 recipes follow in
     wave 3. F12 owns the shared transfer path in wave 3; F24 follows it. `next_intent_id` is one
     shared Rust-owned completed watermark written by every committed batch: F12/F24 alone issue IDs
-    and advance that watermark at commit using F24's canonical high-water rules, and every other
+    and advance that watermark at commit using the shared F12-owned canonical high-water rules
+    (guide 11b §0.4), which F24 consumes unchanged, and every other
     feature repeats the current durable value without resetting or independently allocating it.
     The session allocation high-water is never independently persisted. F14 consumes F21/F25 in
     wave 3 and is not their prerequisite.
@@ -1618,7 +1619,12 @@ Statuses are exactly:
 | 5 | Stale generation | Intent envelope/revalidation generation is old; `moved = 0` |
 | 6 | Duplicate/replayed intent | ID was already committed/seen or repeats in the batch; `moved = 0` |
 
-Validation precedence is **4 → 5 → 6 → native source/metadata/destination revalidation**. An auto
+Validation precedence is the shared F12 contract owned by guide 11b (§0.4 and the F12 section),
+consumed unchanged here: never-issued ID (ID ≥ A) → status 4; ID < C or duplicate within the
+batch → status 6; stale generation → status 5; other structural/role/slot/coordinate/item
+validation for an issued ID → status 4; source changed → 1; metadata skip → 3; destination
+limited/full → 2; otherwise applied → 0. Replay/high-water outcomes are checked before stale
+generation and structural validation so they cannot be masked by them. An auto
 source scan may skip a metadata-incapable stack and continue; status 3 is returned if that leaves
 no movable source. Destination merging requires identical item metadata as well as item ID and
 available stack limit. `moved` never exceeds `count`.
@@ -1679,12 +1685,14 @@ config/forms still require normal distance/build/protection checks.
   intents. Sequential dry-run updates to one temporary poststate prevent two intents spending the
   same source stack or destination space twice.
 - Allocation uses the session allocation high-water under the Rust lock; that high-water advances
-  only when Rust issues an ID and is never the replay authority. Applying the status precedence
-  below (4 → 5 → 6), at batch start Rust rejects an ID **≥ allocation high-water** as never
-  issued/status 4 and a stale envelope as status 5. For an issued, current-generation ID,
-  **ID < completed high-water** or a duplicate within the batch is status 6; IDs in the
-  issued-but-not-retired interval `[completed high-water, allocation high-water)` are eligible for
-  individual native revalidation, and gaps are not corruption. A never-issued ID, which receives
+  only when Rust issues an ID and is never the replay authority. Applying the shared F12 status
+  precedence (never-issued 4 → duplicate/replay 6 → stale generation 5 → issued structural
+  validation 4), at batch start Rust rejects an ID **≥ allocation high-water** as never
+  issued/status 4; **ID < completed high-water** or a duplicate within the batch is status 6 even
+  when the envelope is also stale; a stale envelope that is not a replay is status 5. An issued ID
+  in the issued-but-not-retired interval `[completed high-water, allocation high-water)` that is
+  neither a replay nor stale remains eligible for individual structural and native revalidation,
+  and gaps are not corruption. A never-issued ID, which receives
   status 4, contributes no high-water advancement and cannot block later valid IDs. An issued ID
   that receives an expected status-4 refusal is still retired like every other issued outcome.
   The completed high-water is
@@ -1813,8 +1821,10 @@ config/forms still require normal distance/build/protection checks.
      including validation precedence and `moved ≤ count`.
   2. Shuffle input IDs and prove ascending processing. An ID ≥ allocation high-water is status 4
      and contributes no high-water advancement, including for a hostile u64-high value; the next
-     valid issued ID remains usable. A duplicate within the batch, an issued ID below completed high-water, and an adapter
-     completed-high-water replay produce status 6 before mutation. An issued ID in
+     valid issued ID remains usable. A duplicate within the batch, an issued ID below completed
+     high-water, and an adapter completed-high-water replay produce status 6 before mutation, even
+     when the same intent is also stale (replay/high-water outcomes are never masked by stale
+     generation, per the shared F12 precedence). An issued ID in
      `[completed high-water, allocation high-water)` is not falsely rejected merely because its
      numeric ID is below the newer allocation mark. Commit a later ID while an earlier ID remains
      in flight and prove the earlier ID is then status 6, never applied twice. Stale envelopes are

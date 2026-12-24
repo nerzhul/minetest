@@ -398,6 +398,14 @@ public:
 	/// Doit être appelé avec l'environnement verrouillé (EnvAutoLock).
 	void pollAndApplyDeltas(ServerEnvironment *env);
 
+	/// F04 drained-batch live path: the recipe-machine positions whose cycle
+	/// completed during the last `pollAndApplyDeltas`, collected as hints (the
+	/// hint-only worker no longer mirrors the cycle itself). The Server drains
+	/// these and runs them through the persistence adapter's `runDrainedBatch`
+	/// (one durable adapter transaction per drained batch). Miners are excluded
+	/// — they keep the eager native deposit/output path until F07 (WP4).
+	std::vector<v3s16> drainCyclePositions();
+
 	/// Machine posée (hook onMapEditEvent MEET_ADDNODE).
 	void onMachinePlaced(v3s16 pos, uint8_t machine_type);
 
@@ -557,6 +565,10 @@ private:
 	/// Messages de jalons en attente (phase 6) — diffusés en chat par le
 	/// Server après pollAndApplyDeltas.
 	std::vector<std::string> m_pending_milestone_messages;
+
+	/// F04 drained-batch live path: recipe-machine cycle positions collected
+	/// during pollAndApplyDeltas, drained by the Server into runDrainedBatch.
+	std::vector<v3s16> m_pending_cycle_positions;
 
 	void buildItemMaps();
 	void applyDelta(const SimDeltaPod &delta, ServerEnvironment *env);

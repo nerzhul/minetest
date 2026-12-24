@@ -74,6 +74,14 @@ pub struct Machine {
     /// Progress of the current cycle (in ticks).
     pub progress: u32,
 
+    /// F04 hint-only worker: true when this machine completed a recipe cycle
+    /// and is awaiting the drained-batch commit. While set, `tick_process`
+    /// neither advances nor re-hints; the batch commit (or `apply_ready_cycles`
+    /// in the synchronous test path) applies the validated poststate and clears
+    /// the flag. The worker never consumes inputs or produces outputs itself —
+    /// the batch owns the authoritative native+Rust mutation (guide 11a §0.3).
+    pub cycle_pending: bool,
+
     /// Selected recipe id. u16::MAX = none.
     pub recipe_id: u16,
 
@@ -180,6 +188,7 @@ impl Machine {
             machine_type,
             state: MachineState::Idle,
             progress: 0,
+            cycle_pending: false,
             recipe_id: u16::MAX,
             input: [ItemStack::EMPTY; 4],
             output: [ItemStack::EMPTY; 4],
@@ -281,6 +290,13 @@ impl Machine {
     }
 
     fn tick_process(&mut self, recipes: &RecipeRegistry, deltas: &mut Vec<SimDelta>) {
+        // F04 hint-only worker: a completed cycle waits for the drained-batch
+        // commit. While pending, do not advance, re-check, or re-hint — the
+        // batch owns the authoritative consumption/production (guide 11a §0.3).
+        if self.cycle_pending {
+            return;
+        }
+
         // Check a recipe is selected
         if self.recipe_id == u16::MAX {
             // Without a recipe: NoInput if there is something to process,
@@ -302,9 +318,9 @@ impl Machine {
         };
 
         // Check the inputs (phase 6b: up to 2): each input must find a
-        // DISTINCT slot holding the required amount.
+        // DISTINCT slot holding the required amount. This is the run heuristic
+        // only; the batch commit revalidates and owns the actual consumption.
         let mut used_slots = [false; 4];
-        let mut consumed: Vec<(usize, u16)> = Vec::new();
         for inp in recipe.inputs.iter() {
             if !inp.is_used() {
                 continue;
@@ -322,7 +338,6 @@ impl Machine {
             match found {
                 Some(i) => {
                     used_slots[i] = true;
-                    consumed.push((i, inp.count));
                 }
                 None => {
                     self.set_state(MachineState::NoInput, deltas);
@@ -373,28 +388,14 @@ impl Machine {
         self.progress += 1;
         deltas.push(SimDelta::machine_progress(self.pos, self.progress));
 
-        // Cycle finished?
+        // Cycle finished? F04 hint-only: hold progress at the cycle length and
+        // mark the machine pending; the drained batch revalidates and applies
+        // the consumption/production poststate atomically. The worker never
+        // mutates the inventories itself — that is the batch's authoritative
+        // native+Rust mutation (guide 11a §0.3, F04 step 3).
         if self.progress >= recipe.time_ticks {
-            self.progress = 0;
-
-            // Consume the inputs on the Rust side (source of truth)
-            for &(slot, count) in &consumed {
-                let stack = &mut self.input[slot];
-                stack.count = stack.count.saturating_sub(count);
-                if stack.count == 0 {
-                    *stack = ItemStack::EMPTY;
-                }
-            }
-
-            // Produce the outputs on the Rust side (concentrate + gangue in
-            // the same cycle, without consuming the input a second time).
-            for out in recipe.outputs.iter() {
-                if out.is_used() {
-                    self.produce_to_output(out.item, out.count);
-                }
-            }
-
-            // C++ view delta: consume/add in the node metadata
+            self.progress = recipe.time_ticks;
+            self.cycle_pending = true;
             let inputs = std::array::from_fn(|i| (recipe.inputs[i].item, recipe.inputs[i].count));
             let outputs =
                 std::array::from_fn(|i| (recipe.outputs[i].item, recipe.outputs[i].count));
