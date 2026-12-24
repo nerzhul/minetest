@@ -105,6 +105,20 @@ struct FactoryInvWritePod {
 	uint32_t count;
 };
 
+/// One native node-metadata field write of the approved poststate (F07): set
+/// the nodemeta field `key` at (x, y, z) to the NUL-terminated `value`.
+/// Mirror of the Rust `FactoryMetaWritePod` (types.rs) — keep in sync.
+struct FactoryMetaWritePod {
+	int16_t x;
+	int16_t y;
+	int16_t z;
+	int16_t _pad;
+	uint8_t key[16];    // NUL-terminated field name ("ore_remaining")
+	uint8_t value[16];  // NUL-terminated value (decimal counter)
+	uint32_t value_len; // value byte length excluding the NUL
+	uint32_t _pad2;
+};
+
 /// One touched native store of a prepared batch (readback verification).
 struct FactoryStoreRefPod {
 	uint32_t store_class;
@@ -127,6 +141,11 @@ struct FactoryBatchPrepareOutPod {
 	uint32_t stores_cap;
 	FactoryInvWritePod *writes;
 	uint32_t writes_cap;
+	// F07: native node-metadata writes of the approved poststate (the deposit
+	// ore_remaining counter). Caller-owned buffer of meta_writes_cap entries.
+	FactoryMetaWritePod *meta_writes;
+	uint32_t meta_write_count;
+	uint32_t meta_writes_cap;
 };
 
 // === Recovery/status PODs (§6.1) ============================================

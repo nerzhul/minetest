@@ -199,6 +199,12 @@ pub fn compute_ore_purity(seed: u64, x: i16, y: i16, z: i16, ore_name: &str) -> 
 /// Deposit units withdrawn by a single manual dig (tunable content constant).
 pub const MANUAL_DIG_UNITS: i32 = 1;
 
+/// Deposit units a drill withdraws per completed mining cycle (F07). The drill
+/// produces one raw grade item of its target per base unit, exactly as a
+/// manual dig produces one — the single drill/manual base-unit conversion the
+/// guide's `OreYield` owns. Both count base units of the deposit counter.
+pub const DRILL_YIELD_UNITS: u32 = 1;
+
 /// Outcome of planning a conservative manual dig of an ore deposit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OreDigDecision {

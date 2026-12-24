@@ -12,7 +12,9 @@
 
 use crate::content;
 use crate::sim::delta::SimDelta;
-use crate::sim::{BlockPos, FactorySim, ItemStack, MachineType};
+use crate::sim::{
+    BlockPos, FactorySim, ItemStack, MachineType, MinerExtractPoststate, NativeDepositState,
+};
 use std::os::raw::c_char;
 use std::os::raw::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -2051,7 +2053,8 @@ use crate::sim::persistence::native_store::{
     PlayerList, PlayerStore, StoreImage, StoreImageList, STORE_VERSION,
 };
 use crate::sim::persistence::operation_results::{
-    OperationResult, OperationResults, OP_KIND_CYCLE_COMPLETE, OP_STATUS_APPLIED,
+    OperationResult, OperationResults, OP_KIND_CYCLE_COMPLETE, OP_KIND_MINER_EXTRACT,
+    OP_STATUS_APPLIED, OP_STATUS_INVALID,
 };
 use crate::sim::persistence::recovery::{poststate_manifest, PreparedResolution, WorldOrigin};
 use crate::sim::persistence::rust_delta::{DeltaSection, RustDelta};
@@ -2060,9 +2063,9 @@ use crate::sim::persistence::snapshot_payload::{SectionData, SECTION_MACHINE_PRO
 use crate::sim::persistence::PersistenceError;
 use crate::types::{
     FactoryBatchOpPod, FactoryBatchPrepareOutPod, FactoryInvWritePod, FactoryInventoryVetoPod,
-    FactoryPersistenceStatusPod, FactoryRawListPod, FactoryRawMapBlockPod, FactoryRawMetaPod,
-    FactoryRawNodePod, FactoryRawPlayerPod, FactoryRawSlotPod, FactoryRecoverOutPod,
-    FactoryStoreApplierFn, FactoryStoreProviderFn, FactoryStoreRefPod,
+    FactoryMetaWritePod, FactoryPersistenceStatusPod, FactoryRawListPod, FactoryRawMapBlockPod,
+    FactoryRawMetaPod, FactoryRawNodePod, FactoryRawPlayerPod, FactoryRawSlotPod,
+    FactoryRecoverOutPod, FactoryStoreApplierFn, FactoryStoreProviderFn, FactoryStoreRefPod,
 };
 
 /// Prepare-result statuses (FactoryBatchPrepareOutPod.status).
@@ -2393,6 +2396,36 @@ fn block_store_key(pos: BlockPos) -> Vec<u8> {
     key.extend_from_slice(&by.to_le_bytes());
     key.extend_from_slice(&bz.to_le_bytes());
     key
+}
+
+/// F07: read the native finite-counter state of the deposit at
+/// `deposit_pos` from the map block store that contains it. Each metadata
+/// field is extracted as its raw string value (the engine stores integers as
+/// decimal strings via `metaSetInt`); an absent key yields `None`. Returns
+/// `None` when the store is unreadable — the caller fails closed (never
+/// fabricates a counter). The single `deposit_amount_from_metadata` authority
+/// classifies the result downstream.
+fn read_deposit_native(
+    probe: &impl Fn(u32, &[u8]) -> Option<Vec<u8>>,
+    deposit_pos: BlockPos,
+) -> Option<NativeDepositState> {
+    let key = block_store_key(deposit_pos);
+    let preimage = probe(0, &key)?;
+    let store = MapBlockStore::from_canonical_bytes(&preimage).ok()?;
+    let field = |name: &str| -> Option<String> {
+        let meta_key = block_store_list_name(deposit_pos, name);
+        store
+            .metadata
+            .iter()
+            .find(|(k, _)| *k == meta_key)
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+    };
+    Some(NativeDepositState {
+        ore_type: field("ore_type"),
+        ore_purity: field("ore_purity"),
+        ore_max: field("ore_max"),
+        ore_remaining: field("ore_remaining"),
+    })
 }
 
 /// Attach a persistence manager to a world path (F08 §5 step 1). Call once
@@ -3072,14 +3105,16 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         }
         let out_pod = &mut *out;
         // Clear only the OUTPUT scalars: `stores`/`stores_cap`/`writes`/
-        // `writes_cap` are caller-owned inputs and must survive.
+        // `writes_cap`/`meta_writes`/`meta_writes_cap` are caller-owned inputs
+        // and must survive.
         out_pod.status = 0;
         out_pod.batch_id = 0;
         out_pod.prepared_hash = [0; 32];
         out_pod.store_count = 0;
         out_pod.write_count = 0;
+        out_pod.meta_write_count = 0;
 
-        // 1. Copy + validate the hints.
+        // 1. Copy + validate the hints (recipe cycle or miner extract).
         let op_slice: &[FactoryBatchOpPod] = if op_count == 0 {
             &[]
         } else if ops.is_null() {
@@ -3088,37 +3123,83 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             std::slice::from_raw_parts(ops, op_count as usize)
         };
         for op in op_slice {
-            if op.kind != OP_KIND_CYCLE_COMPLETE {
+            if op.kind != OP_KIND_CYCLE_COMPLETE && op.kind != OP_KIND_MINER_EXTRACT {
                 return PREP_STATUS_INVALID;
             }
         }
 
-        // 2. Dry-run every hint (no mutation): the validated poststate.
-        let mut dry_runs = Vec::with_capacity(op_slice.len());
+        // 2. Dry-run every hint (no mutation). Recipe cycles use the machine
+        //    poststate; miner extractions read the NATIVE deposit counter
+        //    through the provider and run the F07 rule. Two miners on one
+        //    deposit share an evolving poststate overlay, so the native counter
+        //    is never spent twice within the batch (the conservation guarantee).
+        let probe = make_probe(provider, provider_user_data);
+        let mut recipe_applied: Vec<(BlockPos, crate::sim::CyclePoststate)> = Vec::new();
+        // (miner_pos, deposit_pos, poststate), in op order.
+        let mut miner_applied: Vec<(BlockPos, BlockPos, MinerExtractPoststate)> = Vec::new();
+        let mut op_status: Vec<u32> = Vec::with_capacity(op_slice.len());
+        // deposit_pos -> the batch-final `ore_remaining` after every extraction
+        // on that deposit so far (the evolving shared poststate).
+        let mut deposit_overlay: std::collections::HashMap<BlockPos, u32> =
+            std::collections::HashMap::new();
         for op in op_slice {
             let pos = BlockPos {
                 x: op.x,
                 y: op.y,
                 z: op.z,
             };
-            dry_runs.push((pos, sim.dry_run_cycle(pos)));
+            if op.kind == OP_KIND_MINER_EXTRACT {
+                let deposit_pos = BlockPos {
+                    x: pos.x,
+                    y: pos.y - 1,
+                    z: pos.z,
+                };
+                // Read the native deposit state; an unreadable store fails this
+                // op closed (never fabricates a counter).
+                let mut native = match read_deposit_native(&probe, deposit_pos) {
+                    Some(n) => n,
+                    None => {
+                        op_status.push(OP_STATUS_INVALID);
+                        continue;
+                    }
+                };
+                // Fold in any prior extraction on this deposit within the batch.
+                if let Some(remaining) = deposit_overlay.get(&deposit_pos) {
+                    native.ore_remaining = Some(remaining.to_string());
+                }
+                let ore_name = native.ore_type.clone().unwrap_or_default();
+                let run = sim.dry_run_miner_extract(pos, &ore_name, &native);
+                let status = run.status;
+                if status == OP_STATUS_APPLIED {
+                    if let Some(post) = run.poststate {
+                        deposit_overlay.insert(deposit_pos, post.deposit_remaining);
+                        miner_applied.push((pos, deposit_pos, post));
+                    }
+                }
+                op_status.push(status);
+            } else {
+                let run = sim.dry_run_cycle(pos);
+                if run.status == OP_STATUS_APPLIED {
+                    if let Some(post) = run.poststate {
+                        recipe_applied.push((pos, post));
+                    }
+                }
+                op_status.push(run.status);
+            }
         }
-        let applied: Vec<(BlockPos, crate::sim::CyclePoststate)> = dry_runs
-            .iter()
-            .filter(|(_, run)| run.status == OP_STATUS_APPLIED)
-            .filter_map(|(pos, run)| run.poststate.clone().map(|p| (*pos, p)))
-            .collect();
 
-        if applied.is_empty() {
+        if recipe_applied.is_empty() && miner_applied.is_empty() {
             // Nothing applied: a typed refusal, no journal record.
             out_pod.status = PREP_STATUS_REFUSED;
             return PREP_STATUS_OK;
         }
 
         // 3. The native apply plan: full poststate slot values for every
-        //    applied machine's input/output lists.
+        //    applied machine's input/output lists. Recipe machines write both
+        //    lists; a miner extraction writes its output list only (the deposit
+        //    counter is a node-metadata write, step 3b).
         let mut writes: Vec<FactoryInvWritePod> = Vec::new();
-        for (pos, post) in &applied {
+        for (pos, post) in &recipe_applied {
             for (list, slots) in [("input", &post.input_slots), ("output", &post.output_slots)] {
                 let mut name = [0u8; 16];
                 name[..list.len()].copy_from_slice(list.as_bytes());
@@ -3136,27 +3217,88 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 }
             }
         }
+        for (miner_pos, _deposit_pos, post) in &miner_applied {
+            let mut name = [0u8; 16];
+            name[..6].copy_from_slice(b"output");
+            for &(slot_index, item_id, count) in &post.output_slots {
+                writes.push(FactoryInvWritePod {
+                    x: miner_pos.x,
+                    y: miner_pos.y,
+                    z: miner_pos.z,
+                    _pad: 0,
+                    list_name: name,
+                    slot_index,
+                    item_id: item_id as u32,
+                    count: count as u32,
+                });
+            }
+        }
 
-        // 4. Touched map-block stores (distinct block keys, canonical order).
+        // 3b. The deposit counter metadata writes (F07): one `ore_remaining`
+        //     write per distinct deposit carrying the batch-final remaining
+        //     (the overlay already folded every extraction on that deposit), so
+        //     two miners on one deposit decrement the counter exactly once each
+        //     in sequence and never double-spend it.
+        let mut meta_writes: Vec<FactoryMetaWritePod> = Vec::new();
+        let mut seen_deposits: Vec<BlockPos> = Vec::new();
+        for (_miner_pos, deposit_pos, post) in &miner_applied {
+            if seen_deposits.contains(deposit_pos) {
+                continue;
+            }
+            seen_deposits.push(*deposit_pos);
+            let final_remaining = deposit_overlay
+                .get(deposit_pos)
+                .copied()
+                .unwrap_or(post.deposit_remaining);
+            let mut key = [0u8; 16];
+            key[..13].copy_from_slice(b"ore_remaining"); // NUL stays at [13]
+            let value_str = final_remaining.to_string();
+            let mut value = [0u8; 16];
+            let n = value_str.len().min(15);
+            value[..n].copy_from_slice(&value_str.as_bytes()[..n]);
+            meta_writes.push(FactoryMetaWritePod {
+                x: deposit_pos.x,
+                y: deposit_pos.y,
+                z: deposit_pos.z,
+                _pad: 0,
+                key,
+                value,
+                value_len: n as u32,
+                _pad2: 0,
+            });
+        }
+
+        // 4. Touched map-block stores (distinct block keys, canonical order):
+        //    recipe/miner machine blocks plus every deposit block.
         let mut store_keys: Vec<Vec<u8>> = Vec::new();
-        for (pos, _) in &applied {
+        for (pos, _) in &recipe_applied {
             let key = block_store_key(*pos);
             if !store_keys.contains(&key) {
                 store_keys.push(key);
+            }
+        }
+        for (miner_pos, deposit_pos, _) in &miner_applied {
+            for p in [*miner_pos, *deposit_pos] {
+                let key = block_store_key(p);
+                if !store_keys.contains(&key) {
+                    store_keys.push(key);
+                }
             }
         }
         store_keys.sort();
 
         // Capacity checks BEFORE any durable write (§4.1: never truncate).
         if writes.len() > out_pod.writes_cap as usize
+            || meta_writes.len() > out_pod.meta_writes_cap as usize
             || store_keys.len() > out_pod.stores_cap as usize
         {
             out_pod.status = PREP_STATUS_CAP;
             return PREP_STATUS_OK;
         }
 
-        // 5. Capture preimages + compute postimages per touched store.
-        let probe = make_probe(provider, provider_user_data);
+        // 5. Capture preimages + compute postimages per touched store. The
+        //    probe was built in step 2 (the dry-run reads the deposit stores
+        //    through the same provider).
         let mut images = StoreImageList {
             images: Vec::with_capacity(store_keys.len()),
         };
@@ -3222,6 +3364,30 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                     }
                 }
             }
+            // Apply the deposit counter metadata writes (F07): set the
+            // `ore_remaining` field on the deposit node within this store so
+            // the postimage reflects the native counter the applier writes.
+            for mw in &meta_writes {
+                let mpos = BlockPos {
+                    x: mw.x,
+                    y: mw.y,
+                    z: mw.z,
+                };
+                if &block_store_key(mpos) != key {
+                    continue;
+                }
+                let field_name = {
+                    let end = mw.key.iter().position(|&b| b == 0).unwrap_or(16);
+                    String::from_utf8_lossy(&mw.key[..end]).into_owned()
+                };
+                let meta_key = block_store_list_name(mpos, &field_name);
+                let n = (mw.value_len as usize).min(16);
+                let value_bytes = mw.value[..n].to_vec();
+                match store.metadata.iter_mut().find(|(k, _)| *k == meta_key) {
+                    Some((_, v)) => *v = value_bytes,
+                    None => store.metadata.push((meta_key, value_bytes)),
+                }
+            }
             let postimage = match store.canonical_bytes() {
                 Ok(bytes) => bytes,
                 Err(_) => {
@@ -3240,9 +3406,12 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
 
         // 6. The Rust poststate delta: section 1 with the applied machines'
         //    complete poststates (touched-only forward delta over the base
-        //    snapshot — restore merges by position).
-        let mut records = Vec::with_capacity(applied.len());
-        for (pos, post) in &applied {
+        //    snapshot — restore merges by position). Miner records mirror the
+        //    batch-final native counter back into the derived hint so the drill
+        //    stops at a zero counter (native-wins; the mirror is never the
+        //    authority).
+        let mut records = Vec::with_capacity(recipe_applied.len() + miner_applied.len());
+        for (pos, post) in &recipe_applied {
             let Some(machine) = sim.machines.get(pos) else {
                 out_pod.status = PREP_STATUS_INTERNAL;
                 return PREP_STATUS_OK;
@@ -3259,6 +3428,30 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 output: post.output.map(|s| (s.item_id, s.count)),
                 miner_target_item: machine.miner_target_item,
                 miner_ore_remaining: machine.miner_ore_remaining,
+                miner_ore_purity: machine.miner_ore_purity,
+            });
+        }
+        for (miner_pos, deposit_pos, post) in &miner_applied {
+            let Some(machine) = sim.machines.get(miner_pos) else {
+                out_pod.status = PREP_STATUS_INTERNAL;
+                return PREP_STATUS_OK;
+            };
+            let final_remaining = deposit_overlay
+                .get(deposit_pos)
+                .copied()
+                .unwrap_or(post.deposit_remaining);
+            records.push(MachineRecord {
+                x: miner_pos.x,
+                y: miner_pos.y,
+                z: miner_pos.z,
+                machine_type: machine.machine_type as u32,
+                state: machine.state as u32,
+                progress: machine.progress,
+                recipe_id: machine.recipe_id,
+                input: machine.input.map(|s| (s.item_id, s.count)),
+                output: post.output.map(|s| (s.item_id, s.count)),
+                miner_target_item: machine.miner_target_item,
+                miner_ore_remaining: final_remaining,
                 miner_ore_purity: machine.miner_ore_purity,
             });
         }
@@ -3293,8 +3486,8 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 .enumerate()
                 .map(|(i, op)| OperationResult {
                     operation_id: i as u64,
-                    kind: OP_KIND_CYCLE_COMPLETE,
-                    status: dry_runs[i].1.status,
+                    kind: op.kind,
+                    status: op_status[i],
                     payload: vec![
                         op.x.to_le_bytes()[0],
                         op.x.to_le_bytes()[1],
@@ -3382,6 +3575,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         out_pod.prepared_hash = prepared_hash;
         out_pod.store_count = images.images.len() as u32;
         out_pod.write_count = writes.len() as u32;
+        out_pod.meta_write_count = meta_writes.len() as u32;
         if !out_pod.stores.is_null() {
             let dst = std::slice::from_raw_parts_mut(out_pod.stores, out_pod.stores_cap as usize);
             for (i, image) in images.images.iter().enumerate().take(dst.len()) {
@@ -3402,6 +3596,15 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             let dst = std::slice::from_raw_parts_mut(out_pod.writes, out_pod.writes_cap as usize);
             for (i, write) in writes.iter().enumerate().take(dst.len()) {
                 dst[i] = *write;
+            }
+        }
+        if !out_pod.meta_writes.is_null() {
+            let dst = std::slice::from_raw_parts_mut(
+                out_pod.meta_writes,
+                out_pod.meta_writes_cap as usize,
+            );
+            for (i, mw) in meta_writes.iter().enumerate().take(dst.len()) {
+                dst[i] = *mw;
             }
         }
         PREP_STATUS_OK
@@ -3742,6 +3945,9 @@ mod ffi_persistence_tests {
             stores_cap: 8,
             writes: writes_buf.as_mut_ptr(),
             writes_cap: 64,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
         };
         let st = unsafe {
             factory_batch_prepare_locked(
@@ -3858,6 +4064,9 @@ mod ffi_persistence_tests {
             stores_cap: 8,
             writes: writes_buf.as_mut_ptr(),
             writes_cap: 64,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
         };
         let st = unsafe {
             factory_batch_prepare_locked(

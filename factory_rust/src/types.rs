@@ -378,6 +378,24 @@ pub struct FactoryInvWritePod {
     pub count: u32,
 }
 
+/// One native node-metadata field write of the approved poststate (F07): set
+/// the nodemeta field `key` at (x, y, z) to the NUL-terminated `value`. Used
+/// for the deposit `ore_remaining` counter (reusable for F21 oil fields).
+/// `key`/`value` are NUL-terminated; `value_len` is the value byte length
+/// (excluding the NUL) so the applier never reads past the intended bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryMetaWritePod {
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+    pub _pad: i16,
+    pub key: [u8; 16],
+    pub value: [u8; 16],
+    pub value_len: u32,
+    pub _pad2: u32,
+}
+
 /// One touched native store of a prepared batch (readback verification):
 /// the store identity plus the domain-separated postimage hash (§4.4) to
 /// verify after apply + grouped durable save. Map block keys are 12 bytes
@@ -411,6 +429,12 @@ pub struct FactoryBatchPrepareOutPod {
     pub stores_cap: u32,
     pub writes: *mut FactoryInvWritePod,
     pub writes_cap: u32,
+    /// F07: native node-metadata writes of the approved poststate (the deposit
+    /// `ore_remaining` counter). Caller-owned `meta_writes` buffer of
+    /// `meta_writes_cap` entries; Rust fills at most the capacity.
+    pub meta_writes: *mut FactoryMetaWritePod,
+    pub meta_write_count: u32,
+    pub meta_writes_cap: u32,
 }
 
 /// The recovery result (F08 §6.1): scalars only — the Loaded path is applied
@@ -488,9 +512,11 @@ mod persistence_pod_layout_tests {
         assert_eq!(std::mem::align_of::<FactoryBatchOpPod>(), 4);
         assert_eq!(std::mem::size_of::<FactoryInvWritePod>(), 36);
         assert_eq!(std::mem::align_of::<FactoryInvWritePod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryMetaWritePod>(), 48);
+        assert_eq!(std::mem::align_of::<FactoryMetaWritePod>(), 4);
         assert_eq!(std::mem::size_of::<FactoryStoreRefPod>(), 64);
         assert_eq!(std::mem::align_of::<FactoryStoreRefPod>(), 4);
-        assert_eq!(std::mem::size_of::<FactoryBatchPrepareOutPod>(), 88);
+        assert_eq!(std::mem::size_of::<FactoryBatchPrepareOutPod>(), 104);
         assert_eq!(std::mem::align_of::<FactoryBatchPrepareOutPod>(), 8);
     }
 

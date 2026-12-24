@@ -1296,9 +1296,10 @@ static_assert(sizeof(FactoryRawMapBlockPod) == 48,
 		"ABI: FactoryRawMapBlockPod");
 static_assert(sizeof(FactoryRawPlayerPod) == 16, "ABI: FactoryRawPlayerPod");
 static_assert(sizeof(FactoryBatchOpPod) == 12, "ABI: FactoryBatchOpPod");
-static_assert(sizeof(FactoryInvWritePod) == 36, "ABI: FactoryInvWritePod");
-static_assert(sizeof(FactoryStoreRefPod) == 64, "ABI: FactoryStoreRefPod");
-static_assert(sizeof(FactoryBatchPrepareOutPod) == 88,
+	static_assert(sizeof(FactoryInvWritePod) == 36, "ABI: FactoryInvWritePod");
+	static_assert(sizeof(FactoryMetaWritePod) == 48, "ABI: FactoryMetaWritePod");
+	static_assert(sizeof(FactoryStoreRefPod) == 64, "ABI: FactoryStoreRefPod");
+	static_assert(sizeof(FactoryBatchPrepareOutPod) == 104,
 		"ABI: FactoryBatchPrepareOutPod");
 static_assert(sizeof(FactoryRecoverOutPod) == 88, "ABI: FactoryRecoverOutPod");
 static_assert(sizeof(FactoryPersistenceStatusPod) == 40,

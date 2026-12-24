@@ -10,7 +10,10 @@ use super::delta::{DeltaType, SimDelta};
 use super::machine::{
     fuel_heat, stack_limit, ItemStack, MachineState, MachineType, BOIL_FUEL_HEAT, MINER_CYCLE_TICKS,
 };
-use super::{BlockPos, FactorySim};
+use super::persistence::operation_results::{
+    OP_STATUS_APPLIED, OP_STATUS_INVALID, OP_STATUS_REFUSED_NO_INPUT, OP_STATUS_REFUSED_OUTPUT_FULL,
+};
+use super::{BlockPos, FactorySim, NativeDepositState};
 
 // Full-registry ids (phase 6 — content/items.rs)
 const ITEM_IRON_ORE: u16 = 10;
@@ -427,6 +430,128 @@ fn miner_depletes_deposit_and_stops() {
     // set_miner_target refuse les machines qui ne sont pas des miners.
     sim.add_machine(bp(5, 0, 0), MachineType::Furnace);
     assert!(!sim.set_miner_target(bp(5, 0, 0), ITEM_IRON_ORE, 10, 50));
+}
+
+// === F07: drill extraction rule — the native deposit counter is the single
+// authority; the rule decrements it by the yield with a full-output reservation
+// and refuses fail-closed on any non-Initialized native state. ===
+
+fn iron_deposit_native(remaining: &str) -> NativeDepositState {
+    NativeDepositState {
+        ore_type: Some("factuanti:ore_iron".to_string()),
+        ore_purity: Some("50".to_string()),
+        ore_max: Some("1000".to_string()),
+        ore_remaining: Some(remaining.to_string()),
+    }
+}
+
+fn miner_with_target() -> (FactorySim, BlockPos) {
+    let mut sim = sim_with_threads();
+    let p = BlockPos { x: 0, y: 0, z: 0 };
+    sim.add_machine(p, MachineType::Miner);
+    power_machine(&mut sim, p);
+    assert!(sim.set_miner_target(p, ITEM_IRON_ORE, 100, 50));
+    (sim, p)
+}
+
+#[test]
+fn miner_extract_decrements_native_counter_and_produces() {
+    let (sim, p) = miner_with_target();
+    let run = sim.dry_run_miner_extract(p, "factuanti:ore_iron", &iron_deposit_native("100"));
+    assert_eq!(run.status, OP_STATUS_APPLIED);
+    let post = run
+        .poststate
+        .expect("applied extraction carries a poststate");
+    assert_eq!(
+        post.deposit_remaining, 99,
+        "the native counter decrements by the yield"
+    );
+    assert!(!post.deposit_exhausted);
+    assert_eq!(post.deposit_ore_type, "factuanti:ore_iron");
+    // Exactly one raw item of the target is reserved in the output.
+    assert!(
+        post.output
+            .iter()
+            .any(|s| s.item_id == ITEM_IRON_ORE && s.count == 1),
+        "the drill output gains exactly the yield"
+    );
+}
+
+#[test]
+fn miner_extract_sequential_extractions_conserve() {
+    // Conservation across sequential extractions (what the batch folds for two
+    // miners on one deposit against a shared poststate): taken + remaining ==
+    // max, the counter is never spent twice.
+    let (sim, p) = miner_with_target();
+    let mut native = iron_deposit_native("100");
+    let r1 = sim.dry_run_miner_extract(p, "factuanti:ore_iron", &native);
+    assert_eq!(r1.status, OP_STATUS_APPLIED);
+    native.ore_remaining = Some(r1.poststate.as_ref().unwrap().deposit_remaining.to_string());
+    let r2 = sim.dry_run_miner_extract(p, "factuanti:ore_iron", &native);
+    assert_eq!(r2.status, OP_STATUS_APPLIED);
+    let remaining = r2.poststate.as_ref().unwrap().deposit_remaining;
+    assert_eq!(
+        2u32 + remaining,
+        100,
+        "two extractions plus the remainder equal the max"
+    );
+}
+
+#[test]
+fn miner_extract_refuses_uninitialized_and_corrupt_fail_closed() {
+    let (sim, p) = miner_with_target();
+    // Uninitialized (every field absent): refused, never fabricated or clamped.
+    let run = sim.dry_run_miner_extract(p, "factuanti:ore_iron", &NativeDepositState::default());
+    assert_eq!(run.status, OP_STATUS_INVALID);
+    assert!(run.poststate.is_none());
+    // Corrupt (a partial metadata set): refused fail-closed.
+    let corrupt = NativeDepositState {
+        ore_type: Some("factuanti:ore_iron".to_string()),
+        ore_purity: Some("50".to_string()),
+        ore_max: Some("1000".to_string()),
+        ore_remaining: None,
+    };
+    let run = sim.dry_run_miner_extract(p, "factuanti:ore_iron", &corrupt);
+    assert_eq!(run.status, OP_STATUS_INVALID);
+    assert!(run.poststate.is_none());
+}
+
+#[test]
+fn miner_extract_exhausted_and_no_target_refuse() {
+    let (sim, p) = miner_with_target();
+    // Initialized zero: exhausted, refused without mutation.
+    let run = sim.dry_run_miner_extract(p, "factuanti:ore_iron", &iron_deposit_native("0"));
+    assert_eq!(run.status, OP_STATUS_REFUSED_NO_INPUT);
+    assert!(run.poststate.is_none());
+    // No deposit target: the drill is stopped.
+    let mut sim2 = sim_with_threads();
+    let q = BlockPos { x: 7, y: 0, z: 0 };
+    sim2.add_machine(q, MachineType::Miner);
+    power_machine(&mut sim2, q);
+    // miner_target_item stays 0 (never set) -> refused NoInput.
+    let run = sim2.dry_run_miner_extract(q, "factuanti:ore_iron", &iron_deposit_native("100"));
+    assert_eq!(run.status, OP_STATUS_REFUSED_NO_INPUT);
+}
+
+#[test]
+fn miner_extract_output_full_holds_the_deposit() {
+    let (mut sim, p) = miner_with_target();
+    // Fill every output slot to the registry limit: the next extraction must
+    // hold the deposit (OutputFull), neither decrementing nor truncating.
+    let machine = sim.machines.get_mut(&p).unwrap();
+    let limit = stack_limit(ITEM_IRON_ORE);
+    for slot in machine.output.iter_mut() {
+        *slot = ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: limit as u16,
+        };
+    }
+    let run = sim.dry_run_miner_extract(p, "factuanti:ore_iron", &iron_deposit_native("100"));
+    assert_eq!(run.status, OP_STATUS_REFUSED_OUTPUT_FULL);
+    assert!(
+        run.poststate.is_none(),
+        "a full output holds the deposit untouched"
+    );
 }
 
 #[test]

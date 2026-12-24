@@ -1505,6 +1505,147 @@ impl FactorySim {
         }
     }
 
+    /// F07: dry-run one drill extraction against the NATIVE deposit state
+    /// (the finite-counter storage of record). Pure rule: it mutates neither
+    /// the native stores nor the simulation — the drained batch applies the
+    /// returned poststate under `SimWriteTransaction` and commits only the
+    /// actual durable result.
+    ///
+    /// `deposit_ore_name` is the canonical base ore node below the drill (the
+    /// caller resolves it from the native `ore_type` metadata). `native`
+    /// carries the four deposit metadata fields (each `None` = absent),
+    /// classified through the single `deposit_amount_from_metadata` authority.
+    ///
+    /// Scope (WP4 conservation core): an `Initialized` deposit is decremented
+    /// by `DRILL_YIELD_UNITS` with a count-aware full-output reservation; an
+    /// `Uninitialized` or `Invalid` native state is refused fail-closed (no
+    /// fabrication, no clamp). The first-use atomic initialization, the
+    /// node→stone transition and the explicit clear-all are documented
+    /// fast-follows (guide 11a F07; the node transition needs an engine
+    /// content id Rust does not own).
+    ///
+    /// Conservation: a successful extraction decrements the native counter by
+    /// exactly the yield and produces exactly the yield raw items. The batch
+    /// processes two miners on one deposit sequentially against a shared
+    /// poststate, so the counter is never spent twice.
+    pub fn dry_run_miner_extract(
+        &self,
+        miner_pos: BlockPos,
+        deposit_ore_name: &str,
+        native: &NativeDepositState,
+    ) -> MinerExtractDryRun {
+        use crate::content::ores::{
+            deposit_amount_from_metadata, parse_ore_identity, DepositAmount, DRILL_YIELD_UNITS,
+        };
+        use crate::sim::persistence::operation_results::{
+            OP_STATUS_APPLIED, OP_STATUS_INVALID, OP_STATUS_REFUSED_NO_INPUT,
+            OP_STATUS_REFUSED_OUTPUT_FULL,
+        };
+
+        let refuse = |status| MinerExtractDryRun {
+            status,
+            poststate: None,
+        };
+
+        // The machine must exist, be a drill, and have a deposit target.
+        let Some(machine) = self.machines.get(&miner_pos) else {
+            return refuse(OP_STATUS_INVALID);
+        };
+        if machine.machine_type != MachineType::Miner {
+            return refuse(OP_STATUS_INVALID);
+        }
+        if machine.miner_target_item == 0 {
+            // No deposit target: the drill is stopped, nothing is extracted.
+            return refuse(OP_STATUS_REFUSED_NO_INPUT);
+        }
+
+        // The deposit node must resolve to a known identity (fail closed).
+        let Some(identity) = parse_ore_identity(deposit_ore_name) else {
+            return refuse(OP_STATUS_INVALID);
+        };
+
+        // Classify the native counter state through the single authority.
+        let amount = deposit_amount_from_metadata(
+            native.ore_type.as_deref(),
+            native.ore_purity.as_deref(),
+            native.ore_max.as_deref(),
+            native.ore_remaining.as_deref(),
+        );
+        let (purity, max, remaining) = match amount {
+            DepositAmount::Initialized {
+                purity,
+                max,
+                remaining,
+            } => {
+                if remaining == 0 {
+                    // Initialized zero: exhausted, refuse without mutation.
+                    return refuse(OP_STATUS_REFUSED_NO_INPUT);
+                }
+                (purity, max, remaining)
+            }
+            // First-use initialization is a fast-follow; an uninitialized or
+            // corrupt deposit is refused fail-closed (never fabricated).
+            DepositAmount::Uninitialized | DepositAmount::Invalid => {
+                return refuse(OP_STATUS_INVALID)
+            }
+        };
+
+        // Reserve the output room for the yield BEFORE any decrement (the
+        // conservation pitfall: a full output must neither destroy the deposit
+        // nor truncate). Count-aware, distinct slots, registry stack limits.
+        let yield_units = DRILL_YIELD_UNITS;
+        let limit = stack_limit(machine.miner_target_item);
+        if limit == 0 {
+            // Unknown target item: fail closed on a content bug.
+            return refuse(OP_STATUS_INVALID);
+        }
+        if (remaining as u64) < u64::from(yield_units) {
+            // The counter cannot cover the yield: refuse without mutating.
+            return refuse(OP_STATUS_REFUSED_NO_INPUT);
+        }
+        let mut post_output = machine.output;
+        let mut placed = false;
+        for stack in post_output.iter_mut() {
+            if stack.item_id == machine.miner_target_item
+                && (stack.count as u64) + u64::from(yield_units) <= u64::from(limit)
+            {
+                stack.count = stack.count.saturating_add(yield_units as u16);
+                placed = true;
+                break;
+            }
+        }
+        if !placed && u64::from(yield_units) <= u64::from(limit) {
+            if let Some(slot) = post_output.iter().position(|s| s.is_empty()) {
+                post_output[slot] = ItemStack {
+                    item_id: machine.miner_target_item,
+                    count: yield_units as u16,
+                };
+                placed = true;
+            }
+        }
+        if !placed {
+            // Output full: hold the deposit (no decrement), exactly F04's
+            // OutputFull treatment.
+            return refuse(OP_STATUS_REFUSED_OUTPUT_FULL);
+        }
+
+        let new_remaining = remaining - yield_units;
+        let output_slots =
+            std::array::from_fn(|i| (i as u32, post_output[i].item_id, post_output[i].count));
+        MinerExtractDryRun {
+            status: OP_STATUS_APPLIED,
+            poststate: Some(MinerExtractPoststate {
+                output: post_output,
+                output_slots,
+                deposit_remaining: new_remaining,
+                deposit_exhausted: new_remaining == 0,
+                deposit_ore_type: identity.canonical_base_node.to_string(),
+                deposit_purity: purity,
+                deposit_max: max,
+            }),
+        }
+    }
+
     /// Rebuild the chunk indexes from the live maps (restore may insert
     /// entries the incremental index paths never saw; duplicates would
     /// corrupt tick iteration).
@@ -1836,6 +1977,52 @@ pub struct CyclePoststate {
 pub struct CycleDryRun {
     pub status: u32,
     pub poststate: Option<CyclePoststate>,
+}
+
+/// The native finite-counter state of one deposit, captured from its node
+/// metadata (F07). Each field is `None` when the metadata key is absent. The
+/// extraction rule classifies it through the single
+/// `deposit_amount_from_metadata` authority — native metadata is the storage
+/// of record, Rust owns the rules and only derived views.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeDepositState {
+    pub ore_type: Option<String>,
+    pub ore_purity: Option<String>,
+    pub ore_max: Option<String>,
+    pub ore_remaining: Option<String>,
+}
+
+/// The validated poststate of one drill extraction (F07 §4.6 operation
+/// result payload). `output_slots` carries the full poststate slot values for
+/// the native apply plan; the deposit fields carry the native counter
+/// poststate for the metadata write. The batch applies this under
+/// `SimWriteTransaction` and commits only the actual durable result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinerExtractPoststate {
+    /// The drill output inventory after adding the yield.
+    pub output: [ItemStack; 4],
+    pub output_slots: [(u32, u16, u16); 4],
+    /// The native `ore_remaining` after the extraction.
+    pub deposit_remaining: u32,
+    /// True when the counter reaches zero (exhausted). The node→stone
+    /// transition and the explicit clear-all are fast-follows; the drill
+    /// stops at a zero counter regardless (the batch mirrors the new
+    /// remaining back into the machine's derived hint).
+    pub deposit_exhausted: bool,
+    /// The canonical base ore node (the metadata `ore_type` value).
+    pub deposit_ore_type: String,
+    /// The deposit purity (informational; re-written with the counter).
+    pub deposit_purity: u8,
+    /// The deposit capacity (informational; re-written with the counter).
+    pub deposit_max: u32,
+}
+
+/// The result of one miner-extraction dry run: the status (`OP_STATUS_*`)
+/// plus the poststate when applied.
+#[derive(Debug, Clone)]
+pub struct MinerExtractDryRun {
+    pub status: u32,
+    pub poststate: Option<MinerExtractPoststate>,
 }
 
 /// What a restore applied (bounded counters; the adapter logs them).

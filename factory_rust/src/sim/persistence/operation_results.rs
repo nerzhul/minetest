@@ -33,6 +33,10 @@ pub const OPERATION_RESULTS_VERSION: u32 = 1;
 /// external compatibility requirements (roadmap §6.7).
 pub const OP_KIND_CYCLE_COMPLETE: u32 = 1;
 pub const OP_KIND_MANUAL_DIG: u32 = 2;
+/// F07: a drill extraction from the native deposit counter. The prepared
+/// record carries the drill's output poststate plus the deposit `ore_remaining`
+/// metadata write (and the deposit block preimage hash for CAS).
+pub const OP_KIND_MINER_EXTRACT: u32 = 3;
 
 /// Result statuses (§4.6/§6.1): the applied outcome or an expected
 /// refusal/held outcome. These are computed poststate results, never native
