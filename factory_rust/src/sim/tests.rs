@@ -1200,8 +1200,8 @@ fn belt_add_and_remove() {
 #[test]
 fn belt_item_progresses_and_arrives() {
     let mut sim = sim_with_threads();
-    // Belt simple vers le vide (la cible n'est ni un belt ni une machine
-    // → delta InventoryPut "chest" générique, l'item quitte le belt).
+    // Belt vers le vide (la cible n'est ni un belt ni une machine → chemin
+    // "chest" : un intent de transfert typé est émis vers (1,0,0)).
     sim.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
     sim.belt_push_item(
         bp(0, 0, 0),
@@ -1217,23 +1217,35 @@ fn belt_item_progresses_and_arrives() {
         sim.tick_blocking();
     }
 
-    // L'item est arrivé : le belt est vide, un delta InventoryPut a été
-    // émis vers la cible (1, 0, 0).
-    assert_eq!(sim.belt_item_total(), 0);
+    // F04 step 11: the arrived item STAYS on the belt (progress 255) until
+    // its transfer is approved by the drained batch — full backpressure
+    // leaves the ENTIRE leftover at source, never a loss.
+    assert_eq!(sim.belt_item_total(), 1, "l'item attendu reste sur le belt");
 
     let mut buffer = vec![SimDelta::dummy(); 64];
     let deltas: Vec<SimDelta> = {
         let n = sim.poll_deltas(&mut buffer);
         buffer[..n].to_vec()
     };
-    let chest_deltas: Vec<&SimDelta> = deltas
+    let intents: Vec<&SimDelta> = deltas
         .iter()
-        .filter(|d| d.delta_type == DeltaType::InventoryPut && d.pos == bp(1, 0, 0))
+        .filter(|d| {
+            if d.delta_type != DeltaType::TransferIntent {
+                return false;
+            }
+            let t = unsafe { d.payload.transfer };
+            t.to_x == 1 && t.to_y == 0 && t.to_z == 0
+        })
         .collect();
     assert!(
-        !chest_deltas.is_empty(),
-        "l'item arrivé doit émettre un InventoryPut vers la cible"
+        !intents.is_empty(),
+        "l'item arrivé doit émettre un TransferIntent vers la cible"
     );
+    let t = unsafe { intents[0].payload.transfer };
+    assert_eq!(t.item_id, ITEM_IRON_ORE);
+    assert_eq!(t.count, 1);
+    assert_eq!(t.from_x, 0); // la source est le belt
+    assert_eq!(t.to_slot, -1); // premier slot disponible côté destination
 }
 
 #[test]
@@ -1301,7 +1313,7 @@ fn belt_to_belt_transfer() {
 }
 
 #[test]
-fn belt_to_machine_inserts_rust_state() {
+fn belt_to_machine_emits_transfer_intent() {
     let mut sim = sim_with_threads();
     // Belt (East) → furnace en (1,0,0)
     sim.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
@@ -1320,16 +1332,39 @@ fn belt_to_machine_inserts_rust_state() {
         sim.tick_blocking();
     }
 
-    // L'item doit être dans l'inventaire d'entrée de la furnace (état Rust)
+    // F04 step 11: the belt→machine move is NATIVE-crossing — the worker
+    // emits a typed TransferIntent (the drained batch owns the native input
+    // list write + the machine mirror reconciliation). The synchronous tick
+    // never mutates the machine mirror, and the item stays on the belt until
+    // the batch approves (full backpressure, never a loss).
     let machine = sim.machines.get(&bp(1, 0, 0)).unwrap();
     assert!(
-        machine
-            .input
-            .iter()
-            .any(|s| s.item_id == ITEM_IRON_ORE && s.count == 3),
-        "l'item du belt doit être inséré dans la machine (état Rust), input={:?}",
-        machine.input
+        machine.input.iter().all(|s| s.is_empty()),
+        "le batch possessif écrit la liste native, pas le tick synchrone"
     );
+    assert_eq!(sim.belt_item_total(), 1, "l'item reste à la source");
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let n = sim.poll_deltas(&mut buffer);
+    let intents: Vec<&SimDelta> = buffer[..n]
+        .iter()
+        .filter(|d| {
+            if d.delta_type != DeltaType::TransferIntent {
+                return false;
+            }
+            let t = unsafe { d.payload.transfer };
+            t.to_x == 1 && t.to_y == 0 && t.to_z == 0
+        })
+        .collect();
+    assert!(
+        !intents.is_empty(),
+        "l'arrivée sur une machine doit émettre un TransferIntent"
+    );
+    let t = unsafe { intents[0].payload.transfer };
+    assert_eq!(t.item_id, ITEM_IRON_ORE);
+    assert_eq!(t.count, 3);
+    assert_eq!(t.to_list, 0, "la destination est la liste d'entrée");
+    assert_eq!(t.to_slot, -1, "premier slot disponible");
 }
 
 #[test]
@@ -1342,8 +1377,7 @@ fn machine_ejects_output_to_adjacent_belt() {
     sim.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
 
     // The drill is hint-only since F07 (extraction runs through the drained
-    // batch, not the sync tick), so seed its output directly and verify the
-    // ejection moves the raw item to the adjacent belt.
+    // batch, not the sync tick), so seed its output directly.
     sim.debug_set_output_slot(
         bp(0, 0, 0),
         0,
@@ -1356,15 +1390,40 @@ fn machine_ejects_output_to_adjacent_belt() {
         sim.tick_blocking();
     }
 
-    // The ore is on the belt (or in transit)
-    assert!(
-        sim.belt_item_total() >= 1,
-        "la sortie du miner doit être éjectée vers le belt voisin"
-    );
-    // Et la sortie du miner est vidée (éjection)
+    // F04 step 11: the ejection is a typed TransferIntent hint — the drained
+    // batch owns the native source decrement, the belt insertion (batch Rust
+    // delta) and the machine mirror reconciliation. The synchronous tick
+    // mutates NOTHING: the item stays in the machine output (full
+    // backpressure until approval), and the belt stays empty.
     let miner = sim.machines.get(&bp(0, 0, 0)).unwrap();
     let total_output: u16 = miner.output.iter().map(|s| s.count).sum();
-    assert_eq!(total_output, 0, "le miner a éjecté sa sortie sur le belt");
+    assert_eq!(
+        total_output, 1,
+        "la sortie du miner reste à la source tant que le batch ne l'approuve pas"
+    );
+    assert_eq!(
+        sim.belt_item_total(),
+        0,
+        "le belt ne reçoit l'item qu'après l'approbation du batch"
+    );
+
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let n = sim.poll_deltas(&mut buffer);
+    let intents: Vec<&SimDelta> = buffer[..n]
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::TransferIntent)
+        .collect();
+    assert!(
+        !intents.is_empty(),
+        "l'éjection doit émettre un TransferIntent vers le belt voisin"
+    );
+    let t = unsafe { intents[0].payload.transfer };
+    assert_eq!(t.from_x, 0, "la source est le miner");
+    assert_eq!(t.to_x, 1, "la destination est le belt voisin");
+    assert_eq!(t.from_list, 1, "la source est la liste de sortie");
+    assert_eq!(t.from_slot, 0, "slot de sortie exact");
+    assert_eq!(t.item_id, ITEM_IRON_ORE);
+    assert_eq!(t.count, 1);
 }
 
 #[test]
@@ -1417,12 +1476,16 @@ fn backpressure_item_not_lost_when_target_full() {
 
 #[test]
 fn chain_belt_furnace_belt_chest() {
-    // Critère de sortie phase 3 : une ligne
+    // Critère de sortie phase 3, adapté à F04 step 11 : une ligne
     //   belts → furnace → belts → chest
-    // transfère des items automatiquement. Le forage (tête de chaîne) est
-    // hint-only depuis F07 — son extraction passe par le batch drainé (couvert
-    // par les tests FFI) — donc la chaîne est alimentée en seedant du minerai
-    // sur le premier belt.
+    // transfère des items automatiquement. Les traversées belt→belt (Rust
+    // seules) restent pilotées par le tick ; aux frontieres natives
+    // (belt→machine, belt→chest) le worker n'émet plus qu'un TransferIntent
+    // typé — le batch drainé possède l'écriture native et la réconciliation
+    // des miroirs (couvert par les tests FFI du batch). En monde synchrone
+    // (sans batch) la chaîne s'arrête donc à la frontière furnace : les items
+    // Y RESTENT (backpressure complète, jamais de perte) et un intent vers la
+    // furnace est émis.
     let mut sim = sim_with_threads();
 
     // Belts (1..3, 0, 0) direction East → furnace en (4,0,0)
@@ -1437,7 +1500,7 @@ fn chain_belt_furnace_belt_chest() {
     for x in 5..7 {
         sim.add_belt(bp(x, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
     }
-    // (7,0,0) : pas dans la simulation → "chest" (delta InventoryPut générique)
+    // (7,0,0) : pas dans la simulation → "chest" (intent typé au batch)
 
     // Seed de quelques minerai sur le premier belt (la source de la chaîne).
     for _ in 0..3 {
@@ -1452,46 +1515,62 @@ fn chain_belt_furnace_belt_chest() {
     }
 
     let mut buffer = vec![SimDelta::dummy(); 512];
-    let mut chest_puts: Vec<SimDelta> = Vec::new();
+    let mut furnace_intents: Vec<u16> = Vec::new();
+    let mut chest_intents: Vec<u16> = Vec::new();
 
-    // 400 ticks suffisent : 3 belts (~96) + fonte (60) + 2 belts (~64).
+    // 400 ticks : les 3 belts d'amont (~96) suffisent à amener les items à
+    // la frontière furnace ; au-delà, les items attendent leur approbation.
     for _ in 0..400 {
         sim.tick_blocking();
         let n = sim.poll_deltas(&mut buffer);
         for d in buffer[..n].iter() {
-            if d.delta_type == DeltaType::InventoryPut && d.pos == bp(7, 0, 0) {
-                chest_puts.push(*d);
+            if d.delta_type != DeltaType::TransferIntent {
+                continue;
+            }
+            let t = unsafe { d.payload.transfer };
+            let to = bp(t.to_x, t.to_y, t.to_z);
+            if to == bp(4, 0, 0) {
+                furnace_intents.push(t.item_id);
+            } else if to == bp(7, 0, 0) {
+                chest_intents.push(t.item_id);
             }
         }
     }
 
+    // La frontière furnace a bien émis des intents (le minerai y est arrivé).
     assert!(
-        !chest_puts.is_empty(),
-        "le chest doit recevoir des items via la chaîne complète"
+        !furnace_intents.is_empty(),
+        "la frontière belt→furnace doit émettre un TransferIntent"
     );
-    // Les items reçus doivent être des lingots, produits par la furnace à
-    // partir du minerai seedé sur le belt.
-    for d in &chest_puts {
-        let payload = unsafe { d.payload.inventory };
-        assert_eq!(
-            payload.item_id, ITEM_IRON_INGOT,
-            "le chest reçoit des lingots"
-        );
-        assert_eq!(payload.inventory_type, 1, "liste output du chest");
-    }
-
-    // La furnace a consommé du minerai et produit des lingots : sa sortie
-    // Rust a été éjectée vers les belts (donc vide ou partiellement vidée).
-    let furnace = sim.machines.get(&bp(4, 0, 0)).unwrap();
-    let ingots_in_output: u16 = furnace
-        .output
-        .iter()
-        .filter(|s| s.item_id == ITEM_IRON_INGOT)
-        .map(|s| s.count)
-        .sum();
     assert!(
-        ingots_in_output <= 4,
-        "la sortie de la furnace est éjectée vers les belts (backpressure locale)"
+        furnace_intents.iter().all(|&id| id == ITEM_IRON_ORE),
+        "seul le minerai seedé arrive à la frontière furnace"
+    );
+    // Le chest (aval de la furnace) ne reçoit RIEN en monde synchrone : la
+    // furnace n'a jamais reçu d'entrée (le batch possède l'écriture native),
+    // donc aucun cycle, aucune sortie, aucun éjection.
+    assert!(
+        chest_intents.is_empty(),
+        "le chest ne doit rien recevoir sans batch approuvant la frontière"
+    );
+
+    // CONSERVATION : les 3 items du seed existent toujours (sur les belts
+    // amont ou en attente à la frontière) — jamais perdus, jamais dupliqués.
+    assert_eq!(
+        sim.belt_item_total(),
+        3,
+        "les 3 items du seed doivent tous exister (backpressure, pas de perte)"
+    );
+    // La furnace n'a pas d'entrée ni de sortie (le tick synchrone ne mute
+    // jamais son miroir — le batch le réconcilie de la vérité native).
+    let furnace = sim.machines.get(&bp(4, 0, 0)).unwrap();
+    assert!(
+        furnace.input.iter().all(|s| s.is_empty()),
+        "l'entrée de la furnace n'est écrite que par le batch"
+    );
+    assert!(
+        furnace.output.iter().all(|s| s.is_empty()),
+        "la sortie de la furnace reste vide sans cycle"
     );
 }
 
@@ -2062,20 +2141,47 @@ fn collect_puts(sim: &mut FactorySim, buffer: &mut [SimDelta], target: BlockPos)
     let n = sim.poll_deltas(buffer);
     buffer[..n]
         .iter()
-        .filter(|d| d.delta_type == DeltaType::InventoryPut && d.pos == target)
-        .map(|d| unsafe { d.payload.inventory }.item_id)
+        .filter_map(|d| {
+            // F04 step 11: native-crossing transfers ride typed
+            // TransferIntent hints — the delta `pos` is the SOURCE endpoint,
+            // the payload carries the destination.
+            if d.delta_type != DeltaType::TransferIntent {
+                return None;
+            }
+            let t = unsafe { d.payload.transfer };
+            let to = BlockPos {
+                x: t.to_x,
+                y: t.to_y,
+                z: t.to_z,
+            };
+            if to != target {
+                return None;
+            }
+            Some(t.item_id)
+        })
         .collect()
 }
 
 /// Poll TOUTE la queue une seule fois et retourne les (position, item_id)
-/// des deltas InventoryPut — pour filtrer plusieurs cibles sans vider la
-/// queue entre les filtres.
+/// des transferts typés — pour filtrer plusieurs cibles sans vider la
+/// queue entre les filtres. (F04 step 11: la position est la DESTINATION
+/// portée par le payload de l'intent.)
 fn poll_all_puts(sim: &mut FactorySim, buffer: &mut [SimDelta]) -> Vec<(BlockPos, u16)> {
     let n = sim.poll_deltas(buffer);
     buffer[..n]
         .iter()
-        .filter(|d| d.delta_type == DeltaType::InventoryPut)
-        .map(|d| (d.pos, unsafe { d.payload.inventory }.item_id))
+        .filter(|d| d.delta_type == DeltaType::TransferIntent)
+        .map(|d| {
+            let t = unsafe { d.payload.transfer };
+            (
+                BlockPos {
+                    x: t.to_x,
+                    y: t.to_y,
+                    z: t.to_z,
+                },
+                t.item_id,
+            )
+        })
         .collect()
 }
 
@@ -2107,8 +2213,11 @@ fn sorter_allowlist_filters_items() {
     let mut buffer = vec![SimDelta::dummy(); 64];
     sim.tick_blocking();
 
-    // Le minerai part vers la sortie avant (Nord → 0,0,-1, cible vide →
-    // delta InventoryPut "chest") ; la plaque reste au buffer.
+    // Le minerai passe le AllowList : sa sortie vers la cible vide (Nord →
+    // 0,0,-1, chemin "chest") émet un TransferIntent typé (F04 step 11).
+    // La plaque reste au buffer. F04 step 11 : l'item transféré vers une
+    // cible native REPART au buffer du nœud (backpressure) tant que le batch
+    // drainé ne l'a pas approuvé — il n'en quitte jamais le buffer avant.
     let puts = collect_puts(&mut sim, &mut buffer, bp(0, 0, -1));
     assert_eq!(
         puts,
@@ -2117,10 +2226,18 @@ fn sorter_allowlist_filters_items() {
     );
 
     let node = sim.get_logistics(pos).unwrap();
-    assert_eq!(node.buffer.len(), 1);
+    assert_eq!(
+        node.buffer.len(),
+        2,
+        "le minerai repart au buffer en attente"
+    );
     assert_eq!(
         node.buffer[0].item_id, ITEM_IRON_PLATE,
         "la plaque est bloquée au buffer"
+    );
+    assert_eq!(
+        node.buffer[1].item_id, ITEM_IRON_ORE,
+        "le minerai attend son approbation au buffer"
     );
 }
 
@@ -2216,10 +2333,24 @@ fn merger_merges_two_belts_without_loss() {
     }
 
     got.sort();
+    // F04 step 11 : les deux items ont atteint la frontière chest — un
+    // TransferIntent chacun. L'itemAttend à la source tant que le batch
+    // n'approuve pas, donc la frontière réémet l'intent à chaque tick : la
+    // liste collectée peut se répéter (sémantique d'ensemble, pas de count).
+    assert!(
+        got.contains(&ITEM_IRON_ORE),
+        "le minerai des deux belts fusionnés passe vers la sortie"
+    );
+    assert!(
+        got.contains(&ITEM_IRON_PLATE),
+        "la plaque des deux belts fusionnés passe vers la sortie"
+    );
+    // CONSERVATION : les deux items du seed existent toujours (sur le belt
+    // de sortie, en attente à la frontière chest) — jamais perdus.
     assert_eq!(
-        got,
-        vec![ITEM_IRON_ORE, ITEM_IRON_PLATE],
-        "les deux belts fusionnés passent sans perte vers la sortie"
+        sim.belt_item_total(),
+        2,
+        "les deux items fusionnés doivent tous exister (backpressure, pas de perte)"
     );
 }
 
@@ -2367,11 +2498,16 @@ fn logistics_backpressure_chain() {
 
 #[test]
 fn chain_belt_sorter_two_belts_two_furnaces() {
-    // Critère de sortie phase 5b : une chaîne
+    // Critère de sortie phase 5b, adapté à F04 step 11 : une chaîne
     //   belt → trieur → 2 belts → 2 fours différents.
-    // Le forage (source) est hint-only depuis F07 — son extraction passant par
-    // le batch drainé — donc la chaîne est alimentée en seedant minerai et
-    // plaque directement sur le belt d'entrée.
+    // Le forage (source) est hint-only depuis F07 ; les traversées Rust
+    // seules (belt→belt, trieur→belts) restent pilotées par le tick, mais
+    // aux frontieres natives (belt→machine) le worker n'émet plus qu'un
+    // TransferIntent typé — le batch drainé possède l'écriture native et la
+    // réconciliation des miroirs (couvert par les tests FFI du batch). En
+    // monde synchrone la chaîne s'arrête aux deux frontieres fours : les
+    // items Y RESTENT (backpressure complète, jamais de perte) et un intent
+    // par four est émis.
     let mut sim = sim_with_threads();
 
     // Belts d'entrée : (-2,0,0) Est → (-1,0,0) Est → trieur (0,0,0)
@@ -2418,56 +2554,64 @@ fn chain_belt_sorter_two_belts_two_furnaces() {
     sim.add_belt(bp(0, 0, 1), BeltDirection::South, BELT_MK1_SPEED);
     sim.add_machine(bp(0, 0, 2), MachineType::Furnace);
     power_machine(&mut sim, bp(0, 0, 2));
-    // Pas de recette compatible plaque → la plaque attend en entrée
+    // Pas de recette compatible plaque → la plaque attendrait en entrée
 
-    // 250 ticks : minerai (~60) + traversées (~96) + cycle furnace (~60)
+    let mut buffer = vec![SimDelta::dummy(); 512];
+    let mut f1_intents: Vec<u16> = Vec::new();
+    let mut f2_intents: Vec<u16> = Vec::new();
+
+    // 250 ticks : traversées amont (~96) + tri + traversées de branche.
     for _ in 0..250 {
         sim.tick_blocking();
+        let n = sim.poll_deltas(&mut buffer);
+        for d in buffer[..n].iter() {
+            if d.delta_type != DeltaType::TransferIntent {
+                continue;
+            }
+            let t = unsafe { d.payload.transfer };
+            let to = bp(t.to_x, t.to_y, t.to_z);
+            if to == bp(2, 0, 0) {
+                f1_intents.push(t.item_id);
+            } else if to == bp(0, 0, 2) {
+                f2_intents.push(t.item_id);
+            }
+        }
     }
 
-    // Furnace 1 : le minerai a été fondu → des lingots existent quelque
-    // part dans la boucle (sortie de la furnace, inventaire d'entrée — la
-    // furnace éjecte sa sortie vers le belt d'entrée adjacent, les lingots
-    // reviennent donc — ou sur ce belt).
-    let furnace1 = sim.get_machine(bp(2, 0, 0)).unwrap();
-    let ingots_in_output: u16 = furnace1
-        .output
-        .iter()
-        .filter(|s| s.item_id == ITEM_IRON_INGOT)
-        .map(|s| s.count)
-        .sum();
-    let ingots_in_input: u16 = furnace1
-        .input
-        .iter()
-        .filter(|s| s.item_id == ITEM_IRON_INGOT)
-        .map(|s| s.count)
-        .sum();
-    let belt_return: usize = {
-        // Le belt (1,0,0) peut contenir des lingots éjectés
-        sim.belts
-            .get(&bp(1, 0, 0))
-            .map(|b| {
-                b.items
-                    .iter()
-                    .filter(|i| i.item_id == ITEM_IRON_INGOT)
-                    .count()
-            })
-            .unwrap_or(0)
-    };
+    // Les deux frontieres fours ont bien émis un intent (le tri a routé
+    // chaque item vers sa branche).
     assert!(
-        ingots_in_output as usize + ingots_in_input as usize + belt_return >= 1,
-        "la furnace 1 doit avoir fondu du minerai (output={} input={} belt={})",
-        ingots_in_output,
-        ingots_in_input,
-        belt_return
+        f1_intents.contains(&ITEM_IRON_ORE),
+        "le minerai doit émettre un TransferIntent vers la furnace 1"
+    );
+    assert!(
+        f2_intents.contains(&ITEM_IRON_PLATE),
+        "la plaque doit émettre un TransferIntent vers la furnace 2"
     );
 
-    // Furnace 2 : la plaque est arrivée dans son inventaire d'entrée
+    // CONSERVATION : ni lingots ni items fantômes — sans batch approuvant
+    // les frontieres, aucune furnace ne cycle ; les 2 items du seed existent
+    // toujours (sur les belts de branche ou en attente à la frontière).
+    let furnace1 = sim.get_machine(bp(2, 0, 0)).unwrap();
+    assert!(
+        furnace1.input.iter().all(|s| s.is_empty()) && furnace1.output.iter().all(|s| s.is_empty()),
+        "la furnace 1 ne mute que par le batch (input/output vides)"
+    );
     let furnace2 = sim.get_machine(bp(0, 0, 2)).unwrap();
     assert!(
-        furnace2.input.iter().any(|s| s.item_id == ITEM_IRON_PLATE),
-        "la plaque doit être arrivée dans la furnace 2, input={:?}",
-        furnace2.input
+        furnace2.input.iter().all(|s| s.is_empty()),
+        "la plaque n'écrit la furnace 2 que par le batch"
+    );
+    let on_branch_belts: usize = sim.belts.values().map(|b| b.items.len()).sum();
+    let in_sorter: usize = sim
+        .logistics
+        .get_node(bp(0, 0, 0))
+        .map(|n| n.buffer.len())
+        .unwrap_or(0);
+    assert_eq!(
+        on_branch_belts + in_sorter,
+        2,
+        "les 2 items du seed doivent tous exister (backpressure, pas de perte)"
     );
 }
 
@@ -3044,5 +3188,59 @@ fn boiler_boils_with_impure_coal() {
     assert_eq!(
         remaining, 0,
         "les 4 charbons impurs sont consommés pour 1 ébullition"
+    );
+}
+
+// === F04 step 9 audit: power/fluid registration generation ownership ========
+
+#[test]
+fn power_fluid_registration_bumps_generation() {
+    // F04 step 9 audit: power/fluid node registration is a mutation that can
+    // race an in-flight tick (whose has_power snapshot is frozen from the
+    // grid) — like machine/belt registration it must bump the generation so
+    // the stale tick is dropped and re-run. One Rust generation owner per
+    // mutation.
+    let mut sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    use super::fluid::FluidNodeType;
+    use super::power::PowerNodeType;
+
+    let g0 = sim.current_generation();
+    sim.add_power_node(pos, PowerNodeType::Pole, 0, 0, 128, 0);
+    assert!(
+        sim.current_generation() > g0,
+        "add_power_node bumps the generation"
+    );
+
+    let g1 = sim.current_generation();
+    assert!(sim.remove_power_node(pos));
+    assert!(
+        sim.current_generation() > g1,
+        "remove_power_node bumps the generation"
+    );
+
+    let g2 = sim.current_generation();
+    sim.add_fluid_node(pos, FluidNodeType::Pipe);
+    assert!(
+        sim.current_generation() > g2,
+        "add_fluid_node bumps the generation"
+    );
+
+    let g3 = sim.current_generation();
+    assert!(sim.remove_fluid_node(pos));
+    assert!(
+        sim.current_generation() > g3,
+        "remove_fluid_node bumps the generation"
+    );
+
+    // A no-op removal (node absent) does NOT bump — a rejected mutation is
+    // not a mutation.
+    let g4 = sim.current_generation();
+    assert!(!sim.remove_power_node(pos));
+    assert!(!sim.remove_fluid_node(pos));
+    assert_eq!(
+        sim.current_generation(),
+        g4,
+        "a no-op removal does not bump the generation"
     );
 }

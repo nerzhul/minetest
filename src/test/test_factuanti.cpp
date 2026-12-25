@@ -8,16 +8,24 @@
 #include "factuanti/factory_bridge.h"
 #include "inventorymanager.h"
 #include "factuanti/formspec_bridge.h"
+#include "factuanti/machine_inventory.h"
 #include "factuanti/node_registration.h"
 #include "factuanti/ore_registration.h"
 #include "factuanti/placement.h"
 #include "factuanti/craft_registration.h"
+#include "dummygamedef.h"
+#include "inventory.h"
 #include "itemdef.h"
+#include "map.h"
 #include "mapgen/mg_ore.h"
+#include "mapsector.h"
 #include "nodedef.h"
+#include "nodemetadata.h"
 
 #include <cstddef>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -116,21 +124,22 @@ TEST_CASE("Factuanti: lifecycle des machines via le bridge", "[factuanti]")
 	factuanti::FactoryBridge bridge;
 	REQUIRE(bridge.isInitialized());
 
-	CHECK(bridge.getMachineCount() == 0);
-
+	// F04 step 12 : le compteur de machines (FFI) est supprimé avec la
+	// famille per-machine — l'existence d'une machine s'observe via la FFI
+	// recette : une machine posée accepte sa recette, une machine retirée
+	// non (machine inconnue → false).
 	const v3s16 pos(10, 5, -20);
-	bridge.onMachinePlaced(pos, MTP_FURNACE);
-	CHECK(bridge.getMachineCount() == 1);
+	CHECK(!bridge.setMachineRecipe(pos, 0)); // absente avant la pose
 
-	bridge.onMachinePlaced(v3s16(0, 0, 0), MTP_MINER);
-	CHECK(bridge.getMachineCount() == 2);
+	bridge.onMachinePlaced(pos, MTP_FURNACE);
+	CHECK(bridge.setMachineRecipe(pos, 0)); // présente après la pose
 
 	bridge.onMachineRemoved(pos);
-	CHECK(bridge.getMachineCount() == 1);
+	CHECK(!bridge.setMachineRecipe(pos, 0)); // absente après le retrait
 
-	// Remove inconnu : no-op côté Rust
+	// Remove inconnu : no-op côté Rust (no crash, no machine created)
 	bridge.onMachineRemoved(v3s16(999, 999, 999));
-	CHECK(bridge.getMachineCount() == 1);
+	CHECK(!bridge.setMachineRecipe(v3s16(999, 999, 999), 0));
 }
 
 TEST_CASE("Factuanti: mapping item_id <-> nom", "[factuanti]")
@@ -404,13 +413,20 @@ TEST_CASE("Factuanti: FFI — cycle furnace complet via FFI brute", "[factuanti]
 
 	const int16_t x = 0, y = 0, z = 0;
 	CHECK(factory_add_machine(handle, x, y, z, MTP_FURNACE));
-	CHECK(factory_machine_count(handle) == 1);
 	// Phase 4 : la machine a besoin d'énergie — générateur à sa position
 	// (remplace le node Consumer自动 créé par add_machine).
 	CHECK(factory_add_power_node(handle, x, y, z, 1 /*Generator*/,
 			100, 0, 128, 0));
 	CHECK(factory_set_recipe(handle, x, y, z, 0)); // iron_ore → iron_ingot
-	CHECK(factory_machine_put_input(handle, x, y, z, 10, 99, 0));
+	// F04 step 12 : le put_input per-machine est supprimé — le seed de
+	// l'inventaire passe par la sync native→miroir (la voie légitime ; le
+	// batch possède désormais tout mouvement d'items).
+	{
+		SimItemStackPod in_buf[1] = {{10, 99}}; // iron_ore ×99 au slot 0
+		SimItemStackPod out_buf[1] = {{0, 0}};  // sortie vide (n_out=0)
+		CHECK(factory_sync_machine_inventories(handle, x, y, z, in_buf, 1,
+				out_buf, 0));
+	}
 
 	// Recette invalide pour ce type de machine (recette 7 = gear,
 	// Assembler — la phase 6 a renuméroté les recettes)
@@ -447,15 +463,9 @@ TEST_CASE("Factuanti: FFI — cycle furnace complet via FFI brute", "[factuanti]
 	CHECK(cycles == 1);
 	CHECK(saw_running_state);
 
-	// La sortie de la machine Rust contient 1 lingot
-	const SimItemStackPod taken =
-			factory_machine_take_output(handle, x, y, z, 10);
-	CHECK(taken.item_id == 20);
-	CHECK(taken.count == 1);
-
-	// Put/take sémantiques
-	CHECK(!factory_machine_put_input(handle, x, y, z, 9, 1, 0)); // slot hors limites
-	CHECK(!factory_machine_put_input(handle, 99, 99, 99, 1, 1, 0)); // machine inconnue
+	// F04 step 12 : la sortie produite est prouvée par le payload du cycle
+	// ci-dessus (output_item_0 == 20) — le take_output per-machine (mutation
+	// directe du miroir hors batch) est supprimé.
 
 	factory_destroy(handle);
 }
@@ -498,11 +508,10 @@ TEST_CASE("Factuanti: FFI — miner sur gisement", "[factuanti]")
 	}
 	CHECK(cycles == 3);
 
-	// Hint-only contract: the hints are emitted (above) but the synchronous
-	// output stays empty — authoritative production belongs to the batch.
-	const SimItemStackPod taken =
-			factory_machine_take_output(handle, x, y, z, 10);
-	CHECK(taken.count == 0);
+	// Hint-only contract: the hints are emitted (above); authoritative
+	// production belongs to the drained batch (covered end-to-end by the Rust
+	// FFI batch tests). F04 step 12: the per-machine take_output FFI is
+	// deleted — the synchronous output stays empty (no direct mirror read).
 
 	factory_destroy(handle);
 }
@@ -525,7 +534,8 @@ TEST_CASE("Factuanti: FFI — foreuse sans gisement et épuisement",
 		factory_tick_blocking(handle);
 		factory_poll_deltas(handle, buffer.get(), 512);
 	}
-	CHECK(factory_machine_take_output(handle, x, y, z, 10).count == 0);
+	// F04 step 12 : le take_output per-machine est supprimé — l'absence de
+	// production sans gisement est couverte par les tests FFI batch Rust.
 
 	// Cible épuisée (0 unité restante) : la foreuse s'arrête aussi.
 	CHECK(factory_set_miner_target(handle, x, y, z, 10, 0, 50));
@@ -533,7 +543,6 @@ TEST_CASE("Factuanti: FFI — foreuse sans gisement et épuisement",
 		factory_tick_blocking(handle);
 		factory_poll_deltas(handle, buffer.get(), 512);
 	}
-	CHECK(factory_machine_take_output(handle, x, y, z, 10).count == 0);
 
 	// factory_set_miner_target refuse une machine qui n'est pas un miner.
 	CHECK(factory_add_machine(handle, 50, 0, 50, MTP_FURNACE));
@@ -554,7 +563,14 @@ TEST_CASE("Factuanti: FFI — purificateur (concentré + gangue)",
 			100, 0, 128, 0));
 	// Recette 36 : 4 charbon brut impur → 1 charbon + 3 gangue.
 	CHECK(factory_set_recipe(handle, x, y, z, 36));
-	CHECK(factory_machine_put_input(handle, x, y, z, 200, 4, 0));
+	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
+	// par la sync native→miroir.
+	{
+		SimItemStackPod in_buf[1] = {{200, 4}}; // raw coal impure ×4
+		SimItemStackPod out_buf[1] = {{0, 0}};
+		CHECK(factory_sync_machine_inventories(handle, x, y, z, in_buf, 1,
+				out_buf, 0));
+	}
 
 	std::unique_ptr<SimDeltaPod[]> buffer =
 			std::make_unique<SimDeltaPod[]>(256);
@@ -577,10 +593,9 @@ TEST_CASE("Factuanti: FFI — purificateur (concentré + gangue)",
 	}
 	CHECK(cycles == 1);
 
-	// Les deux sorties coexistent dans la machine Rust.
-	const SimItemStackPod coal =
-			factory_machine_take_output(handle, x, y, z, 1);
-	CHECK(coal.count >= 1);
+	// F04 step 12 : les deux sorties sont prouvées par le payload du cycle
+	// ci-dessus — le take_output per-machine (mutation directe hors batch)
+	// est supprimé.
 
 	factory_destroy(handle);
 }
@@ -1027,19 +1042,30 @@ TEST_CASE("Factuanti: FFI — soumission formspec + sync inventoires", "[factuan
 	// Champ sans rapport → pas d'application (false), pas de crash
 	CHECK(!factory_handle_formspec_submit(handle, x, y, z, "quit=true\n"));
 
-	// 60 ticks → le cycle consomme le minerai sync et produit un lingot
-	for (int i = 0; i < 60; i++)
-		factory_tick_blocking(handle);
+	// 60 ticks → le cycle consomme le minerai sync et produit un lingot.
+	// F04 step 12 : la production est prouvée par le payload du cycle — le
+	// take_output per-machine (mutation directe du miroir hors batch) est
+	// supprimé.
+	{
+		std::unique_ptr<SimDeltaPod[]> buffer =
+				std::make_unique<SimDeltaPod[]>(256);
+		bool produced_ingot = false;
+		for (int i = 0; i < 60; i++) {
+			factory_tick_blocking(handle);
+			const uint32_t n = factory_poll_deltas(handle, buffer.get(), 256);
+			for (uint32_t j = 0; j < n; j++)
+				if (buffer[j].delta_type == DTP_CYCLE_COMPLETE &&
+						buffer[j].payload.cycle.output_item_0 == 20)
+					produced_ingot = true;
+		}
+		CHECK(produced_ingot);
+	}
 
-	const SimItemStackPod taken = factory_machine_take_output(handle, x, y, z, 10);
-	CHECK(taken.item_id == 20); // iron_ingot
-	CHECK(taken.count == 1);
-
-	// Sync vide → inventoires vidés côté Rust
+	// Sync vide → inventoires vidés côté Rust (la sync native→miroir est
+	// prouvée par son retour ; la lecture du miroir via take_output est
+	// supprimée — F04 step 12).
 	SimItemStackPod empty[1] = {{0, 0}};
 	CHECK(factory_sync_machine_inventories(handle, x, y, z, empty, 1, empty, 1));
-	const SimItemStackPod taken2 = factory_machine_take_output(handle, x, y, z, 10);
-	CHECK(taken2.count == 0);
 
 	factory_destroy(handle);
 }
@@ -1300,7 +1326,16 @@ static_assert(sizeof(FactoryRawListPod) == 32, "ABI: FactoryRawListPod");
 static_assert(sizeof(FactoryRawMapBlockPod) == 48,
 		"ABI: FactoryRawMapBlockPod");
 static_assert(sizeof(FactoryRawPlayerPod) == 16, "ABI: FactoryRawPlayerPod");
-static_assert(sizeof(FactoryBatchOpPod) == 116, "ABI: FactoryBatchOpPod");
+// F04 step 11: the transfer fields (intent id u64 at the 8-aligned tail)
+// grew the op POD from 116 to 144 bytes.
+// F02 step 6: the formspec-submit fields buffer (256 bytes + length) grew
+// the op POD from 144 to 408 bytes.
+static_assert(sizeof(FactoryBatchOpPod) == 408, "ABI: FactoryBatchOpPod");
+static_assert(alignof(FactoryBatchOpPod) == 8, "ABI: FactoryBatchOpPod align");
+static_assert(sizeof(FactoryTransferResultPod) == 16,
+		"ABI: FactoryTransferResultPod");
+static_assert(alignof(FactoryTransferResultPod) == 8,
+		"ABI: FactoryTransferResultPod align");
 	static_assert(sizeof(FactoryInvWritePod) == 36, "ABI: FactoryInvWritePod");
  	static_assert(sizeof(FactoryMetaWritePod) == 64, "ABI: FactoryMetaWritePod");
 	static_assert(sizeof(FactoryPlayerWritePod) == 100, "ABI: FactoryPlayerWritePod");
@@ -1419,11 +1454,17 @@ TEST_CASE("Factuanti: FFI — persistence fresh + snapshot round-trip (F08)",
 	CHECK(rec.plan == 0); // fresh
 
 	// Seed a furnace with recipe 0 (iron_ore → iron_ingot) + one input.
+	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
+	// par la sync native→miroir.
 	const int16_t X = 3, Y = 64, Z = -5;
 	CHECK(factory_add_machine(handle, X, Y, Z, MTP_FURNACE));
 	CHECK(factory_set_recipe(handle, X, Y, Z, 0));
-	CHECK(factory_machine_put_input(handle, X, Y, Z, 10 /* iron_ore */,
-			1, 0));
+	{
+		SimItemStackPod in_buf[1] = {{10, 1}}; // iron_ore ×1
+		SimItemStackPod out_buf[1] = {{0, 0}};
+		CHECK(factory_sync_machine_inventories(handle, X, Y, Z, in_buf, 1,
+				out_buf, 0));
+	}
 
 	// Save a snapshot.
 	uint64_t snapshot_id = 0;
@@ -1443,7 +1484,6 @@ TEST_CASE("Factuanti: FFI — persistence fresh + snapshot round-trip (F08)",
 			&rec2) == 0);
 	CHECK(rec2.plan == 1); // loaded
 	CHECK(rec2.machines_created == 1);
-	CHECK(factory_machine_count(handle2) == 1);
 
 	factory_destroy(handle2);
 }
@@ -1496,10 +1536,17 @@ TEST_CASE("Factuanti: FFI — batch prepare/commit (F08/F04 substrate)",
 	CHECK(rec.plan == 0);
 
 	// Seed the furnace + recipe + input (recipe 0: 1 iron_ore → 1 ingot).
+	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
+	// par la sync native→miroir.
 	const int16_t X = 3, Y = 64, Z = -5;
 	CHECK(factory_add_machine(handle, X, Y, Z, MTP_FURNACE));
 	CHECK(factory_set_recipe(handle, X, Y, Z, 0));
-	CHECK(factory_machine_put_input(handle, X, Y, Z, 10, 1, 0));
+	{
+		SimItemStackPod in_buf[1] = {{10, 1}}; // iron_ore ×1
+		SimItemStackPod out_buf[1] = {{0, 0}};
+		CHECK(factory_sync_machine_inventories(handle, X, Y, Z, in_buf, 1,
+				out_buf, 0));
+	}
 
 	// The synthetic native pre-state of the machine's block store.
 	SyntheticStore store;
@@ -1579,10 +1626,10 @@ TEST_CASE("Factuanti: FFI — batch prepare/commit (F08/F04 substrate)",
 	// Commit (sole close path): the simulation applies the batch delta.
 	CHECK(factory_batch_commit_locked(handle, out.batch_id) == 0);
 
-	const SimItemStackPod taken =
-			factory_machine_take_output(handle, X, Y, Z, 10);
-	CHECK(taken.item_id == 20); // iron_ingot
-	CHECK(taken.count == 1);
+	// F04 step 12 : la production est prouvée par le write plan ci-dessus
+	// (output item 20 ×1) — le take_output per-machine (lecture directe du
+	// miroir) est supprimé ; la réconciliation du miroir au commit est couverte
+	// par les tests FFI batch Rust.
 
 	// Close the write transaction (reverse lock order).
 	CHECK(factory_write_transaction_end(handle));
@@ -1688,6 +1735,385 @@ TEST_CASE("Factuanti: F02 — inventory-edit veto (pre-apply, F02 step 5)",
 		action.count = 1;
 		CHECK(factuanti::vetoInventoryAction(&bridge, &action));
 	}
+}
+
+// === F04 step 10: generic container metadata (chest conservation fix) =======
+
+namespace {
+
+/// Minimal in-memory Map with on-demand blank-block creation — the unit-test
+/// environment has no engine ServerMap. Same pattern as benchmark_map.cpp:
+/// sectors are keyed by block coordinates (floor(p/16)), blocks by the
+/// block-space Y, exactly like Map::setNode/getNodeMetadata resolve them.
+class TestMap : public Map {
+public:
+	explicit TestMap(IGameDef *gamedef) : Map(gamedef) {}
+
+	MapBlock *createBlockAt(v3s16 p)
+	{
+		const v3s16 blockpos = getNodeBlockPos(p);
+		const v2s16 p2d(blockpos.X, blockpos.Z);
+		MapSector *sector = getSectorNoGenerate(p2d);
+		if (!sector) {
+			sector = new MapSector(this, p2d, m_gamedef);
+			m_sectors[p2d] = sector;
+		}
+		MapBlock *block = sector->getBlockNoCreateNoEx(blockpos.Y);
+		if (block)
+			return block;
+		return sector->createBlankBlock(blockpos.Y);
+	}
+};
+
+/// Reads a repository source file resolved from this test file's
+/// compile-time location (__FILE__ is the absolute path of
+/// .../src/test/test_factuanti.cpp; the repo root is two levels up).
+/// Returns an empty string when the file cannot be located/read.
+std::string readRepoSource(const std::string &relative_path)
+{
+	const std::string here(__FILE__);
+	static const std::string marker = "/src/test/test_factuanti.cpp";
+	const size_t cut = here.rfind(marker);
+	if (cut == std::string::npos)
+		return std::string();
+	std::ifstream in(here.substr(0, cut) + relative_path);
+	if (!in.is_open())
+		return std::string();
+	std::ostringstream ss;
+	ss << in.rdbuf();
+	return ss.str();
+}
+
+int countOccurrences(const std::string &haystack, const std::string &needle)
+{
+	int n = 0;
+	size_t pos = 0;
+	while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+		++n;
+		pos += needle.size();
+	}
+	return n;
+}
+
+} // namespace
+
+TEST_CASE("Factuanti: F04 step 10 — chest gets real 8+8 lists through the "
+		"generic container storage path", "[factuanti]")
+{
+	DummyGameDef gamedef;
+	NodeDefManager *nodedef = gamedef.getWritableNodeDefManager();
+	IWritableItemDefManager *itemdef = gamedef.getWritableItemDefManager();
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+
+	// The regression case: factuanti:chest carries NO factory group (the
+	// old group branches in onMapEditEvent could never see it) ...
+	const content_t chest_id = nodedef->getId("factuanti:chest");
+	REQUIRE(chest_id != CONTENT_IGNORE);
+	const ContentFeatures &chest_features = nodedef->get(chest_id);
+	CHECK(itemgroup_get(chest_features.groups, "factory_machine") == 0);
+	CHECK(itemgroup_get(chest_features.groups, "factory_belt") == 0);
+	CHECK(itemgroup_get(chest_features.groups, "factory_power") == 0);
+	CHECK(itemgroup_get(chest_features.groups, "factory_fluid") == 0);
+	CHECK(itemgroup_get(chest_features.groups, "factory_logistics") == 0);
+
+	// ... but the Rust registry marks it has_inventory: the generic gate
+	// fires exactly where the group branches could not.
+	const NodeRegInfoPod reginfo =
+			factory_node_registration_info("factuanti:chest");
+	CHECK(reginfo.has_inventory);
+
+	TestMap map(&gamedef);
+	const v3s16 pos(9, 3, 9);
+	map.createBlockAt(pos);
+	map.setNode(pos, MapNode(chest_id));
+
+	factuanti::storeNodeContainerMetadata(map, pos, "factuanti:chest",
+			itemdef);
+
+	NodeMetadata *meta = map.getNodeMetadata(pos);
+	REQUIRE(meta != nullptr);
+	Inventory *inv = meta->getInventory();
+	REQUIRE(inv != nullptr);
+	InventoryList *input = inv->getList("input");
+	InventoryList *output = inv->getList("output");
+	REQUIRE(input != nullptr);
+	REQUIRE(output != nullptr);
+	CHECK(input->getSize() == 8);
+	CHECK(output->getSize() == 8);
+
+	// Idempotent: a second storage call does not duplicate the lists.
+	factuanti::storeNodeContainerMetadata(map, pos, "factuanti:chest",
+			itemdef);
+	CHECK(inv->getList("input")->getSize() == 8);
+	CHECK(inv->getList("output")->getSize() == 8);
+	CHECK(inv->getLists().size() == 2);
+
+	// A non-inventory node gets no metadata through the generic path.
+	const v3s16 stone_pos(25, 3, 25);
+	map.createBlockAt(stone_pos);
+	map.setNode(stone_pos,
+			MapNode(nodedef->getId("factuanti:stone")));
+	factuanti::storeNodeContainerMetadata(map, stone_pos,
+			"factuanti:stone", itemdef);
+	CHECK(map.getNodeMetadata(stone_pos) == nullptr);
+}
+
+TEST_CASE("Factuanti: F04 step 10 — delta-driven NODE_CHANGE placement "
+		"cannot bypass generic storage", "[factuanti]")
+{
+	DummyGameDef gamedef;
+	NodeDefManager *nodedef = gamedef.getWritableNodeDefManager();
+	IWritableItemDefManager *itemdef = gamedef.getWritableItemDefManager();
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+
+	TestMap map(&gamedef);
+
+	// The delta path suppresses the Factuanti map-event hooks, so it must
+	// run the generic container storage explicitly: a NODE_CHANGE-placed
+	// chest gets the same real 8+8 lists as a player-placed one.
+	const v3s16 pos(4, 8, -4);
+	map.createBlockAt(pos);
+	factuanti::applyNodeChangeDelta(map, &gamedef, pos,
+			"factuanti:chest");
+
+	CHECK(map.getNode(pos).getContent() == nodedef->getId("factuanti:chest"));
+	NodeMetadata *meta = map.getNodeMetadata(pos);
+	REQUIRE(meta != nullptr);
+	Inventory *inv = meta->getInventory();
+	REQUIRE(inv != nullptr);
+	REQUIRE(inv->getList("input") != nullptr);
+	REQUIRE(inv->getList("output") != nullptr);
+	CHECK(inv->getList("input")->getSize() == 8);
+	CHECK(inv->getList("output")->getSize() == 8);
+
+	// An unknown node name is rejected without any mutation.
+	const v3s16 bad_pos(5, 8, -4);
+	map.createBlockAt(bad_pos);
+	factuanti::applyNodeChangeDelta(map, &gamedef, bad_pos,
+			"factuanti:nope");
+	CHECK(map.getNode(bad_pos).getContent() == CONTENT_IGNORE);
+	CHECK(map.getNodeMetadata(bad_pos) == nullptr);
+
+	// A non-inventory Factuanti node placed via delta gets no metadata.
+	const v3s16 stone_pos(6, 8, -4);
+	map.createBlockAt(stone_pos);
+	factuanti::applyNodeChangeDelta(map, &gamedef, stone_pos,
+			"factuanti:stone");
+	CHECK(map.getNode(stone_pos).getContent() ==
+			nodedef->getId("factuanti:stone"));
+	CHECK(map.getNodeMetadata(stone_pos) == nullptr);
+}
+
+TEST_CASE("Factuanti: F04 step 10 — exactly one generic storage call in the "
+		"map-event path", "[factuanti]")
+{
+	// Structural proof: the map-event path has ONE generic container
+	// storage call (the superseded per-group createMachineMetadata calls
+	// are gone), and the delta-driven placement path invokes the same
+	// helper explicitly.
+	const std::string server_cpp = readRepoSource("/src/server.cpp");
+	REQUIRE(!server_cpp.empty());
+	CHECK(countOccurrences(server_cpp, "storeNodeContainerMetadata(") == 1);
+	CHECK(countOccurrences(server_cpp, "createMachineMetadata(") == 0);
+
+	const std::string bridge_cpp =
+			readRepoSource("/src/factuanti/factory_bridge.cpp");
+	REQUIRE(!bridge_cpp.empty());
+	// The delta path (applyNodeChangeDelta) runs the storage explicitly.
+	CHECK(countOccurrences(bridge_cpp, "storeNodeContainerMetadata(") >= 1);
+}
+
+TEST_CASE("Factuanti: F04 step 11 — C++ item-move rules deleted, transfer "
+		"hints ride the drained batch", "[factuanti]")
+{
+	// Structural proof (F04 step 12 scope): the C++ `applyInventory` game
+	// rules and their "lost"/"mismatch" logs are GONE; every native-crossing
+	// item move rides a typed DTP_TRANSFER_INTENT hint into the drained
+	// batch (OP_KIND_TRANSFER), and the commit reports the ACTUAL results.
+	const std::string bridge_cpp =
+			readRepoSource("/src/factuanti/factory_bridge.cpp");
+	REQUIRE(!bridge_cpp.empty());
+	// The function definition/call is gone (comments may still reference the
+	// old path by name); the item-move "PUT partial"/"slot mismatch" log
+	// literals are gone. (The dig-drop "lost" log belongs to the placement
+	// path — increment 4.1 moves non-ore dig drops inside the typed
+	// boundary.)
+	CHECK(countOccurrences(bridge_cpp, "applyInventory(") == 0);
+	CHECK(countOccurrences(bridge_cpp, "inventory PUT partial") == 0);
+	CHECK(countOccurrences(bridge_cpp, "slot mismatch") == 0);
+	CHECK(countOccurrences(bridge_cpp, "DTP_TRANSFER_INTENT") >= 1);
+	CHECK(countOccurrences(bridge_cpp, "m_pending_transfers.push_back(") == 1);
+
+	const std::string bridge_h =
+			readRepoSource("/src/factuanti/factory_bridge.h");
+	REQUIRE(!bridge_h.empty());
+	CHECK(countOccurrences(bridge_h, "DTP_TRANSFER_INTENT = 11") == 1);
+	CHECK(countOccurrences(bridge_h, "drainTransferIntents") >= 1);
+
+	const std::string server_cpp = readRepoSource("/src/server.cpp");
+	REQUIRE(!server_cpp.empty());
+	CHECK(countOccurrences(server_cpp, "drainTransferIntents()") == 1);
+	CHECK(countOccurrences(server_cpp, "OP_KIND_TRANSFER") >= 1);
+
+	const std::string persistence_cpp =
+			readRepoSource("/src/factuanti/persistence.cpp");
+	REQUIRE(!persistence_cpp.empty());
+	CHECK(countOccurrences(persistence_cpp,
+			"factory_transfer_result_locked(") == 1);
+}
+
+TEST_CASE("Factuanti: F04 step 12 — per-machine FFI family deleted, the "
+		"drained batch owns machine inventory", "[factuanti]")
+{
+	// Structural proof (F04 step 12): the per-machine inventory FFI family
+	// (factory_machine_put_input / take_output / count) and its dead bridge
+	// wrappers are DELETED — direct mirror mutations outside the drained
+	// batch were a second game-rules path. Machine inventory moves ride
+	// OP_KIND_TRANSFER and the commit reconciles the mirrors; the canonical
+	// guarded mirror reconciliation is factory_sync_machine_inventories_locked.
+	const std::string bridge_h =
+			readRepoSource("/src/factuanti/factory_bridge.h");
+	REQUIRE(!bridge_h.empty());
+	CHECK(countOccurrences(bridge_h, "factory_machine_put_input(") == 0);
+	CHECK(countOccurrences(bridge_h, "factory_machine_take_output(") == 0);
+	CHECK(countOccurrences(bridge_h, "factory_machine_count(") == 0);
+	CHECK(countOccurrences(bridge_h, "machinePutInput(") == 0);
+	CHECK(countOccurrences(bridge_h, "machineTakeOutput(") == 0);
+	CHECK(countOccurrences(bridge_h, "getMachineCount(") == 0);
+	// The canonical guarded mirror reconciliation is declared.
+	CHECK(countOccurrences(
+			bridge_h, "factory_sync_machine_inventories_locked(") == 1);
+
+	const std::string bridge_cpp =
+			readRepoSource("/src/factuanti/factory_bridge.cpp");
+	REQUIRE(!bridge_cpp.empty());
+	CHECK(countOccurrences(bridge_cpp, "FactoryBridge::machinePutInput") == 0);
+	CHECK(countOccurrences(
+			bridge_cpp, "FactoryBridge::machineTakeOutput") == 0);
+	CHECK(countOccurrences(bridge_cpp, "FactoryBridge::getMachineCount") == 0);
+
+	// The Rust FFI family is gone too.
+	const std::string ffi_rs = readRepoSource("/factory_rust/src/ffi.rs");
+	REQUIRE(!ffi_rs.empty());
+	CHECK(countOccurrences(ffi_rs, "fn factory_machine_put_input") == 0);
+	CHECK(countOccurrences(ffi_rs, "fn factory_machine_take_output") == 0);
+	CHECK(countOccurrences(ffi_rs, "fn factory_machine_count") == 0);
+	// The canonical guarded mirror reconciliation exists in the FFI.
+	CHECK(countOccurrences(
+			ffi_rs, "fn factory_sync_machine_inventories_locked") == 1);
+
+	// The drained-batch adapter calls the canonical `_locked` names (the
+	// F04 guard discipline: every guard-held mutation is `_locked`).
+	const std::string persistence_cpp =
+			readRepoSource("/src/factuanti/persistence.cpp");
+	REQUIRE(!persistence_cpp.empty());
+	CHECK(countOccurrences(
+			persistence_cpp, "factory_batch_prepare_locked(") >= 1);
+	CHECK(countOccurrences(
+			persistence_cpp, "factory_batch_commit_locked(") >= 1);
+	CHECK(countOccurrences(persistence_cpp,
+			"factory_batch_verify_preimages_locked(") >= 1);
+}
+
+TEST_CASE("Factuanti: F02 step 6 — accepted submits route through the drained "
+		"batch (OP_KIND_FORMSPEC_SUBMIT)", "[factuanti]")
+{
+	// Structural proof: the formspec submit no longer applies fields through
+	// the legacy direct FFI; the Server serializes the fields and routes the
+	// accepted submit through the canonical drained batch (the batch validates
+	// the fields + applies the recipe/config poststate inside its locked
+	// scope). The Rust FFI batch tests cover the parse/validate/apply logic.
+	const std::string formspec_cpp =
+			readRepoSource("/src/factuanti/formspec_bridge.cpp");
+	REQUIRE(!formspec_cpp.empty());
+	// The legacy direct submit is gone from the formspec path.
+	CHECK(countOccurrences(formspec_cpp, "submitFormspecFields(") == 0);
+	CHECK(countOccurrences(formspec_cpp, "OP_KIND_FORMSPEC_SUBMIT") >= 1);
+
+	const std::string packet_cpp =
+			readRepoSource("/src/network/serverpackethandler.cpp");
+	REQUIRE(!packet_cpp.empty());
+	// The Server routes the submit through the drained batch.
+	CHECK(countOccurrences(packet_cpp, "OP_KIND_FORMSPEC_SUBMIT") >= 1);
+	CHECK(countOccurrences(packet_cpp, "runDrainedBatch(") >= 1);
+	CHECK(countOccurrences(packet_cpp, "handleFormspecSubmit(") >= 1);
+}
+
+TEST_CASE("Factuanti: F02 step 3 — read-only session forms validate "
+		"owner/kind/nonce and reject mutating fields", "[factuanti]")
+{
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+
+	const uint16_t peer = 7;
+	const uint64_t nonce = 42;
+	const std::string kind = "tech";
+	const std::string formname =
+			factuanti::buildSessionFormname(kind, nonce);
+	CHECK(formname == "factuanti session tech 42");
+
+	// The session namespace round-trips.
+	std::string parsed_kind;
+	uint64_t parsed_nonce = 0;
+	REQUIRE(factuanti::parseSessionFormname(formname, &parsed_kind,
+			&parsed_nonce));
+	CHECK(parsed_kind == kind);
+	CHECK(parsed_nonce == nonce);
+
+	// Node and session namespaces cannot be swapped.
+	{
+		v3s16 pos;
+		// A node name never parses as a session ("session" is not an integer).
+		CHECK(!factuanti::parseSessionFormname("factuanti 1 2 3",
+				&parsed_kind, &parsed_nonce));
+		// A session name never parses as a node.
+		CHECK(!factuanti::parseFormspecFormname(formname, &pos));
+		// Extra tokens are refused.
+		CHECK(!factuanti::parseSessionFormname(
+				"factuanti session tech 42 extra", &parsed_kind,
+				&parsed_nonce));
+	}
+
+	// Track the session (the view is shown to `peer`).
+	factuanti::trackSessionForm(&bridge, peer, kind, nonce, formname);
+	CHECK(bridge.sessionForms().size() == 1);
+
+	// A valid session validates (owner + kind + last-shown + read-only).
+	CHECK(factuanti::validateSessionSubmit(&bridge, peer, formname, kind,
+			nonce));
+
+	// A forged nonce (no live session) fails.
+	CHECK(!factuanti::validateSessionSubmit(&bridge, peer,
+			"factuanti session tech 999", kind, 999));
+	// Another peer's session fails (owner binding).
+	CHECK(!factuanti::validateSessionSubmit(&bridge, peer + 1, formname, kind,
+			nonce));
+	// A wrong kind fails.
+	CHECK(!factuanti::validateSessionSubmit(&bridge, peer, formname, "scan",
+			nonce));
+	// A stale last-shown name fails.
+	CHECK(!factuanti::validateSessionSubmit(&bridge, peer,
+			"factuanti session tech 41", kind, nonce));
+
+	// A valid quit untracks; the session is gone (a second quit is a no-op).
+	factuanti::untrackSessionForm(&bridge, peer, nonce);
+	CHECK(bridge.sessionForms().empty());
+	CHECK(!factuanti::validateSessionSubmit(&bridge, peer, formname, kind,
+			nonce));
+	factuanti::untrackSessionForm(&bridge, peer, nonce); // no-op
+	CHECK(bridge.sessionForms().empty());
+
+	// A forged quit (another peer) cannot untrack a live session.
+	factuanti::trackSessionForm(&bridge, peer, kind, nonce, formname);
+	factuanti::untrackSessionForm(&bridge, peer + 1, nonce);
+	CHECK(bridge.sessionForms().size() == 1);
+
+	// The session nonce is monotonic + unique among live sessions.
+	factuanti::FactoryBridge bridge2;
+	const uint64_t n1 = bridge2.nextSessionNonce();
+	const uint64_t n2 = bridge2.nextSessionNonce();
+	CHECK(n1 != n2);
+	CHECK(n2 > n1);
 }
 
 #endif // BUILD_FACTUANTI_RUST

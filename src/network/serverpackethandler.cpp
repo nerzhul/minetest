@@ -1547,6 +1547,43 @@ void Server::handleCommand_InventoryFields(NetworkPacket* pkt)
 			// vers le core Rust.
 			if (m_factory_bridge &&
 					client_formspec_name.compare(0, 10, "factuanti ") == 0) {
+				// F02 step 3: a read-only session form ("factuanti session
+				// <kind> <nonce>"). Validate the owner/kind/nonce/last-shown
+				// binding, reject EVERY mutating field (the view is
+				// read-only), and honour only a valid `quit` (which
+				// untracks — the peer+nonce check makes a forged quit a
+				// no-op). The node namespace ("factuanti <x> <y> <z>") never
+				// parses as a session and vice versa.
+				std::string session_kind;
+				uint64_t session_nonce = 0;
+				if (factuanti::parseSessionFormname(client_formspec_name,
+						&session_kind, &session_nonce)) {
+					const auto quit_it = fields.find("quit");
+					const bool quit = quit_it != fields.end() &&
+							quit_it->second == "true";
+					if (quit) {
+						// A valid quit untracks; the peer+nonce binding
+						// makes a forged/stale quit a no-op.
+						factuanti::untrackSessionForm(
+								m_factory_bridge.get(), peer_id,
+								session_nonce);
+					} else if (factuanti::validateSessionSubmit(
+							   m_factory_bridge.get(), peer_id,
+							   client_formspec_name, session_kind,
+							   session_nonce)) {
+						// Read-only: the session view carries no game
+						// fields, so every submitted field is rejected (no
+						// mutation). Log the hostile attempt.
+						actionstream << player->getName()
+								<< " submitted fields to the read-only "
+								<< "session form '" << client_formspec_name
+								<< "' — rejected" << std::endl;
+					}
+					// An invalid session (forged nonce / wrong kind /
+					// another peer / stale name) falls through here too:
+					// nothing is untracked and nothing is mutated.
+					return; // handled by the factory core (game Lua is idle)
+				}
 				v3s16 pos;
 				if (factuanti::parseFormspecFormname(client_formspec_name,
 						&pos)) {
@@ -1584,8 +1621,32 @@ void Server::handleCommand_InventoryFields(NetworkPacket* pkt)
 							return;
 						}
 					}
-					factuanti::handleFormspecSubmit(
-							m_factory_bridge.get(), m_env, pos, fields);
+					// F02 step 6: sync + serialize, then route the accepted
+					// submit through the canonical drained batch
+					// (OP_KIND_FORMSPEC_SUBMIT). The batch validates the
+					// fields, applies the recipe/config poststate inside its
+					// locked scope, and journals + closes the generation once.
+					// A refused submit (unknown key / malformed value /
+					// incompatible recipe) mutates nothing. The TRUE length is
+					// carried so an oversized submit fails closed in the batch.
+					const std::string serialized =
+							factuanti::handleFormspecSubmit(
+									m_factory_bridge.get(), m_env, pos, fields);
+					if (m_persistence && !serialized.empty()) {
+						FactoryBatchOpPod op{};
+						op.kind = 5; // OP_KIND_FORMSPEC_SUBMIT
+						op.x = pos.X;
+						op.y = pos.Y;
+						op.z = pos.Z;
+						const size_t n = serialized.size() < 256
+								? serialized.size()
+								: 256;
+						std::memcpy(op.fields, serialized.data(), n);
+						op.fields_len = (uint32_t) serialized.size();
+						std::vector<FactoryBatchOpPod> hints;
+						hints.push_back(op);
+						m_persistence->runDrainedBatch(hints);
+					}
 					return; // handled by the factory core (game Lua is idle)
 				}
 			}

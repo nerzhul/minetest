@@ -48,6 +48,12 @@ pub struct FactoryHandle {
     /// an Uninitialized deposit then fails closed (refused) rather than deriving
     /// a candidate from a wrong seed.
     world_seed: AtomicU64,
+    /// F04 step 11: the ACTUAL transfer results of the last durable commit,
+    /// drained by `factory_transfer_result_locked` inside the commit's locked
+    /// scope. Replaced by every commit that carried transfer intents; an
+    /// empty slot reports zero results. A pure reporter — never a second
+    /// generation owner, never a journal record.
+    transfer_results: Mutex<Vec<FactoryTransferResultPod>>,
 }
 
 /// Sentinel for "world seed not yet supplied" (see `FactoryHandle::world_seed`).
@@ -112,6 +118,17 @@ struct PendingBatch {
     /// each of them (`factory_clear_miners_targeting_locked`) once the commit
     /// is durable — an exhausted deposit stops all attached drills.
     exhausted_deposits: Vec<BlockPos>,
+    /// F04 step 11: the ACTUAL per-intent transfer results of this batch
+    /// (intent id + status + moved). `factory_batch_commit_locked` hands them
+    /// to the handle-level reporter slot once the commit is durable;
+    /// `factory_transfer_result_locked` drains them inside the locked scope.
+    transfer_results: Vec<FactoryTransferResultPod>,
+    /// F02 step 6: the logistics sorter/splitter config changes of the
+    /// accepted formspec/config submits of this batch. `factory_batch_commit_locked`
+    /// applies them inside the locked scope (the config is not part of the
+    /// BELTS_LOGISTICS section format — a pre-existing persistence gap). A
+    /// machine recipe change rides the machine-record delta instead.
+    logistics_config_changes: Vec<(BlockPos, LogisticsConfigChange)>,
 }
 
 /// The recovery-resolved prepared batch awaiting `finish_prepared`.
@@ -156,6 +173,7 @@ pub extern "C" fn factory_init() -> *mut FactoryHandle {
             persistence: Mutex::new(None),
             write_tx_owner: AtomicU64::new(0),
             world_seed: AtomicU64::new(WORLD_SEED_UNSET),
+            transfer_results: Mutex::new(Vec::new()),
         });
         Box::into_raw(handle)
     }))
@@ -441,63 +459,12 @@ pub unsafe extern "C" fn factory_set_recipe(
     .unwrap_or(false)
 }
 
-/// Adds an item to a machine's input inventory.
-///
-/// # Safety
-/// `handle` valid.
-#[no_mangle]
-pub unsafe extern "C" fn factory_machine_put_input(
-    handle: *mut FactoryHandle,
-    x: i16,
-    y: i16,
-    z: i16,
-    item_id: u16,
-    count: u16,
-    slot: u8,
-) -> bool {
-    let Some(mut sim) = sim_lock(handle) else {
-        return false;
-    };
-    let item = ItemStack { item_id, count };
-    catch_unwind(AssertUnwindSafe(|| {
-        sim.machine_put_input(BlockPos { x, y, z }, item, slot)
-    }))
-    .unwrap_or(false)
-}
-
-/// Removes up to `count` items from a machine's output.
-/// Returns the stack actually removed (item_id=0 if nothing).
-///
-/// # Safety
-/// `handle` valid.
-#[no_mangle]
-pub unsafe extern "C" fn factory_machine_take_output(
-    handle: *mut FactoryHandle,
-    x: i16,
-    y: i16,
-    z: i16,
-    count: u16,
-) -> ItemStack {
-    let Some(mut sim) = sim_lock(handle) else {
-        return ItemStack::EMPTY;
-    };
-    catch_unwind(AssertUnwindSafe(|| {
-        sim.machine_take_output(BlockPos { x, y, z }, count)
-    }))
-    .unwrap_or(ItemStack::EMPTY)
-}
-
-/// Nombre de machines dans la simulation.
-///
-/// # Safety
-/// `handle` valide.
-#[no_mangle]
-pub unsafe extern "C" fn factory_machine_count(handle: *mut FactoryHandle) -> u32 {
-    let Some(sim) = sim_lock(handle) else {
-        return 0;
-    };
-    sim.machine_count() as u32
-}
+// F04 step 12: the per-machine inventory FFI family (factory_machine_put_input
+// / take_output / count) is DELETED — direct mirror mutations outside the
+// drained batch were a second game-rules path. Machine inventory moves ride
+// the batch (OP_KIND_TRANSFER, native-wins) and the commit reconciles the
+// mirrors; test consumers seed/observe the mirrors through the batch or the
+// simulation directly.
 
 // Phase 3 — Belts
 
@@ -1086,6 +1053,7 @@ pub unsafe extern "C" fn factory_node_registration_info(name: *const c_char) -> 
         power_capacity: 0,
         fluid_type: 255,
         logistics_type: 255,
+        has_inventory: false,
     };
     if name.is_null() {
         return pod;
@@ -1103,6 +1071,7 @@ pub unsafe extern "C" fn factory_node_registration_info(name: *const c_char) -> 
             pod.power_capacity = info.power_capacity;
             pod.fluid_type = info.fluid.map_or(255, |f| f as u8);
             pod.logistics_type = info.logistics.map_or(255, |l| l as u8);
+            pod.has_inventory = info.has_inventory;
         }
     }));
     pod
@@ -1348,6 +1317,216 @@ fn apply_logistics_config(
     applied
 }
 
+// === F02 step 6: strict formspec/config submit parsing (batch op) ===========
+//
+// An accepted submit routes through the drained batch (OP_KIND_FORMSPEC_SUBMIT):
+// the fields are STRICTLY parsed here (unknown keys / malformed values / an
+// incompatible recipe are refused — never a panic), the machine recipe
+// poststate rides the machine-record delta (persisted), and a logistics
+// config change is carried on the PendingBatch and applied inside the commit's
+// locked scope. A refused submit produces no journal record and no generation
+// bump (native state, Rust state and generation stay equal).
+
+/// The parsed logistics config change of an accepted submit (the sorter
+/// filter resets the mapping, then the mappings apply, then the splitter —
+/// the same order as `apply_logistics_config`).
+#[derive(Clone, Debug, Default)]
+pub struct LogisticsConfigChange {
+    pub sorter_mode: Option<u8>,
+    pub filter_items: Vec<u16>,
+    pub sort_mappings: Vec<(u16, u8)>,
+    pub splitter_mode: Option<u8>,
+    pub priorities: [u8; 4],
+    pub priorities_present: bool,
+}
+
+/// The parsed poststate of an accepted formspec/config submit.
+pub enum SubmitPoststate {
+    /// A machine recipe selection — persisted through the machine record
+    /// delta (SECTION_MACHINE_PROGRESS).
+    MachineRecipe { pos: BlockPos, recipe_id: u16 },
+    /// A logistics sorter/splitter config — applied inside the commit's
+    /// locked scope (carried on the PendingBatch). The config is NOT part of
+    /// the BELTS_LOGISTICS section format (a pre-existing persistence gap,
+    /// out of scope for F02 step 6).
+    LogisticsConfig {
+        pos: BlockPos,
+        change: LogisticsConfigChange,
+    },
+}
+
+/// The machine recipe field's known key (the only field a machine submit
+/// carries) and the logistics config's known keys.
+const SUBMIT_MACHINE_KEY: &str = "recipe_list";
+
+/// F02 step 6: STRICTLY parse the serialized "key=value\n" fields of a
+/// formspec submit. Returns the poststate on acceptance, or `None` on a
+/// refusal (unknown key, malformed value, non-numeric dropdown, an index
+/// outside the machine's recipe list, or a node that is neither a machine nor
+/// a logistics node). Never panics.
+fn parse_formspec_submit(
+    sim: &crate::sim::FactorySim,
+    pos: BlockPos,
+    fields_str: &str,
+) -> Option<SubmitPoststate> {
+    if sim.machines.contains_key(&pos) {
+        parse_machine_recipe_submit(sim, pos, fields_str)
+    } else if sim.logistics.get_node(pos).is_some() {
+        parse_logistics_config_submit(pos, fields_str)
+    } else {
+        None
+    }
+}
+
+/// A machine submit carries exactly the `recipe_list` textlist field
+/// ("CHG:<idx>" / "DCL:<idx>", 1-based). Any other key is refused.
+fn parse_machine_recipe_submit(
+    sim: &crate::sim::FactorySim,
+    pos: BlockPos,
+    fields_str: &str,
+) -> Option<SubmitPoststate> {
+    let machine_type = sim.machines.get(&pos)?.machine_type;
+    let available: Vec<u16> = sim
+        .recipes
+        .all()
+        .iter()
+        .filter(|r| r.machine_type == machine_type)
+        .map(|r| r.id)
+        .collect();
+    let mut recipe_id: Option<u16> = None;
+    for line in fields_str.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let eq = line.find('=')?;
+        let key = &line[..eq];
+        let value = &line[eq + 1..];
+        if key != SUBMIT_MACHINE_KEY {
+            return None; // unknown key → strict refusal
+        }
+        let colon = value.find(':')?;
+        let kind = &value[..colon];
+        if kind != "CHG" && kind != "DCL" {
+            return None;
+        }
+        let idx1: usize = value[colon + 1..].parse().ok()?;
+        if idx1 < 1 {
+            return None; // CHG:0 / DCL:0 → refusal
+        }
+        // The index maps into the machine-compatible recipe list; an index
+        // beyond it (CHG:99999) is refused.
+        recipe_id = Some(*available.get(idx1 - 1)?);
+    }
+    let recipe_id = recipe_id?; // no recipe_list → nothing to apply → refusal
+    Some(SubmitPoststate::MachineRecipe { pos, recipe_id })
+}
+
+/// A logistics submit carries the sorter/splitter dropdown fields (1-based
+/// selections). Any unknown key or non-numeric value is refused.
+fn parse_logistics_config_submit(pos: BlockPos, fields_str: &str) -> Option<SubmitPoststate> {
+    // Stepped priorities (prio0..2 dropdowns): 1..5 → 0/64/128/192/255.
+    const PRIO_STEPS: [u8; 5] = [0, 64, 128, 192, 255];
+    // F03 §4: a dropdown selection maps to a real item id through the registry
+    // sorted order (selection 1 = None, k>1 = sorted_entries()[k-2]).
+    let sorted = content::item_registry().sorted_entries();
+    let selection_to_id = |n: u32| -> Option<u16> {
+        if n < 2 {
+            return None;
+        }
+        sorted.get(n as usize - 2).map(|e| e.id)
+    };
+
+    let mut change = LogisticsConfigChange {
+        priorities: [128, 128, 128, 128],
+        ..Default::default()
+    };
+    let mut any = false;
+    for line in fields_str.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let eq = line.find('=')?;
+        let key = &line[..eq];
+        let value = &line[eq + 1..];
+        // A non-numeric dropdown value is refused (never skipped silently).
+        let n: u32 = value.parse().ok()?;
+        match key {
+            "sorter_mode" if (1..=4).contains(&n) => {
+                change.sorter_mode = Some((n - 1) as u8);
+                any = true;
+            }
+            "filter0" | "filter1" | "filter2" | "filter3" if n >= 2 => {
+                change.filter_items.push(selection_to_id(n)?);
+                any = true;
+            }
+            "sort_out0" | "sort_out1" | "sort_out2" if n >= 2 => {
+                let out_idx: u8 = if key.ends_with('0') {
+                    0
+                } else if key.ends_with('1') {
+                    1
+                } else {
+                    2
+                };
+                change.sort_mappings.push((selection_to_id(n)?, out_idx));
+                any = true;
+            }
+            "splitter_mode" if (1..=2).contains(&n) => {
+                change.splitter_mode = Some((n - 1) as u8);
+                any = true;
+            }
+            "prio0" | "prio1" | "prio2" if (1..=5).contains(&n) => {
+                let idx: usize = if key.ends_with('0') {
+                    0
+                } else if key.ends_with('1') {
+                    1
+                } else {
+                    2
+                };
+                change.priorities[idx] = PRIO_STEPS[(n - 1) as usize];
+                change.priorities_present = true;
+                any = true;
+            }
+            _ => return None, // unknown key or out-of-range value → refusal
+        }
+    }
+    if !any {
+        return None; // nothing to apply → refusal
+    }
+    Some(SubmitPoststate::LogisticsConfig { pos, change })
+}
+
+/// Apply an accepted logistics config change to a node (the commit's locked
+/// scope calls this — the same order as `apply_logistics_config`: the sorter
+/// filter first (it resets the mapping), then the mappings, then the splitter).
+fn apply_logistics_config_change(
+    node: &mut crate::sim::LogisticsNode,
+    change: &LogisticsConfigChange,
+) {
+    use crate::sim::{SorterMode, SplitterMode};
+    if let Some(mode) = change.sorter_mode {
+        let sorter_mode = match mode {
+            1 => SorterMode::BlockList,
+            2 => SorterMode::AllowList,
+            3 => SorterMode::SortByType,
+            _ => SorterMode::PassAll,
+        };
+        node.set_sorter_filter(sorter_mode, change.filter_items.clone());
+    }
+    if !change.sort_mappings.is_empty() {
+        for (item_id, out_idx) in &change.sort_mappings {
+            node.set_sorter_mapping(*item_id, *out_idx);
+        }
+    }
+    if let Some(mode) = change.splitter_mode {
+        let splitter_mode = if mode == 1 {
+            SplitterMode::Priority
+        } else {
+            SplitterMode::RoundRobin
+        };
+        node.set_splitter_priorities(change.priorities, splitter_mode);
+    }
+}
+
 /// Synchronises a machine's inventories from the C++ view (node metadata
 /// -> Rust). The input/output arrays are buffers of ItemStack (repr(C) — ABI
 /// identical to SimItemStackPod on the C++ side; item_id=0 -> empty slot).
@@ -1377,6 +1556,39 @@ pub unsafe extern "C" fn factory_sync_machine_inventories(
     let out_slice = std::slice::from_raw_parts(output, n_out as usize);
     catch_unwind(AssertUnwindSafe(|| {
         sim.sync_machine_inventories(pos, in_slice, out_slice)
+    }))
+    .unwrap_or(false)
+}
+
+/// F04 step 12 (11a §0.3:88): the canonical GUARDED mirror reconciliation —
+/// synchronise a machine's derived Rust mirrors from the ACTUAL native
+/// inventories inside the same batch scope (the commit path). It is never a
+/// second game-rules authority and never an independent generation bump: the
+/// native values win, the mirrors are derived. Per the F04 guard discipline it
+/// requires the active `SimWriteTransaction` owned by the calling thread and
+/// fails fast (false) otherwise.
+///
+/// # Safety
+/// `handle` from `factory_init`; `input`/`output` point to buffers of
+/// `n_in`/`n_out` valid elements; called inside the active write transaction.
+#[no_mangle]
+pub unsafe extern "C" fn factory_sync_machine_inventories_locked(
+    handle: *mut FactoryHandle,
+    x: i16,
+    y: i16,
+    z: i16,
+    input: *const ItemStack,
+    n_in: u32,
+    output: *const ItemStack,
+    n_out: u32,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        // F04 guard discipline: a locked mutation requires the active
+        // SimWriteTransaction owned by the calling thread (fail fast).
+        if !write_transaction_active(handle) {
+            return false;
+        }
+        factory_sync_machine_inventories(handle, x, y, z, input, n_in, output, n_out)
     }))
     .unwrap_or(false)
 }
@@ -1459,6 +1671,55 @@ pub unsafe extern "C" fn factory_dispatch_command(
         true
     }))
     .unwrap_or(false)
+}
+
+/// F02 step 4: the privilege a command requires, copied NUL-terminated into
+/// `out`. Returns the privilege length (0 = an every-player or unknown
+/// command — no privilege gate). The C++ transport calls `Server::checkPriv()`
+/// with it BEFORE dispatching, so a priv-gated command rejects a lacking peer
+/// before any mutation (guide 11a F02 §5 step 4). The registry strings are
+/// static, but Rust `str` is not NUL-terminated, so the priv is copied into
+/// the caller's buffer (the standard FFI string pattern here).
+///
+/// # Safety
+/// `command` is a valid C string (or null); `out` points to `cap` bytes (a
+/// null `out` with any `cap` is allowed — the length is still returned).
+#[no_mangle]
+pub unsafe extern "C" fn factory_command_required_priv(
+    command: *const c_char,
+    out: *mut c_char,
+    cap: u32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let priv_name = if command.is_null() {
+            None
+        } else {
+            std::ffi::CStr::from_ptr(command)
+                .to_str()
+                .ok()
+                .and_then(crate::command::command_required_priv)
+        };
+        match priv_name {
+            Some(p) => {
+                let bytes = p.as_bytes();
+                // Copy as much as fits, always NUL-terminate when there is a
+                // byte of room; the true length is returned regardless.
+                if !out.is_null() && cap > 0 {
+                    let n = bytes.len().min(cap as usize - 1);
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast::<u8>(), n);
+                    *out.add(n) = 0;
+                }
+                bytes.len() as u32
+            }
+            None => {
+                if !out.is_null() && cap > 0 {
+                    *out = 0;
+                }
+                0
+            }
+        }
+    }))
+    .unwrap_or(0)
 }
 
 // Phase 5b — Logistics nodes (sorters, mergers, splitters)
@@ -2101,20 +2362,26 @@ use crate::sim::persistence::native_store::{
     PlayerList, PlayerStore, StoreImage, StoreImageList, STORE_VERSION,
 };
 use crate::sim::persistence::operation_results::{
-    OperationResult, OperationResults, OP_KIND_CYCLE_COMPLETE, OP_KIND_MANUAL_DIG,
-    OP_KIND_MINER_EXTRACT, OP_STATUS_APPLIED, OP_STATUS_INVALID,
+    OperationResult, OperationResults, OP_KIND_CYCLE_COMPLETE, OP_KIND_FORMSPEC_SUBMIT,
+    OP_KIND_MANUAL_DIG, OP_KIND_MINER_EXTRACT, OP_KIND_TRANSFER, OP_STATUS_APPLIED,
+    OP_STATUS_INVALID,
 };
 use crate::sim::persistence::recovery::{poststate_manifest, PreparedResolution, WorldOrigin};
 use crate::sim::persistence::rust_delta::{DeltaSection, RustDelta};
-use crate::sim::persistence::sections::{MachineRecord, MachinesSection, MACHINES_SECTION_VERSION};
-use crate::sim::persistence::snapshot_payload::{SectionData, SECTION_MACHINE_PROGRESS};
+use crate::sim::persistence::sections::{
+    BeltItemRecord, BeltRecord, BeltsLogisticsSection, LogisticsRecord, MachineRecord,
+    MachinesSection, BELTS_LOGISTICS_SECTION_VERSION, MACHINES_SECTION_VERSION,
+};
+use crate::sim::persistence::snapshot_payload::{
+    SectionData, SECTION_BELTS_LOGISTICS, SECTION_MACHINE_PROGRESS,
+};
 use crate::sim::persistence::PersistenceError;
 use crate::types::{
     FactoryBatchOpPod, FactoryBatchPrepareOutPod, FactoryInvWritePod, FactoryInventoryVetoPod,
     FactoryMetaWritePod, FactoryPersistenceStatusPod, FactoryPlayerWritePod, FactoryRawListPod,
     FactoryRawMapBlockPod, FactoryRawMetaPod, FactoryRawNodePod, FactoryRawPlayerPod,
     FactoryRawSlotPod, FactoryRecoverOutPod, FactoryStoreApplierFn, FactoryStoreProviderFn,
-    FactoryStoreRefPod,
+    FactoryStoreRefPod, FactoryTransferResultPod,
 };
 
 /// Prepare-result statuses (FactoryBatchPrepareOutPod.status).
@@ -3154,6 +3421,630 @@ pub unsafe extern "C" fn factory_canonical_store_hash(
     }))
     .unwrap_or(0)
 }
+
+// === F04 step 11: transfer batch dry-run (roadmap §6.4) =====================
+//
+// The drained batch is the single mutation boundary for item moves: the
+// worker collects typed `TransferIntent` hints OUTSIDE the locks, and the
+// prepare dry-runs each intent against the live simulation plus the EVOLVING
+// batch poststate (native list preimages captured through the provider, Rust
+// belt/logistics state). An approved move produces field-scoped native
+// writes (source decrement + destination increment), the Rust delta carries
+// the Rust-only endpoint poststates (belt item / logistics buffer) and the
+// reconciled machine mirrors, and the commit reports every ACTUAL outcome
+// (intent id + status + moved) through `factory_transfer_result_locked`.
+// Never a silent return, never a fabricated refund, never a second
+// generation owner.
+
+use crate::sim::delta::{BeltItem, TRANSFER_INTENT_UNASSIGNED};
+use crate::sim::logistics::LOGISTICS_MAX_BUFFER;
+use crate::sim::persistence::operation_results::{
+    TRANSFER_STATUS_APPLIED, TRANSFER_STATUS_DEST_LIMITED, TRANSFER_STATUS_DUPLICATE,
+    TRANSFER_STATUS_INVALID, TRANSFER_STATUS_METADATA_SKIP, TRANSFER_STATUS_SOURCE_CHANGED,
+};
+use crate::sim::stack_limit;
+use std::collections::{HashMap, HashSet};
+
+/// A memoizing probe: within ONE prepare call the native stores cannot
+/// change (the caller holds the engine EnvAutoLock and the Rust write
+/// transaction), so every store key is captured at most once even though the
+/// transfer dry-run and the postimage pass both read them.
+type StoreReadFn<'a> = dyn Fn(u32, &[u8]) -> Option<Vec<u8>> + 'a;
+
+struct MemoProbe<'a> {
+    inner: &'a StoreReadFn<'a>,
+    cache: RefCell<HashMap<Vec<u8>, Option<Vec<u8>>>>,
+}
+
+impl<'a> MemoProbe<'a> {
+    fn read(&self, class: u32, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(hit) = self.cache.borrow().get(key) {
+            return hit.clone();
+        }
+        let captured = (self.inner)(class, key);
+        self.cache
+            .borrow_mut()
+            .insert(key.to_vec(), captured.clone());
+        captured
+    }
+}
+
+/// The full slot state of one native list inside the batch overlay:
+/// `(slot_index, item_id, count)` in slot order (empty slots carry
+/// `(i, 0, 0)`).
+type OverlaySlots = Vec<(u32, u32, u32)>;
+
+/// Read one native node list's full slot state through the (memoized) probe:
+/// `None` when the store is unreadable or the list is absent — the explicit
+/// metadata-skip outcome, never a fabricated empty list.
+fn read_native_list_slots(probe: &MemoProbe, pos: BlockPos, list: &str) -> Option<OverlaySlots> {
+    let key = block_store_key(pos);
+    let preimage = probe.read(0, &key)?;
+    let store =
+        crate::sim::persistence::native_store::MapBlockStore::from_canonical_bytes(&preimage)
+            .ok()?;
+    let want = block_store_list_name(pos, list);
+    let entry = store.inventory_lists.iter().find(|l| l.name == want)?;
+    let mut slots: OverlaySlots = entry
+        .slots
+        .iter()
+        .map(|s| (s.slot_index, s.item_id, s.count))
+        .collect();
+    slots.sort_by_key(|(idx, _, _)| *idx);
+    Some(slots)
+}
+
+/// The evolving batch poststate the transfer dry-runs validate against
+/// (guide 11a F04 §4: "the same locked snapshot and the evolving batch
+/// poststate"). Native lists start from their canonical preimages; Rust-only
+/// endpoints start from the live belt/logistics state. Every approved write
+/// updates the overlay so later intents in the same batch see the actual
+/// poststate, never the pre-batch snapshot.
+struct TransferOverlay {
+    /// (pos, "input"/"output") -> full slot state.
+    native_lists: HashMap<(BlockPos, &'static str), OverlaySlots>,
+    /// Belt item poststates (Rust-only endpoints).
+    belts: HashMap<BlockPos, Vec<BeltItem>>,
+    /// Logistics buffer poststates (Rust-only endpoints).
+    logistics: HashMap<BlockPos, Vec<BeltItem>>,
+}
+
+impl TransferOverlay {
+    fn new() -> Self {
+        Self {
+            native_lists: HashMap::new(),
+            belts: HashMap::new(),
+            logistics: HashMap::new(),
+        }
+    }
+
+    /// The current full slot state of a native node list (overlay first,
+    /// canonical preimage second). `None` when the store is unreadable or the
+    /// list is absent — the explicit metadata-skip outcome.
+    fn native_list(
+        &mut self,
+        probe: &MemoProbe,
+        pos: BlockPos,
+        list: &'static str,
+    ) -> Option<&OverlaySlots> {
+        // First touch: initialize the overlay from the canonical preimage
+        // (the fallible read happens in the helper so the entry borrow stays
+        // clean). An unreadable store or an absent list yields no entry —
+        // the explicit metadata-skip outcome.
+        if self.native_lists.contains_key(&(pos, list)) {
+            return self.native_lists.get(&(pos, list));
+        }
+        let slots = read_native_list_slots(probe, pos, list)?;
+        self.native_lists.insert((pos, list), slots);
+        self.native_lists.get(&(pos, list))
+    }
+
+    /// The current belt item poststate (overlay first, live sim second).
+    /// `None` when the belt is not in the simulation.
+    fn belt_items(&mut self, sim: &FactorySim, pos: BlockPos) -> Option<&Vec<BeltItem>> {
+        // A belt absent from the simulation is an invalid endpoint.
+        if !sim.belts.contains_key(&pos) {
+            return None;
+        }
+        self.belts.entry(pos).or_insert_with(|| {
+            sim.belts
+                .get(&pos)
+                .map(|b| b.items.clone())
+                .unwrap_or_default()
+        });
+        self.belts.get(&pos)
+    }
+
+    /// The current logistics buffer poststate (overlay first, live sim
+    /// second). `None` when the node is not in the simulation.
+    fn logistics_buffer(&mut self, sim: &FactorySim, pos: BlockPos) -> Option<&Vec<BeltItem>> {
+        // A logistics node absent from the simulation is an invalid endpoint.
+        let node = sim.logistics.get_node(pos)?;
+        let buffer = node.buffer.clone();
+        self.logistics.entry(pos).or_insert_with(|| buffer.clone());
+        self.logistics.get(&pos)
+    }
+}
+
+/// The outcome of one dry-run transfer intent.
+struct TransferOutcome {
+    /// The effective intent id (allocated or explicit).
+    intent_id: u64,
+    /// True when the id was validly issued (allocated, or explicit within
+    /// [completed, allocation) and not a batch duplicate): the commit retires
+    /// it. Never-issued ids (status 4/6 id violations) are not retired.
+    issued: bool,
+    /// A `TRANSFER_STATUS_*` discriminant.
+    status: u32,
+    /// The ACTUAL absorbed count — the remainder stays at the source.
+    moved: u16,
+    /// Native field-scoped writes of the approved move (full slot values).
+    writes: Vec<FactoryInvWritePod>,
+    /// Block positions whose native store received a write (touched stores /
+    /// CAS).
+    touched_positions: Vec<BlockPos>,
+    /// Rust delta endpoint poststates (Rust-only endpoints).
+    belt_post: Option<(BlockPos, Vec<BeltItem>)>,
+    logistics_post: Option<(BlockPos, Vec<BeltItem>)>,
+    /// Machines whose native lists moved — their mirror records are
+    /// reconciled from the overlay (the actual native poststate).
+    machines_touched: Vec<BlockPos>,
+}
+
+/// The native list selector of a transfer endpoint (0 = "input",
+/// 1 = "output"); `None` for any other value (invalid intent).
+fn transfer_list_name(sel: u8) -> Option<&'static str> {
+    match sel {
+        0 => Some("input"),
+        1 => Some("output"),
+        _ => None,
+    }
+}
+
+/// First-fit placement of `count` items of `item_id` into the overlay slot
+/// state (merge into same-item stacks within the registry stack limit, then
+/// empty slots — the engine's whole-list `addItem` semantics). Returns the
+/// touched slots with their post-addition counts and the ACTUAL absorbed
+/// total (the remainder stays at the source).
+fn first_fit_placement(
+    slots: &OverlaySlots,
+    item_id: u16,
+    count: u16,
+) -> (Vec<(usize, u32, u32)>, u16) {
+    let limit = stack_limit(item_id);
+    let mut remaining = count;
+    let mut touched: Vec<(usize, u32, u32)> = Vec::new();
+    // Pass 1: merge into existing same-item stacks (slot order).
+    for (i, &(_, item, cnt)) in slots.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        if item == u32::from(item_id) && cnt > 0 && cnt < limit {
+            let room = limit - cnt;
+            let take = room.min(u32::from(remaining));
+            touched.push((i, item, cnt + take));
+            remaining = remaining.saturating_sub(take as u16);
+        }
+    }
+    // Pass 2: empty slots (slot order).
+    for (i, &(_, item, cnt)) in slots.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        if cnt == 0 && item == 0 && limit > 0 {
+            let take = limit.min(u32::from(remaining));
+            touched.push((i, u32::from(item_id), take));
+            remaining = remaining.saturating_sub(take as u16);
+        }
+    }
+    (touched, count.saturating_sub(remaining))
+}
+
+/// F04 step 11: dry-run ONE transfer intent against the live simulation and
+/// the evolving batch overlay (roadmap §6.4). Pure rule: the overlay changes
+/// only for an approved move (moved > 0) — a rejected intent leaves the
+/// ENTIRE leftover at source and produces no native write, no journal success
+/// claim and no generation bump.
+///
+/// `intent_id`/`issued` carry the id-validation result (the caller allocated
+/// or validated it): status 4/6 id violations are reported here with
+/// `issued = false`.
+fn dry_run_transfer(
+    sim: &FactorySim,
+    overlay: &mut TransferOverlay,
+    probe: &MemoProbe,
+    op: &FactoryBatchOpPod,
+    intent_id: u64,
+    issued: bool,
+    id_status: u32,
+) -> TransferOutcome {
+    let outcome = |status: u32, moved: u16| TransferOutcome {
+        intent_id,
+        issued,
+        status,
+        moved,
+        writes: Vec::new(),
+        touched_positions: Vec::new(),
+        belt_post: None,
+        logistics_post: None,
+        machines_touched: Vec::new(),
+    };
+
+    // An id violation (invalid/duplicate) short-circuits before any state
+    // inspection: never-issued ids never retire and never touch the overlay.
+    if !issued {
+        return outcome(id_status, 0);
+    }
+
+    // 1. Field validation: item, count, list selectors.
+    let from_list = match transfer_list_name(op.from_list) {
+        Some(name) => name,
+        None => return outcome(TRANSFER_STATUS_INVALID, 0),
+    };
+    let to_list = match transfer_list_name(op.to_list) {
+        Some(name) => name,
+        None => return outcome(TRANSFER_STATUS_INVALID, 0),
+    };
+    if op.count == 0 || op.item_id == 0 {
+        return outcome(TRANSFER_STATUS_INVALID, 0);
+    }
+    // An unknown item yields limit 0 (registry fail-closed) — the count can
+    // never fit, so the intent is invalid; a known item must fit its own
+    // registry stack limit in one move.
+    let limit = stack_limit(op.item_id);
+    if limit == 0 || u32::from(op.count) > limit {
+        return outcome(TRANSFER_STATUS_INVALID, 0);
+    }
+    let from_pos = BlockPos {
+        x: op.x,
+        y: op.y,
+        z: op.z,
+    };
+    let to_pos = BlockPos {
+        x: op.to_x,
+        y: op.to_y,
+        z: op.to_z,
+    };
+    if from_pos == to_pos {
+        return outcome(TRANSFER_STATUS_INVALID, 0);
+    }
+
+    // 2. Source endpoint classification + validation.
+    //    A machine source is native (its list must still hold the hinted
+    //    stack — native wins); a belt/logistics source is Rust-only (the
+    //    item must still be in the overlay state).
+    enum Source {
+        /// Native machine list at the validated slot.
+        Native { slot: usize },
+        /// Rust-only belt state (removal on approval).
+        Belt,
+        /// Rust-only logistics buffer (removal on approval).
+        Logistics,
+    }
+    let source = if sim.machines.contains_key(&from_pos) {
+        let Some(slots) = overlay.native_list(probe, from_pos, from_list).cloned() else {
+            return outcome(TRANSFER_STATUS_METADATA_SKIP, 0);
+        };
+        let src_slot = if op.from_slot >= 0 {
+            let idx = op.from_slot as usize;
+            if idx >= slots.len() {
+                return outcome(TRANSFER_STATUS_INVALID, 0);
+            }
+            idx
+        } else {
+            // First fitting slot: the first stack of the item with enough
+            // count.
+            match slots.iter().position(|&(_, item, cnt)| {
+                item == u32::from(op.item_id) && cnt >= u32::from(op.count)
+            }) {
+                Some(idx) => idx,
+                None => return outcome(TRANSFER_STATUS_SOURCE_CHANGED, 0),
+            }
+        };
+        let (_, item, cnt) = slots[src_slot];
+        if item != u32::from(op.item_id) || cnt < u32::from(op.count) {
+            // Native wins: the source no longer holds the hinted stack —
+            // the ENTIRE remainder stays at source, nothing moves.
+            return outcome(TRANSFER_STATUS_SOURCE_CHANGED, 0);
+        }
+        Source::Native { slot: src_slot }
+    } else if sim.belts.contains_key(&from_pos) {
+        let Some(items) = overlay.belt_items(sim, from_pos).cloned() else {
+            return outcome(TRANSFER_STATUS_INVALID, 0);
+        };
+        if !items
+            .iter()
+            .any(|i| i.item_id == op.item_id && i.count == op.count)
+        {
+            return outcome(TRANSFER_STATUS_SOURCE_CHANGED, 0);
+        }
+        Source::Belt
+    } else if sim.logistics.get_node(from_pos).is_some() {
+        let Some(buffer) = overlay.logistics_buffer(sim, from_pos).cloned() else {
+            return outcome(TRANSFER_STATUS_INVALID, 0);
+        };
+        if !buffer
+            .iter()
+            .any(|i| i.item_id == op.item_id && i.count == op.count)
+        {
+            return outcome(TRANSFER_STATUS_SOURCE_CHANGED, 0);
+        }
+        Source::Logistics
+    } else {
+        return outcome(TRANSFER_STATUS_INVALID, 0);
+    };
+
+    // 3. Destination endpoint classification + capacity. A belt/logistics
+    //    endpoint is Rust-only; a machine OR a chest/other node outside the
+    //    simulation is native (the list must exist — missing metadata is the
+    //    explicit skip outcome, never a silent drop).
+    enum Dest {
+        /// Native list (machine input/output or chest): the touched slots
+        /// with their post-addition counts and the ACTUAL absorbed total.
+        Native {
+            touched: Vec<(usize, u32, u32)>,
+            absorbed: u16,
+        },
+        /// Rust-only belt: capacity approved (insertion on approval).
+        Belt,
+        /// Rust-only logistics buffer: capacity approved.
+        Logistics,
+    }
+    let dest = if sim.belts.contains_key(&to_pos) {
+        // Rust-only belt destination: capacity probe (the batch insertion is
+        // the approval effect; a full belt is full backpressure — the entire
+        // leftover stays at source).
+        let Some(items) = overlay.belt_items(sim, to_pos).cloned() else {
+            return outcome(TRANSFER_STATUS_INVALID, 0);
+        };
+        let capacity = sim
+            .belts
+            .get(&to_pos)
+            .map(|b| b.capacity as usize)
+            .unwrap_or(0);
+        if items.len() >= capacity {
+            return outcome(TRANSFER_STATUS_DEST_LIMITED, 0);
+        }
+        Dest::Belt
+    } else if sim.logistics.get_node(to_pos).is_some() {
+        let Some(buffer) = overlay.logistics_buffer(sim, to_pos).cloned() else {
+            return outcome(TRANSFER_STATUS_INVALID, 0);
+        };
+        if buffer.len() >= LOGISTICS_MAX_BUFFER {
+            return outcome(TRANSFER_STATUS_DEST_LIMITED, 0);
+        }
+        Dest::Logistics
+    } else {
+        // Native destination: a machine (mirror reconciled at commit) or a
+        // chest/other node with native lists.
+        let Some(slots) = overlay.native_list(probe, to_pos, to_list).cloned() else {
+            return outcome(TRANSFER_STATUS_METADATA_SKIP, 0);
+        };
+        if op.to_slot >= 0 {
+            // Exact slot: all-or-nothing.
+            let idx = op.to_slot as usize;
+            if idx >= slots.len() {
+                return outcome(TRANSFER_STATUS_INVALID, 0);
+            }
+            let (_, item, cnt) = slots[idx];
+            let ok = (item == 0 && cnt == 0 && u32::from(op.count) <= limit)
+                || (item == u32::from(op.item_id) && cnt > 0 && cnt + u32::from(op.count) <= limit);
+            if !ok {
+                // The exact slot cannot absorb the stack: full backpressure,
+                // the ENTIRE leftover stays at source.
+                return outcome(TRANSFER_STATUS_DEST_LIMITED, 0);
+            }
+            let new_cnt = if item == 0 {
+                u32::from(op.count)
+            } else {
+                cnt + u32::from(op.count)
+            };
+            Dest::Native {
+                touched: vec![(idx, u32::from(op.item_id), new_cnt)],
+                absorbed: op.count,
+            }
+        } else {
+            // First fitting slot: merge into same-item stacks, then empty
+            // slots (the engine's whole-list addItem semantics). A full
+            // destination absorbs nothing; a partial capacity reports the
+            // ACTUAL moved and leaves the remainder at source.
+            let (touched, absorbed) = first_fit_placement(&slots, op.item_id, op.count);
+            if absorbed == 0 {
+                return outcome(TRANSFER_STATUS_DEST_LIMITED, 0);
+            }
+            Dest::Native { touched, absorbed }
+        }
+    };
+
+    // 4. The ACTUAL moved count: native destinations absorb via first-fit /
+    //    exact slot; Rust-only destinations take the whole stack when they
+    //    have room. The status: 0 applied (full move), 2 dest limited (the
+    //    partial or full case — `moved` carries the actual count).
+    let moved: u16 = match &dest {
+        Dest::Native { absorbed, .. } => *absorbed,
+        Dest::Belt | Dest::Logistics => op.count,
+    };
+    let status = if moved == op.count {
+        TRANSFER_STATUS_APPLIED
+    } else {
+        // moved < count: the destination absorbed part (or nothing) — the
+        // remainder stays at source (never truncation, never a silent
+        // return).
+        TRANSFER_STATUS_DEST_LIMITED
+    };
+    if moved == 0 {
+        // Full backpressure: the destination absorbed nothing — the ENTIRE
+        // leftover stays at source, no native write, no overlay change.
+        return outcome(status, 0);
+    }
+
+    // 5. Approved move: native writes + overlay updates + Rust endpoint
+    //    poststates. The overlay only changes here — a rejection above never
+    //    touched it.
+    let mut writes: Vec<FactoryInvWritePod> = Vec::new();
+    let mut touched_positions: Vec<BlockPos> = Vec::new();
+    let mut machines_touched: Vec<BlockPos> = Vec::new();
+    let mut belt_post: Option<(BlockPos, Vec<BeltItem>)> = None;
+    let mut logistics_post: Option<(BlockPos, Vec<BeltItem>)> = None;
+
+    // 5a. Native source decrement (machine output/input list slot).
+    if let Source::Native { slot } = source {
+        let remaining = u32::from(op.count) - u32::from(moved);
+        writes.push(FactoryInvWritePod {
+            x: from_pos.x,
+            y: from_pos.y,
+            z: from_pos.z,
+            _pad: 0,
+            list_name: list_name_pod(from_list),
+            slot_index: slot as u32,
+            item_id: if remaining == 0 {
+                0
+            } else {
+                u32::from(op.item_id)
+            },
+            count: remaining,
+        });
+        if let Some(slots) = overlay.native_lists.get_mut(&(from_pos, from_list)) {
+            if let Some(entry) = slots.get_mut(slot) {
+                entry.1 = if remaining == 0 {
+                    0
+                } else {
+                    u32::from(op.item_id)
+                };
+                entry.2 = remaining;
+            }
+        }
+        touched_positions.push(from_pos);
+        if sim.machines.contains_key(&from_pos) {
+            machines_touched.push(from_pos);
+        }
+    } else if let Source::Belt = source {
+        // Rust-only source: the belt gives up exactly the MOVED count — a
+        // partial move leaves the ENTIRE remainder at source (the stack is
+        // reduced, never removed wholesale when moved < count).
+        if let Some(items) = overlay.belts.get_mut(&from_pos) {
+            if let Some(idx) = items
+                .iter()
+                .position(|i| i.item_id == op.item_id && i.count == op.count)
+            {
+                if moved == op.count {
+                    items.remove(idx);
+                } else {
+                    items[idx].count -= moved;
+                }
+                belt_post = Some((from_pos, items.clone()));
+            }
+        }
+    } else if let Source::Logistics = source {
+        // Rust-only source: same remainder rule for the logistics buffer.
+        if let Some(buffer) = overlay.logistics.get_mut(&from_pos) {
+            if let Some(idx) = buffer
+                .iter()
+                .position(|i| i.item_id == op.item_id && i.count == op.count)
+            {
+                if moved == op.count {
+                    buffer.remove(idx);
+                } else {
+                    buffer[idx].count -= moved;
+                }
+                logistics_post = Some((from_pos, buffer.clone()));
+            }
+        }
+    }
+
+    // 5b. Native destination increments (first-fit / exact slot).
+    if let Dest::Native { touched, .. } = &dest {
+        for &(idx, item, new_cnt) in touched {
+            writes.push(FactoryInvWritePod {
+                x: to_pos.x,
+                y: to_pos.y,
+                z: to_pos.z,
+                _pad: 0,
+                list_name: list_name_pod(to_list),
+                slot_index: idx as u32,
+                item_id: item,
+                count: new_cnt,
+            });
+            if let Some(slots) = overlay.native_lists.get_mut(&(to_pos, to_list)) {
+                if let Some(entry) = slots.get_mut(idx) {
+                    entry.1 = item;
+                    entry.2 = new_cnt;
+                }
+            }
+        }
+        touched_positions.push(to_pos);
+        if sim.machines.contains_key(&to_pos) {
+            machines_touched.push(to_pos);
+        }
+    } else if let Dest::Belt = dest {
+        if let Some(items) = overlay.belts.get_mut(&to_pos) {
+            items.push(BeltItem {
+                item_id: op.item_id,
+                count: moved,
+                progress: 0,
+            });
+            belt_post = Some((to_pos, items.clone()));
+        }
+    } else if let Dest::Logistics = dest {
+        if let Some(buffer) = overlay.logistics.get_mut(&to_pos) {
+            buffer.push(BeltItem {
+                item_id: op.item_id,
+                count: moved,
+                progress: 0,
+            });
+            logistics_post = Some((to_pos, buffer.clone()));
+        }
+    }
+
+    TransferOutcome {
+        intent_id,
+        issued: true,
+        status,
+        moved,
+        writes,
+        touched_positions,
+        belt_post,
+        logistics_post,
+        machines_touched,
+    }
+}
+
+/// The NUL-terminated list-name POD buffer for a native write.
+fn list_name_pod(name: &str) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    let b = name.as_bytes();
+    let n = b.len().min(15);
+    buf[..n].copy_from_slice(&b[..n]);
+    buf
+}
+
+/// F04 step 11: the machine mirror reconciled from the overlay's FINAL native
+/// list state — the actual native poststate the batch applies (guide 11a F04
+/// §4: "reconcile derived mirrors from the full actual native readback").
+/// `None` per list when the overlay has no entry for it OR the entry is not a
+/// complete machine list (fewer than 4 slots — an anomalous/synthetic store):
+/// the mirror poststate then stands, never a silently dropped slot.
+type MachineMirrorList = [(u16, u16); 4];
+
+fn overlay_machine_lists(
+    overlay: &TransferOverlay,
+    pos: BlockPos,
+) -> (Option<MachineMirrorList>, Option<MachineMirrorList>) {
+    let to_mirror = |list: &'static str| -> Option<MachineMirrorList> {
+        overlay.native_lists.get(&(pos, list)).and_then(|slots| {
+            if slots.len() < 4 {
+                return None;
+            }
+            let mut mirror = [(0u16, 0u16); 4];
+            for &(slot_index, item, count) in slots.iter().take(4) {
+                mirror[slot_index as usize] = (item as u16, count as u16);
+            }
+            Some(mirror)
+        })
+    };
+    (to_mirror("input"), to_mirror("output"))
+}
+
 /// Prepare a drained batch (F04/F08 §0.3 `factory_batch_prepare_locked`):
 /// under the locked scope, dry-run every `RecipeCycleOperation` hint against
 /// the verified native baseline, capture the touched map-block stores'
@@ -3195,7 +4086,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         if op_count > 4096 {
             return PREP_STATUS_INVALID;
         }
-        let Some((sim, mut persistence)) = dual_lock(handle) else {
+        let Some((mut sim, mut persistence)) = dual_lock(handle) else {
             return PREP_STATUS_INVALID;
         };
         let Some(slot) = persistence.as_mut() else {
@@ -3218,7 +4109,8 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         out_pod.manual_dig_decision = 0;
         out_pod.manual_dig_exhausted = 0;
 
-        // 1. Copy + validate the hints (recipe cycle or miner extract).
+        // 1. Copy + validate the hints (recipe cycle, miner extract, manual
+        //    dig or transfer intent).
         let op_slice: &[FactoryBatchOpPod] = if op_count == 0 {
             &[]
         } else if ops.is_null() {
@@ -3230,6 +4122,8 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             if op.kind != OP_KIND_CYCLE_COMPLETE
                 && op.kind != OP_KIND_MINER_EXTRACT
                 && op.kind != OP_KIND_MANUAL_DIG
+                && op.kind != OP_KIND_TRANSFER
+                && op.kind != OP_KIND_FORMSPEC_SUBMIT
             {
                 return PREP_STATUS_INVALID;
             }
@@ -3240,11 +4134,20 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         //    through the provider and run the F07 rule. Two miners on one
         //    deposit share an evolving poststate overlay, so the native counter
         //    is never spent twice within the batch (the conservation guarantee).
-        let probe = make_probe(provider, provider_user_data);
+        //    F04 step 11: the probe is memoized — within ONE prepare call the
+        //    stores cannot change (EnvAutoLock + write transaction held), so
+        //    every touched store is captured at most once across the miner/
+        //    dig dry-runs, the transfer overlay and the postimage pass.
+        let raw_probe = make_probe(provider, provider_user_data);
+        let memo = MemoProbe {
+            inner: &raw_probe,
+            cache: RefCell::new(HashMap::new()),
+        };
+        let probe = |class: u32, key: &[u8]| memo.read(class, key);
         let mut recipe_applied: Vec<(BlockPos, crate::sim::CyclePoststate)> = Vec::new();
         // (miner_pos, deposit_pos, poststate), in op order.
         let mut miner_applied: Vec<(BlockPos, BlockPos, MinerExtractPoststate)> = Vec::new();
-        let mut op_status: Vec<u32> = Vec::with_capacity(op_slice.len());
+        let mut op_status: Vec<u32> = vec![0; op_slice.len()];
         // deposit_pos -> the batch-final `ore_remaining` after every extraction
         // on that deposit so far (the evolving shared poststate).
         let mut deposit_overlay: std::collections::HashMap<BlockPos, u32> =
@@ -3267,7 +4170,15 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         let mut manual_dig_exhausted: u32 = 0;
         let mut exhausted_deposits: Vec<BlockPos> = Vec::new();
         let mut manual_dig_discover: Vec<u16> = Vec::new();
-        for op in op_slice {
+        for (op_index, op) in op_slice.iter().enumerate() {
+            // F04 step 11: transfer intents are dry-run in their own stage
+            // (allocation + ascending-id order against the evolving batch
+            // poststate), after the cycle/miner/dig dry-runs below.
+            // F02 step 6: formspec/config submits are parsed in their own
+            // stage (2c), after the transfers.
+            if op.kind == OP_KIND_TRANSFER || op.kind == OP_KIND_FORMSPEC_SUBMIT {
+                continue;
+            }
             let pos = BlockPos {
                 x: op.x,
                 y: op.y,
@@ -3284,7 +4195,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 let mut native = match read_deposit_native(&probe, deposit_pos) {
                     Some(n) => n,
                     None => {
-                        op_status.push(OP_STATUS_INVALID);
+                        op_status[op_index] = OP_STATUS_INVALID;
                         continue;
                     }
                 };
@@ -3345,7 +4256,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                         miner_applied.push((pos, deposit_pos, post));
                     }
                 }
-                op_status.push(status);
+                op_status[op_index] = status;
             } else if op.kind == OP_KIND_MANUAL_DIG {
                 // F07 manual dig: the dug node IS the deposit. Read the native
                 // deposit state and the digger's COMPLETE inventory through the
@@ -3355,7 +4266,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 let mut native = match read_deposit_native(&probe, deposit_pos) {
                     Some(n) => n,
                     None => {
-                        op_status.push(OP_STATUS_INVALID);
+                        op_status[op_index] = OP_STATUS_INVALID;
                         continue;
                     }
                 };
@@ -3374,17 +4285,17 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 // Parse the op's player key + ore name (fail closed on an
                 // absent or oversized field — never truncate/alias).
                 let Some(player_key) = parse_op_field(&op.player_key, op.player_key_len, 64) else {
-                    op_status.push(OP_STATUS_INVALID);
+                    op_status[op_index] = OP_STATUS_INVALID;
                     continue;
                 };
                 let Some(ore_name) = parse_op_field(&op.ore_name, op.ore_name_len, 32) else {
-                    op_status.push(OP_STATUS_INVALID);
+                    op_status[op_index] = OP_STATUS_INVALID;
                     continue;
                 };
                 let ore_name = String::from_utf8_lossy(&ore_name).into_owned();
                 // The digger's COMPLETE player inventory through the provider.
                 let Some(inventory) = read_player_inventory(&probe, &player_key) else {
-                    op_status.push(OP_STATUS_INVALID);
+                    op_status[op_index] = OP_STATUS_INVALID;
                     continue;
                 };
                 let seed = if world_seed != WORLD_SEED_UNSET {
@@ -3418,7 +4329,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                         manual_dig_applied.push((deposit_pos, player_key.clone(), post));
                     }
                 }
-                op_status.push(status);
+                op_status[op_index] = status;
             } else {
                 let run = sim.dry_run_cycle(pos);
                 if run.status == OP_STATUS_APPLIED {
@@ -3426,15 +4337,160 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                         recipe_applied.push((pos, post));
                     }
                 }
-                op_status.push(run.status);
+                op_status[op_index] = run.status;
             }
         }
 
-        if recipe_applied.is_empty() && miner_applied.is_empty() && manual_dig_applied.is_empty() {
-            // Nothing applied: a typed refusal, no journal record. The
-            // manual-dig decision is still surfaced (the C++ dig handler reads
-            // it for the refusal chat + prediction fixup even on a refused
-            // batch — a refused dig mutates nothing).
+        // 2b. F04 step 11: transfer intents. The drained batch allocates the
+        //     monotonic u64 intent ids for the unassigned hints (session
+        //     allocation high-water under the Rust lock, checked overflow),
+        //     validates explicit ids against the completed/allocation
+        //     high-waters, sorts ascending and dry-runs each intent against
+        //     the live simulation plus the EVOLVING batch poststate. The
+        //     cycle/miner native writes are seeded into the overlay first, so
+        //     a transfer of a machine the same batch just produced for sees
+        //     the batch poststate — the same locked snapshot and the evolving
+        //     batch poststate (guide 11a F04 §4).
+        let mut overlay = TransferOverlay::new();
+        for (pos, post) in &recipe_applied {
+            for (list, slots) in [("input", &post.input_slots), ("output", &post.output_slots)] {
+                if let Some(ov) = overlay.native_list(&memo, *pos, list).cloned() {
+                    let mut ov = ov;
+                    for &(slot_index, item_id, count) in slots {
+                        let idx = slot_index as usize;
+                        if idx < ov.len() {
+                            ov[idx] = (slot_index, item_id as u32, count as u32);
+                        }
+                    }
+                    overlay.native_lists.insert((*pos, list), ov);
+                }
+            }
+        }
+        for (miner_pos, _deposit_pos, post) in &miner_applied {
+            if let Some(ov) = overlay.native_list(&memo, *miner_pos, "output").cloned() {
+                let mut ov = ov;
+                for &(slot_index, item_id, count) in &post.output_slots {
+                    let idx = slot_index as usize;
+                    if idx < ov.len() {
+                        ov[idx] = (slot_index, item_id as u32, count as u32);
+                    }
+                }
+                overlay.native_lists.insert((*miner_pos, "output"), ov);
+            }
+        }
+        // Intent id allocation + validation (op order), then ascending sort.
+        let mut transfer_prepared: Vec<(usize, u64, bool, u32)> = Vec::new();
+        let mut issued_ids: HashSet<u64> = HashSet::new();
+        let mut alloc_overflow = false;
+        for (op_index, op) in op_slice.iter().enumerate() {
+            if op.kind != OP_KIND_TRANSFER {
+                continue;
+            }
+            let completed = sim.completed_intent_high_water();
+            let alloc_hw = sim.intent_alloc_high_water();
+            if op.intent_id == TRANSFER_INTENT_UNASSIGNED {
+                match sim.allocate_intent_id() {
+                    Some(id) => {
+                        issued_ids.insert(id);
+                        transfer_prepared.push((op_index, id, true, 0));
+                    }
+                    // Checked overflow refuses issuance read-only
+                    // (roadmap §6.4): never wrap around.
+                    None => alloc_overflow = true,
+                }
+            } else if op.intent_id >= alloc_hw {
+                // Never issued: an id at/above the allocation high-water.
+                transfer_prepared.push((op_index, op.intent_id, false, TRANSFER_STATUS_INVALID));
+            } else if op.intent_id < completed || !issued_ids.insert(op.intent_id) {
+                // Replay: below the completed high-water or repeated in-batch.
+                transfer_prepared.push((op_index, op.intent_id, false, TRANSFER_STATUS_DUPLICATE));
+            } else {
+                transfer_prepared.push((op_index, op.intent_id, true, 0));
+            }
+        }
+        if alloc_overflow {
+            out_pod.status = PREP_STATUS_READ_ONLY;
+            return PREP_STATUS_OK;
+        }
+        // Ascending intent-id order (roadmap §6.4: "sorted ascending").
+        transfer_prepared.sort_by_key(|(_, id, _, _)| *id);
+        let mut transfer_outcomes: Vec<(usize, TransferOutcome)> = Vec::new();
+        for &(op_index, intent_id, issued, id_status) in &transfer_prepared {
+            let op = &op_slice[op_index];
+            let outcome =
+                dry_run_transfer(&sim, &mut overlay, &memo, op, intent_id, issued, id_status);
+            op_status[op_index] = outcome.status;
+            transfer_outcomes.push((op_index, outcome));
+        }
+
+        // 2c. F02 step 6: accepted formspec/config submits. A submit batch
+        //     carries OP_KIND_FORMSPEC_SUBMIT ops only (the tick batch carries
+        //     cycle/miner/transfer hints — separate runDrainedBatch calls).
+        //     The fields are STRICTLY parsed: an accepted machine recipe change
+        //     rides the machine-record delta (step 6); an accepted logistics
+        //     config change is carried on the PendingBatch (applied inside the
+        //     commit's locked scope). A refused submit mutates nothing — if
+        //     nothing else applied, the batch refuses (no journal record, no
+        //     generation bump).
+        let mut submit_recipes: Vec<(BlockPos, u16)> = Vec::new();
+        let mut logistics_config_changes: Vec<(BlockPos, LogisticsConfigChange)> = Vec::new();
+        for (op_index, op) in op_slice.iter().enumerate() {
+            if op.kind != OP_KIND_FORMSPEC_SUBMIT {
+                continue;
+            }
+            let pos = BlockPos {
+                x: op.x,
+                y: op.y,
+                z: op.z,
+            };
+            let fields_len = op.fields_len as usize;
+            // An oversized submit (fields beyond the buffer) fails closed.
+            if fields_len > op.fields.len() {
+                op_status[op_index] = OP_STATUS_INVALID;
+                continue;
+            }
+            let Ok(fields_str) = std::str::from_utf8(&op.fields[..fields_len]) else {
+                op_status[op_index] = OP_STATUS_INVALID;
+                continue;
+            };
+            match parse_formspec_submit(&sim, pos, fields_str) {
+                Some(SubmitPoststate::MachineRecipe {
+                    pos: recipe_pos,
+                    recipe_id,
+                }) => {
+                    submit_recipes.push((recipe_pos, recipe_id));
+                    op_status[op_index] = OP_STATUS_APPLIED;
+                }
+                Some(SubmitPoststate::LogisticsConfig {
+                    pos: config_pos,
+                    change,
+                }) => {
+                    logistics_config_changes.push((config_pos, change));
+                    op_status[op_index] = OP_STATUS_APPLIED;
+                }
+                None => {
+                    // Refused: unknown key / malformed value / incompatible
+                    // recipe / node not machine-or-logistics. No mutation.
+                    op_status[op_index] = OP_STATUS_INVALID;
+                }
+            }
+        }
+
+        if recipe_applied.is_empty()
+            && miner_applied.is_empty()
+            && manual_dig_applied.is_empty()
+            && transfer_outcomes.is_empty()
+            && submit_recipes.is_empty()
+            && logistics_config_changes.is_empty()
+        {
+            // Nothing applied AND no transfer hints: a typed refusal, no
+            // journal record. A transfer batch ALWAYS proceeds — even when
+            // every intent is an expected rejection or a never-issued id —
+            // so every hint gets its explicit ACTUAL result (the reporter),
+            // while only issued ids retire the completed high-water. The
+            // manual-dig decision is still surfaced (the C++ dig handler
+            // reads it for the refusal chat + prediction fixup even on a
+            // refused batch — a refused dig mutates nothing).
             out_pod.status = PREP_STATUS_REFUSED;
             out_pod.manual_dig_decision = manual_dig_decision;
             out_pod.manual_dig_exhausted = manual_dig_exhausted;
@@ -3479,6 +4535,11 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                     count: count as u32,
                 });
             }
+        }
+        // F04 step 11: the approved transfer moves — source decrement +
+        // destination increments, field-scoped full slot values.
+        for (_, outcome) in &transfer_outcomes {
+            writes.extend_from_slice(&outcome.writes);
         }
 
         // 3b. The deposit counter metadata writes (F07): one write per distinct
@@ -3609,6 +4670,12 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         for (deposit_pos, player_key, _) in &manual_dig_applied {
             push_store(0, block_store_key(*deposit_pos));
             push_store(1, player_key.clone());
+        }
+        // F04 step 11: the transfer moves' native source/destination blocks.
+        for (_, outcome) in &transfer_outcomes {
+            for pos in &outcome.touched_positions {
+                push_store(0, block_store_key(*pos));
+            }
         }
         store_keys.sort();
 
@@ -3801,13 +4868,19 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         //    snapshot — restore merges by position). Miner records mirror the
         //    batch-final native counter back into the derived hint so the drill
         //    stops at a zero counter (native-wins; the mirror is never the
-        //    authority).
+        //    authority). F04 step 11: a machine touched by an approved
+        //    transfer reconciles its input/output mirror from the ACTUAL
+        //    native poststate (the overlay's final list state) — never a
+        //    blind second mirror stack, never a fabricated refund — and the
+        //    Rust-only endpoint poststates (belt items / logistics buffers)
+        //    ride section 2.
         let mut records = Vec::with_capacity(recipe_applied.len() + miner_applied.len());
         for (pos, post) in &recipe_applied {
             let Some(machine) = sim.machines.get(pos) else {
                 out_pod.status = PREP_STATUS_INTERNAL;
                 return PREP_STATUS_OK;
             };
+            let (touched_in, touched_out) = overlay_machine_lists(&overlay, *pos);
             records.push(MachineRecord {
                 x: pos.x,
                 y: pos.y,
@@ -3816,8 +4889,8 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 state: post.state as u32,
                 progress: post.progress,
                 recipe_id: machine.recipe_id,
-                input: post.input.map(|s| (s.item_id, s.count)),
-                output: post.output.map(|s| (s.item_id, s.count)),
+                input: touched_in.unwrap_or_else(|| post.input.map(|s| (s.item_id, s.count))),
+                output: touched_out.unwrap_or_else(|| post.output.map(|s| (s.item_id, s.count))),
                 miner_target_item: machine.miner_target_item,
                 miner_ore_remaining: machine.miner_ore_remaining,
                 miner_ore_purity: machine.miner_ore_purity,
@@ -3828,6 +4901,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 out_pod.status = PREP_STATUS_INTERNAL;
                 return PREP_STATUS_OK;
             };
+            let (touched_in, touched_out) = overlay_machine_lists(&overlay, *miner_pos);
             let final_remaining = deposit_overlay
                 .get(deposit_pos)
                 .copied()
@@ -3845,28 +4919,189 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 // cycle_pending).
                 progress: 0,
                 recipe_id: machine.recipe_id,
-                input: machine.input.map(|s| (s.item_id, s.count)),
-                output: post.output.map(|s| (s.item_id, s.count)),
+                input: touched_in.unwrap_or_else(|| machine.input.map(|s| (s.item_id, s.count))),
+                output: touched_out.unwrap_or_else(|| post.output.map(|s| (s.item_id, s.count))),
                 miner_target_item: machine.miner_target_item,
                 miner_ore_remaining: final_remaining,
                 miner_ore_purity: machine.miner_ore_purity,
             });
         }
-        let delta = RustDelta {
-            base_snapshot_id: slot.manager.current_snapshot_id(),
-            base_batch_id: slot.manager.committed_through_batch(),
-            next_intent_id: slot.manager.next_intent_id(),
-            sections: vec![DeltaSection {
-                section_id: SECTION_MACHINE_PROGRESS,
-                version: MACHINES_SECTION_VERSION,
-                bytes: match (MachinesSection { machines: records }).canonical_bytes() {
+        // F02 step 6: an accepted machine recipe submit gets its record — the
+        // new recipe_id with progress reset (a recipe change restarts the
+        // cycle), the machine's current state/inventories. A submit batch
+        // carries submits only, so these positions never collide with a cycle
+        // or miner record (separate runDrainedBatch calls).
+        for (pos, recipe_id) in &submit_recipes {
+            let Some(machine) = sim.machines.get(pos) else {
+                out_pod.status = PREP_STATUS_INTERNAL;
+                return PREP_STATUS_OK;
+            };
+            records.push(MachineRecord {
+                x: pos.x,
+                y: pos.y,
+                z: pos.z,
+                machine_type: machine.machine_type as u32,
+                state: machine.state as u32,
+                progress: 0,
+                recipe_id: *recipe_id,
+                input: machine.input.map(|s| (s.item_id, s.count)),
+                output: machine.output.map(|s| (s.item_id, s.count)),
+                miner_target_item: machine.miner_target_item,
+                miner_ore_remaining: machine.miner_ore_remaining,
+                miner_ore_purity: machine.miner_ore_purity,
+            });
+        }
+        // F04 step 11: machines touched ONLY by transfers get their reconciled
+        // record (current state/progress/recipe + the actual native list
+        // poststate). A rejected transfer never reaches here — its machine
+        // was not touched (no overlay write).
+        {
+            let mut seen: Vec<BlockPos> = records
+                .iter()
+                .map(|r| BlockPos {
+                    x: r.x,
+                    y: r.y,
+                    z: r.z,
+                })
+                .collect();
+            for (_, outcome) in &transfer_outcomes {
+                for pos in &outcome.machines_touched {
+                    if seen.contains(pos) {
+                        continue;
+                    }
+                    let Some(machine) = sim.machines.get(pos) else {
+                        continue; // defensive: the machine left the sim
+                    };
+                    seen.push(*pos);
+                    let (touched_in, touched_out) = overlay_machine_lists(&overlay, *pos);
+                    records.push(MachineRecord {
+                        x: pos.x,
+                        y: pos.y,
+                        z: pos.z,
+                        machine_type: machine.machine_type as u32,
+                        state: machine.state as u32,
+                        progress: machine.progress,
+                        recipe_id: machine.recipe_id,
+                        input: touched_in
+                            .unwrap_or_else(|| machine.input.map(|s| (s.item_id, s.count))),
+                        output: touched_out
+                            .unwrap_or_else(|| machine.output.map(|s| (s.item_id, s.count))),
+                        miner_target_item: machine.miner_target_item,
+                        miner_ore_remaining: machine.miner_ore_remaining,
+                        miner_ore_purity: machine.miner_ore_purity,
+                    });
+                }
+            }
+        }
+        // F04 step 11: the Rust-only endpoint poststates the approved
+        // transfers mutated (full belt/logistics records — section 2 restores
+        // by position, overwriting the items/buffer with the batch-final
+        // state).
+        let mut belt_records: Vec<BeltRecord> = Vec::new();
+        let mut logi_records: Vec<LogisticsRecord> = Vec::new();
+        let mut seen_belts: Vec<BlockPos> = Vec::new();
+        let mut seen_logi: Vec<BlockPos> = Vec::new();
+        for (_, outcome) in &transfer_outcomes {
+            if let Some((pos, _)) = &outcome.belt_post {
+                if !seen_belts.contains(pos) {
+                    seen_belts.push(*pos);
+                    if let Some(belt) = sim.belts.get(pos) {
+                        if let Some(items) = overlay.belts.get(pos) {
+                            belt_records.push(BeltRecord {
+                                x: pos.x,
+                                y: pos.y,
+                                z: pos.z,
+                                direction: belt.direction as u8,
+                                items: items
+                                    .iter()
+                                    .map(|i| BeltItemRecord {
+                                        item_id: i.item_id,
+                                        count: i.count,
+                                        progress: i.progress,
+                                    })
+                                    .collect(),
+                                speed: belt.speed,
+                                capacity: belt.capacity,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some((pos, _)) = &outcome.logistics_post {
+                if !seen_logi.contains(pos) {
+                    seen_logi.push(*pos);
+                    if let Some(node) = sim.logistics.get_node(*pos) {
+                        if let Some(buffer) = overlay.logistics.get(pos) {
+                            logi_records.push(LogisticsRecord {
+                                x: pos.x,
+                                y: pos.y,
+                                z: pos.z,
+                                logistics_type: node.logistics_type as u8,
+                                buffer: buffer
+                                    .iter()
+                                    .map(|i| BeltItemRecord {
+                                        item_id: i.item_id,
+                                        count: i.count,
+                                        progress: i.progress,
+                                    })
+                                    .collect(),
+                                rr_counter: node.rr_counter,
+                                speed: node.speed,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // F04 step 11: retire the issued intent ids — the durable completed
+        // high-water advances to max(previous, highest_issued + 1); a batch
+        // without issued transfers repeats the current value. Never-issued
+        // ids (status 4/6 id violations) are not retired.
+        let completed_next = match transfer_outcomes
+            .iter()
+            .filter(|(_, o)| o.issued)
+            .map(|(_, o)| o.intent_id)
+            .max()
+        {
+            Some(highest) => sim
+                .completed_intent_high_water()
+                .max(highest.saturating_add(1)),
+            None => sim.completed_intent_high_water(),
+        };
+        let mut sections = vec![DeltaSection {
+            section_id: SECTION_MACHINE_PROGRESS,
+            version: MACHINES_SECTION_VERSION,
+            bytes: match (MachinesSection { machines: records }).canonical_bytes() {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    out_pod.status = PREP_STATUS_INTERNAL;
+                    return PREP_STATUS_OK;
+                }
+            },
+        }];
+        if !belt_records.is_empty() || !logi_records.is_empty() {
+            sections.push(DeltaSection {
+                section_id: SECTION_BELTS_LOGISTICS,
+                version: BELTS_LOGISTICS_SECTION_VERSION,
+                bytes: match (BeltsLogisticsSection {
+                    belts: belt_records,
+                    logistics: logi_records,
+                })
+                .canonical_bytes()
+                {
                     Ok(bytes) => bytes,
                     Err(_) => {
                         out_pod.status = PREP_STATUS_INTERNAL;
                         return PREP_STATUS_OK;
                     }
                 },
-            }],
+            });
+        }
+        let delta = RustDelta {
+            base_snapshot_id: slot.manager.current_snapshot_id(),
+            base_batch_id: slot.manager.committed_through_batch(),
+            next_intent_id: completed_next,
+            sections,
         };
         let delta_bytes = match delta.canonical_bytes() {
             Ok(bytes) => bytes,
@@ -3876,23 +5111,53 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             }
         };
 
-        // 7. The operation results (expected outcomes are poststate).
+        // 7. The operation results (expected outcomes are poststate). F04
+        //    step 11: a transfer entry carries the exact issued intent id and
+        //    the ACTUAL moved count (the journal payload is the source
+        //    position + the moved u16 LE); the other kinds keep the op-index
+        //    id + position payload.
         let results = OperationResults {
             results: op_slice
                 .iter()
                 .enumerate()
-                .map(|(i, op)| OperationResult {
-                    operation_id: i as u64,
-                    kind: op.kind,
-                    status: op_status[i],
-                    payload: vec![
-                        op.x.to_le_bytes()[0],
-                        op.x.to_le_bytes()[1],
-                        op.y.to_le_bytes()[0],
-                        op.y.to_le_bytes()[1],
-                        op.z.to_le_bytes()[0],
-                        op.z.to_le_bytes()[1],
-                    ],
+                .map(|(i, op)| {
+                    if op.kind == OP_KIND_TRANSFER {
+                        let outcome = transfer_outcomes
+                            .iter()
+                            .find(|(idx, _)| *idx == i)
+                            .map(|(_, o)| o);
+                        let intent_id = outcome.map(|o| o.intent_id).unwrap_or(op.intent_id);
+                        let moved = outcome.map(|o| o.moved).unwrap_or(0);
+                        OperationResult {
+                            operation_id: intent_id,
+                            kind: op.kind,
+                            status: op_status[i],
+                            payload: vec![
+                                op.x.to_le_bytes()[0],
+                                op.x.to_le_bytes()[1],
+                                op.y.to_le_bytes()[0],
+                                op.y.to_le_bytes()[1],
+                                op.z.to_le_bytes()[0],
+                                op.z.to_le_bytes()[1],
+                                moved.to_le_bytes()[0],
+                                moved.to_le_bytes()[1],
+                            ],
+                        }
+                    } else {
+                        OperationResult {
+                            operation_id: i as u64,
+                            kind: op.kind,
+                            status: op_status[i],
+                            payload: vec![
+                                op.x.to_le_bytes()[0],
+                                op.x.to_le_bytes()[1],
+                                op.y.to_le_bytes()[0],
+                                op.y.to_le_bytes()[1],
+                                op.z.to_le_bytes()[0],
+                                op.z.to_le_bytes()[1],
+                            ],
+                        }
+                    }
                 })
                 .collect(),
         };
@@ -3921,10 +5186,12 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             }
         };
 
-        // 9. Durably write the prepared record (§5 step 4).
+        // 9. Durably write the prepared record (§5 step 4). F04 step 11: the
+        //    record carries the batch-final completed high-water (the issued
+        //    intent ids retired by this batch).
         let batch_id = slot.manager.allocate_batch_id();
         let generation = sim.current_generation();
-        let next_intent_id = slot.manager.next_intent_id();
+        let next_intent_id = completed_next;
         let base_snapshot_id = slot.manager.current_snapshot_id();
         let payload = PreparedPayload {
             operation_count: op_slice.len() as u32,
@@ -3981,6 +5248,17 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         }
 
         // 10. Stash the pending batch + fill the out pod.
+        // F04 step 11: the ACTUAL transfer results of this batch, reported
+        // by `factory_transfer_result_locked` inside the commit's locked
+        // scope (a pure reporter — never a second generation owner).
+        let transfer_results: Vec<FactoryTransferResultPod> = transfer_outcomes
+            .iter()
+            .map(|(_, o)| FactoryTransferResultPod {
+                intent_id: o.intent_id,
+                status: o.status,
+                moved: u32::from(o.moved),
+            })
+            .collect();
         slot.pending = Some(PendingBatch {
             batch_id,
             generation,
@@ -3992,6 +5270,8 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             store_images: images.images.clone(),
             discover_ores,
             exhausted_deposits,
+            transfer_results,
+            logistics_config_changes,
         });
         out_pod.status = PREP_STATUS_OK;
         out_pod.batch_id = batch_id;
@@ -4082,6 +5362,12 @@ pub unsafe extern "C" fn factory_batch_commit_locked(
             return PERSIST_STATUS_INVALID;
         }
         let pending = slot.pending.take().expect("checked above");
+        // F04 step 11: the reporter slot always reflects THIS commit attempt —
+        // a failed commit reports nothing (stale results of a previous batch
+        // must never leak into this locked scope).
+        if let Ok(mut stash) = (*handle).transfer_results.lock() {
+            stash.clear();
+        }
         let commit = CommitPayload {
             batch_id: pending.batch_id,
             prepared_record_sha256: pending.prepared_record_sha256,
@@ -4113,7 +5399,26 @@ pub unsafe extern "C" fn factory_batch_commit_locked(
                         .collect();
                     let _ = sim.restore_persistence_sections(&sections);
                 }
+                // F02 step 6: apply the logistics sorter/splitter config
+                // changes of the accepted submits inside this locked scope —
+                // part of the commit's apply step (never a second close). The
+                // config is not part of the BELTS_LOGISTICS section format (a
+                // pre-existing persistence gap); the machine recipe changes
+                // already rode the machine-record delta above.
+                for (pos, change) in pending.logistics_config_changes {
+                    if let Some(node) = sim.get_logistics_mut(pos) {
+                        apply_logistics_config_change(node, &change);
+                    }
+                }
                 sim.note_intents_completed(pending.next_intent_id);
+                // F04 step 11: hand the ACTUAL transfer results of this
+                // durable commit to the reporter slot —
+                // `factory_transfer_result_locked` drains them inside the
+                // caller's locked scope (a pure reporter, never a second
+                // generation owner).
+                if let Ok(mut stash) = (*handle).transfer_results.lock() {
+                    *stash = pending.transfer_results;
+                }
                 // F07 step 8: report DiscoverOre for the drill extractions in
                 // this batch — only now that the commit is durable. A refused
                 // or uncommitted batch never reaches here, so discovery is
@@ -4138,6 +5443,60 @@ pub unsafe extern "C" fn factory_batch_commit_locked(
         }
     }))
     .unwrap_or(PERSIST_STATUS_INTERNAL)
+}
+
+/// F04 step 11: drain the ACTUAL transfer results of the last durable commit
+/// (roadmap §6.4) inside the commit's locked scope. Every issued intent
+/// repeats its `intent_id` and carries its status (0 applied, 1 source
+/// changed, 2 dest limited/full, 3 metadata skip, 4 invalid, 5 stale
+/// generation, 6 duplicate/replay) plus the ACTUAL `moved` count — the
+/// remainder stayed at source. This is a pure reporter: it never mutates the
+/// simulation, never bumps a generation and never writes a journal record.
+///
+/// Returns the number of results filled; when the true count exceeds `cap`
+/// nothing is drained and the true count is returned (never truncated — the
+/// caller retries with a buffer sized by the drained-batch intent cap).
+///
+/// # Safety
+/// `handle` from `factory_init`; `out` points to `cap`
+/// `FactoryTransferResultPod` elements; called inside the active
+/// `SimWriteTransaction` (the `_locked` guard discipline).
+#[no_mangle]
+pub unsafe extern "C" fn factory_transfer_result_locked(
+    handle: *mut FactoryHandle,
+    out: *mut FactoryTransferResultPod,
+    cap: u32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out.is_null() || cap == 0 {
+            return 0;
+        }
+        let h = &*handle;
+        if h.magic != FACTORY_MAGIC {
+            return 0;
+        }
+        // F04 guard discipline: the reporter runs inside the write
+        // transaction that spans prepare -> apply -> commit.
+        if !write_transaction_active(handle) {
+            return 0;
+        }
+        let Ok(mut stash) = h.transfer_results.lock() else {
+            return 0;
+        };
+        let total = stash.len();
+        if total > cap as usize {
+            // Buffer too small: report the true count, drain nothing.
+            return total as u32;
+        }
+        let dst = std::slice::from_raw_parts_mut(out, cap as usize);
+        for (i, result) in stash.iter().enumerate() {
+            dst[i] = *result;
+        }
+        // The caller consumed the report: drain the slot.
+        stash.clear();
+        total as u32
+    }))
+    .unwrap_or(0)
 }
 
 /// Commit-time native CAS revalidation (F04 §5 step 7 / roadmap §6.3 step 3):
@@ -4436,13 +5795,28 @@ mod ffi_persistence_tests {
         let (input_item, output_item) = {
             let h = unsafe { &*handle };
             let sim = h.sim.lock().unwrap();
-            let recipe = sim.recipes.get(0).expect("recipe 0 registered");
+            let recipe = sim.recipes.get(0).expect("recipe 0 registered").clone();
             (recipe.inputs[0].item, recipe.outputs[0].item)
         };
+        // F04 step 12: the per-machine put_input FFI is deleted — the test
+        // seeds the mirror through the simulation directly (the production
+        // path is the drained batch, OP_KIND_TRANSFER).
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            assert!(
+                sim.machine_put_input(
+                    pos,
+                    crate::sim::ItemStack {
+                        item_id: input_item,
+                        count: 1
+                    },
+                    0
+                ),
+                "the furnace accepts the seed input"
+            );
+        }
         assert!(unsafe { factory_set_recipe(handle, pos.x, pos.y, pos.z, 0) });
-        assert!(unsafe {
-            factory_machine_put_input(handle, pos.x, pos.y, pos.z, input_item, 1, 0)
-        });
         (0, input_item, output_item)
     }
 
@@ -4631,9 +6005,9 @@ mod ffi_persistence_tests {
         assert_eq!(st, PERSIST_STATUS_OK);
         assert_eq!(out2.plan, 1, "the committed chain loads");
         assert_eq!(out2.machines_created, 1, "the machine is restored");
-        let stack = unsafe { factory_machine_take_output(handle2, pos.x, pos.y, pos.z, 100) };
-        assert_eq!(stack.item_id, output_item);
-        assert_eq!(stack.count, 1);
+        // F04 step 12: read the output mirror through the simulation (the
+        // per-machine take_output FFI is deleted).
+        assert_eq!(output_count_of(handle2, pos, output_item), 1);
         unsafe {
             factory_destroy(handle);
             factory_destroy(handle2);
@@ -4758,9 +6132,8 @@ mod ffi_persistence_tests {
             PERSIST_STATUS_OK
         );
         assert!(unsafe { factory_write_transaction_end(handle) });
-        let stack = unsafe { factory_machine_take_output(handle, mpos.x, mpos.y, mpos.z, 10) };
-        assert_eq!(stack.item_id, 10);
-        assert_eq!(stack.count, 1);
+        // F04 step 12: read the output mirror through the simulation.
+        assert_eq!(output_count_of(handle, mpos, 10), 1);
         unsafe {
             factory_destroy(handle);
         }
@@ -5038,9 +6411,8 @@ mod ffi_persistence_tests {
             PERSIST_STATUS_OK
         );
         assert!(unsafe { factory_write_transaction_end(handle) });
-        let stack = unsafe { factory_machine_take_output(handle, mpos.x, mpos.y, mpos.z, 10) };
-        assert_eq!(stack.item_id, raw_item_id);
-        assert_eq!(stack.count, 1);
+        // F04 step 12: read the output mirror through the simulation.
+        assert_eq!(output_count_of(handle, mpos, raw_item_id), 1);
 
         unsafe {
             factory_destroy(handle);
@@ -6226,11 +7598,1195 @@ mod ffi_persistence_tests {
             persistence: Mutex::new(None),
             write_tx_owner: AtomicU64::new(0),
             world_seed: AtomicU64::new(WORLD_SEED_UNSET),
+            transfer_results: Mutex::new(Vec::new()),
         }));
         assert!(!unsafe { factory_write_transaction_begin(bogus) });
         assert!(!unsafe { factory_write_transaction_end(bogus) });
         unsafe {
             drop(Box::from_raw(bogus));
+        }
+    }
+
+    // === F04 step 11: transfer batch conservation tests =====================
+
+    /// Seed a chest-like node's (NOT in the simulation) native block store
+    /// with an "output" list of `size` slots; `filled` carries the occupied
+    /// slots `(slot_index, item_id, count)`.
+    fn seed_chest_store(pos: BlockPos, size: u32, filled: &[(u32, u16, u32)]) {
+        let slots: Vec<(u32, u32, u32)> = (0..size)
+            .map(|i| {
+                filled
+                    .iter()
+                    .find(|&&f| f.0 == i)
+                    .map(|&(_, iid, cnt)| (i, iid as u32, cnt))
+                    .unwrap_or((i, 0, 0))
+            })
+            .collect();
+        TEST_STORES.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(pos),
+                vec![(block_store_list_name(pos, "output"), slots)],
+            );
+        });
+    }
+
+    /// Read back a seeded store's "output" list slots.
+    fn read_chest_slots(pos: BlockPos) -> Vec<(u32, u32, u32)> {
+        TEST_STORES
+            .with(|s| {
+                s.borrow()
+                    .get(&block_store_key(pos))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .into_iter()
+            .find(|(name, _)| name == &block_store_list_name(pos, "output"))
+            .map(|(_, slots)| slots)
+            .unwrap_or_default()
+    }
+
+    /// The C++ adapter's `applyWrites` stand-in: apply the prepare write plan
+    /// to the seeded store (full slot values; item 0 + count 0 clears).
+    fn apply_writes_to_store(pos: BlockPos, writes: &[FactoryInvWritePod]) {
+        TEST_STORES.with(|s| {
+            let mut stores = s.borrow_mut();
+            let Some(lists) = stores.get_mut(&block_store_key(pos)) else {
+                return;
+            };
+            for write in writes {
+                let wpos = BlockPos {
+                    x: write.x,
+                    y: write.y,
+                    z: write.z,
+                };
+                if wpos != pos {
+                    continue;
+                }
+                let end = write.list_name.iter().position(|&b| b == 0).unwrap_or(16);
+                let want =
+                    block_store_list_name(pos, &String::from_utf8_lossy(&write.list_name[..end]));
+                if let Some((_, slots)) = lists.iter_mut().find(|(name, _)| *name == want) {
+                    match slots.iter_mut().find(|(si, _, _)| *si == write.slot_index) {
+                        Some(slot) => {
+                            slot.1 = write.item_id;
+                            slot.2 = write.count;
+                        }
+                        None => slots.push((write.slot_index, write.item_id, write.count)),
+                    }
+                }
+            }
+        });
+    }
+    /// Drain the transfer result reporter (inside the write transaction).
+    fn drain_transfer_results(handle: *mut FactoryHandle) -> Vec<FactoryTransferResultPod> {
+        let mut buf: Vec<FactoryTransferResultPod> = vec![zeroed::<FactoryTransferResultPod>(); 64];
+        let n =
+            unsafe { factory_transfer_result_locked(handle, buf.as_mut_ptr(), buf.len() as u32) };
+        buf.truncate(n as usize);
+        buf
+    }
+
+    /// F04 step 12: read the machine OUTPUT mirror through the simulation
+    /// directly (the per-machine `take_output` FFI is deleted — direct mirror
+    /// mutations outside the drained batch). Returns the total count of
+    /// `item_id` across the four output slots.
+    fn output_count_of(handle: *mut FactoryHandle, pos: BlockPos, item_id: u16) -> u16 {
+        let h = unsafe { &*handle };
+        let sim = h.sim.lock().unwrap();
+        sim.machines
+            .get(&pos)
+            .map(|m| {
+                m.output
+                    .iter()
+                    .filter(|s| s.item_id == item_id)
+                    .map(|s| s.count)
+                    .sum::<u16>()
+            })
+            .unwrap_or(0)
+    }
+    /// One OP_KIND_TRANSFER hint (unassigned intent id by default).
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_op(
+        from: BlockPos,
+        to: BlockPos,
+        item_id: u16,
+        count: u16,
+        from_list: u8,
+        to_list: u8,
+        from_slot: i16,
+        to_slot: i16,
+        intent_id: u64,
+    ) -> FactoryBatchOpPod {
+        FactoryBatchOpPod {
+            kind: OP_KIND_TRANSFER,
+            x: from.x,
+            y: from.y,
+            z: from.z,
+            _pad: 0,
+            player_key_len: 0,
+            player_key: [0; 64],
+            ore_name_len: 0,
+            ore_name: [0; 32],
+            from_slot,
+            to_slot,
+            item_id,
+            count,
+            from_list,
+            to_list,
+            _pad2: 0,
+            to_x: to.x,
+            to_y: to.y,
+            to_z: to.z,
+            _pad3: 0,
+            intent_id,
+            fields_len: 0,
+            fields: [0; 256],
+        }
+    }
+
+    const XFER_ITEM: u16 = 10; // factuanti:iron_ore, stack limit 999.
+
+    /// Belt→chest through the REAL batch result path: the native chest list
+    /// gains the item, the belt's Rust state gives up exactly the moved
+    /// count (the batch Rust delta), and the reporter carries the ACTUAL
+    /// outcome. Conservation: source + dest + moved.
+    #[test]
+    fn transfer_batch_belt_to_chest_conserves() {
+        let world = TempWorld::new("xfer_conserve");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let belt_pos = BlockPos { x: 5, y: 64, z: 7 };
+        let chest_pos = BlockPos { x: 6, y: 64, z: 7 };
+        assert!(unsafe { factory_add_belt(handle, belt_pos.x, belt_pos.y, belt_pos.z, 1, 8) });
+        // The belt holds the item (Rust-only source).
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            assert!(sim.belt_push_item(
+                belt_pos,
+                crate::sim::BeltItem {
+                    item_id: XFER_ITEM,
+                    count: 3,
+                    progress: 255
+                },
+            ));
+        }
+        // The chest: a real 8-slot native "output" list, empty.
+        seed_chest_store(chest_pos, 8, &[]);
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [transfer_op(
+            belt_pos,
+            chest_pos,
+            XFER_ITEM,
+            3,
+            0,
+            1,
+            -1,
+            -1,
+            TRANSFER_INTENT_UNASSIGNED,
+        )];
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 4] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 4,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the transfer applies");
+        // The chest block is the only touched store; the single write is the
+        // destination increment (the belt source is Rust-only).
+        assert_eq!(prep.store_count, 1);
+        assert_eq!(prep.write_count, 1);
+        let w = &writes_buf[0];
+        assert_eq!((w.x, w.y, w.z), (chest_pos.x, chest_pos.y, chest_pos.z));
+        assert_eq!(w.slot_index, 0, "first fitting slot");
+        assert_eq!(w.item_id, u32::from(XFER_ITEM));
+        assert_eq!(w.count, 3);
+
+        // The adapter applies + the commit closes (sole path).
+        let writes = writes_buf[..prep.write_count as usize].to_vec();
+        apply_writes_to_store(chest_pos, &writes);
+        let batch_id = prep.batch_id;
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, batch_id) },
+            PERSIST_STATUS_OK
+        );
+
+        // The reporter carries the ACTUAL outcome inside the locked scope.
+        let results = drain_transfer_results(handle);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, TRANSFER_STATUS_APPLIED);
+        assert_eq!(results[0].moved, 3);
+        assert!(results[0].intent_id < 1_000_000, "a session-allocated id");
+
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // CONSERVATION: the chest native list holds the items ...
+        let slots = read_chest_slots(chest_pos);
+        assert_eq!(slots[0], (0, u32::from(XFER_ITEM), 3));
+        // ... and the belt gave up exactly the moved count (batch Rust delta).
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let belt = sim.belts.get(&belt_pos).expect("belt");
+            assert_eq!(belt.items.len(), 0, "the belt item moved to the chest");
+        }
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// A full chest produces backpressure with the ENTIRE leftover at source:
+    /// status 2, moved 0, no native write, the belt keeps the item.
+    #[test]
+    fn transfer_batch_full_chest_backpressure() {
+        let world = TempWorld::new("xfer_full");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let belt_pos = BlockPos { x: 5, y: 64, z: 7 };
+        let chest_pos = BlockPos { x: 6, y: 64, z: 7 };
+        assert!(unsafe { factory_add_belt(handle, belt_pos.x, belt_pos.y, belt_pos.z, 1, 8) });
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            sim.belt_push_item(
+                belt_pos,
+                crate::sim::BeltItem {
+                    item_id: XFER_ITEM,
+                    count: 5,
+                    progress: 255,
+                },
+            );
+        }
+        // The chest is FULL: all 8 slots hold the item at the stack limit.
+        let full: Vec<(u32, u16, u32)> = (0..8).map(|i| (i, XFER_ITEM, 999)).collect();
+        seed_chest_store(chest_pos, 8, &full);
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [transfer_op(
+            belt_pos,
+            chest_pos,
+            XFER_ITEM,
+            5,
+            0,
+            1,
+            -1,
+            -1,
+            TRANSFER_INTENT_UNASSIGNED,
+        )];
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 4] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 4,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "an expected rejection is part of the batch");
+        assert_eq!(prep.write_count, 0, "nothing moves");
+        assert_eq!(prep.store_count, 0, "no touched store");
+
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
+            PERSIST_STATUS_OK
+        );
+        let results = drain_transfer_results(handle);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, TRANSFER_STATUS_DEST_LIMITED);
+        assert_eq!(results[0].moved, 0);
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // CONSERVATION: the chest is untouched ...
+        let slots = read_chest_slots(chest_pos);
+        assert_eq!(
+            slots,
+            full.iter()
+                .map(|&(i, id, c)| (i, u32::from(id), c))
+                .collect::<Vec<_>>()
+        );
+        // ... and the ENTIRE leftover stays at source.
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let belt = sim.belts.get(&belt_pos).expect("belt");
+            assert_eq!(belt.items.len(), 1);
+            assert_eq!(belt.items[0].count, 5);
+        }
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// Partial capacity reports the ACTUAL moved; the remainder stays at
+    /// source (belt stack reduced, never removed wholesale). Freeing space
+    /// allows exactly one later transfer.
+    #[test]
+    fn transfer_batch_partial_capacity_then_retry() {
+        let world = TempWorld::new("xfer_partial");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let belt_pos = BlockPos { x: 5, y: 64, z: 7 };
+        let chest_pos = BlockPos { x: 6, y: 64, z: 7 };
+        assert!(unsafe { factory_add_belt(handle, belt_pos.x, belt_pos.y, belt_pos.z, 1, 8) });
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            sim.belt_push_item(
+                belt_pos,
+                crate::sim::BeltItem {
+                    item_id: XFER_ITEM,
+                    count: 5,
+                    progress: 255,
+                },
+            );
+        }
+        // The chest absorbs exactly 2: slots 0..7 hold the item, slot 7 has
+        // room for 2 more (997 + 2 = 999 limit); the others are full.
+        let mut filled: Vec<(u32, u16, u32)> = (0..7).map(|i| (i, XFER_ITEM, 999)).collect();
+        filled.push((7, XFER_ITEM, 997));
+        seed_chest_store(chest_pos, 8, &filled);
+
+        // First transfer: 5 requested, only 2 fit.
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [transfer_op(
+            belt_pos,
+            chest_pos,
+            XFER_ITEM,
+            5,
+            0,
+            1,
+            -1,
+            -1,
+            TRANSFER_INTENT_UNASSIGNED,
+        )];
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 4] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 4,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0);
+        // One write: slot 7 merges 997 -> 999 (the first-fit merge pass).
+        assert_eq!(prep.write_count, 1);
+        assert_eq!(writes_buf[0].slot_index, 7);
+        assert_eq!(writes_buf[0].count, 999);
+        let writes = writes_buf[..prep.write_count as usize].to_vec();
+        apply_writes_to_store(chest_pos, &writes);
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
+            PERSIST_STATUS_OK
+        );
+        let results = drain_transfer_results(handle);
+        assert_eq!(results[0].status, TRANSFER_STATUS_DEST_LIMITED);
+        assert_eq!(results[0].moved, 2, "the ACTUAL moved count");
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // CONSERVATION: the chest gained exactly 2 ...
+        let slots = read_chest_slots(chest_pos);
+        assert_eq!(slots[7], (7, u32::from(XFER_ITEM), 999));
+        // ... and the belt keeps the ENTIRE remainder (3), never removed.
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let belt = sim.belts.get(&belt_pos).expect("belt");
+            assert_eq!(belt.items.len(), 1);
+            assert_eq!(belt.items[0].count, 3, "the remainder stays at source");
+        }
+
+        // Freeing space allows EXACTLY ONE later transfer: empty slot 0 ...
+        TEST_STORES.with(|s| {
+            let mut stores = s.borrow_mut();
+            let lists = stores.get_mut(&block_store_key(chest_pos)).unwrap();
+            let (_, slots) = lists
+                .iter_mut()
+                .find(|(n, _)| *n == block_store_list_name(chest_pos, "output"))
+                .unwrap();
+            slots[0] = (0, 0, 0);
+        });
+        // The retry hints the REMAINDER (3) — the source now holds 3.
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops_retry = [transfer_op(
+            belt_pos,
+            chest_pos,
+            XFER_ITEM,
+            3,
+            0,
+            1,
+            -1,
+            -1,
+            TRANSFER_INTENT_UNASSIGNED,
+        )];
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops_retry.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0);
+        // The retry moves 3: slot 0 (empty) takes all 3.
+        assert_eq!(prep.write_count, 1);
+        assert_eq!(writes_buf[0].slot_index, 0);
+        assert_eq!(writes_buf[0].count, 3);
+        let writes = writes_buf[..prep.write_count as usize].to_vec();
+        apply_writes_to_store(chest_pos, &writes);
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
+            PERSIST_STATUS_OK
+        );
+        let results = drain_transfer_results(handle);
+        assert_eq!(results[0].status, TRANSFER_STATUS_APPLIED);
+        assert_eq!(results[0].moved, 3);
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let belt = sim.belts.get(&belt_pos).expect("belt");
+            assert_eq!(belt.items.len(), 0, "exactly one transfer consumed it");
+        }
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// Intent id rules: ascending allocation; an explicit id at/above the
+    /// allocation high-water is invalid (4, never issued); an id below the
+    /// completed high-water is a duplicate/replay (6); an id repeated within
+    /// the batch is a duplicate (6).
+    #[test]
+    fn transfer_batch_intent_id_rules() {
+        let world = TempWorld::new("xfer_ids");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let belt_pos = BlockPos { x: 5, y: 64, z: 7 };
+        let chest_pos = BlockPos { x: 6, y: 64, z: 7 };
+        assert!(unsafe { factory_add_belt(handle, belt_pos.x, belt_pos.y, belt_pos.z, 1, 8) });
+        seed_chest_store(chest_pos, 8, &[]);
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            sim.belt_push_item(
+                belt_pos,
+                crate::sim::BeltItem {
+                    item_id: XFER_ITEM,
+                    count: 1,
+                    progress: 255,
+                },
+            );
+            sim.belt_push_item(
+                belt_pos,
+                crate::sim::BeltItem {
+                    item_id: XFER_ITEM,
+                    count: 1,
+                    progress: 200,
+                },
+            );
+        }
+
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 4] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 4,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+
+        // Batch 1: two unassigned hints — fresh world: the first ids are 0
+        // and 1, allocated in ascending order under the lock.
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [
+            transfer_op(
+                belt_pos,
+                chest_pos,
+                XFER_ITEM,
+                1,
+                0,
+                1,
+                -1,
+                -1,
+                TRANSFER_INTENT_UNASSIGNED,
+            ),
+            transfer_op(
+                belt_pos,
+                chest_pos,
+                XFER_ITEM,
+                1,
+                0,
+                1,
+                -1,
+                -1,
+                TRANSFER_INTENT_UNASSIGNED,
+            ),
+        ];
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                2,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0);
+        let writes = writes_buf[..prep.write_count as usize].to_vec();
+        apply_writes_to_store(chest_pos, &writes);
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
+            PERSIST_STATUS_OK
+        );
+        let results = drain_transfer_results(handle);
+        assert_eq!(results.len(), 2);
+        assert!(
+            results[0].intent_id < results[1].intent_id,
+            "ascending allocation: {:?} < {:?}",
+            results[0].intent_id,
+            results[1].intent_id
+        );
+        let first_id = results[0].intent_id;
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // Batch 2 (fresh transaction): an explicit id BELOW the completed
+        // high-water (first_id + 1 retired) → duplicate (6); an id at/above
+        // the allocation high-water → invalid (4).
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops2 = [
+            transfer_op(belt_pos, chest_pos, XFER_ITEM, 1, 0, 1, -1, -1, first_id),
+            transfer_op(
+                belt_pos,
+                chest_pos,
+                XFER_ITEM,
+                1,
+                0,
+                1,
+                -1,
+                -1,
+                u64::from(u32::MAX),
+            ),
+        ];
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops2.as_ptr(),
+                2,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        // A transfer batch ALWAYS proceeds (expected rejections are part of
+        // the computed poststate) — the commit durably quarantines them.
+        assert_eq!(prep.status, 0);
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
+            PERSIST_STATUS_OK
+        );
+        let results = drain_transfer_results(handle);
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].status, TRANSFER_STATUS_DUPLICATE,
+            "below completed"
+        );
+        assert_eq!(results[0].moved, 0);
+        assert_eq!(
+            results[1].status, TRANSFER_STATUS_INVALID,
+            "at/above allocation"
+        );
+        assert_eq!(results[1].moved, 0);
+        // The completed high-water did NOT advance for never-issued ids.
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            assert_eq!(
+                sim.completed_intent_high_water(),
+                first_id + 2,
+                "only the batch-1 ids retired"
+            );
+        }
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // Batch 3: the in-batch REPEAT. The first op is unassigned (it
+        // allocates the next session id — the allocation high-water now
+        // covers it), the second carries that SAME id explicitly: the batch
+        // already issued it, so the repeat is a duplicate (6) while the
+        // first issuance applies. Restock the belt first: batch 1 consumed
+        // its items.
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            sim.belt_push_item(
+                belt_pos,
+                crate::sim::BeltItem {
+                    item_id: XFER_ITEM,
+                    count: 1,
+                    progress: 255,
+                },
+            );
+        }
+        let completed = {
+            let h = unsafe { &*handle };
+            h.sim.lock().unwrap().completed_intent_high_water()
+        };
+        let ops3 = [
+            transfer_op(
+                belt_pos,
+                chest_pos,
+                XFER_ITEM,
+                1,
+                0,
+                1,
+                -1,
+                -1,
+                TRANSFER_INTENT_UNASSIGNED,
+            ),
+            transfer_op(belt_pos, chest_pos, XFER_ITEM, 1, 0, 1, -1, -1, completed),
+        ];
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops3.as_ptr(),
+                2,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0);
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
+            PERSIST_STATUS_OK
+        );
+        let results = drain_transfer_results(handle);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].status, TRANSFER_STATUS_APPLIED, "first issuance");
+        assert_eq!(results[0].moved, 1);
+        assert_eq!(
+            results[1].status, TRANSFER_STATUS_DUPLICATE,
+            "in-batch repeat"
+        );
+        assert_eq!(results[1].moved, 0);
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// Missing chest metadata/list and an unknown item are EXPLICIT typed
+    /// outcomes — never a silent return, never a "lost" log.
+    #[test]
+    fn transfer_batch_metadata_and_unknown_item() {
+        let world = TempWorld::new("xfer_meta");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let belt_pos = BlockPos { x: 5, y: 64, z: 7 };
+        let bare_chest = BlockPos { x: 6, y: 64, z: 7 };
+        let no_meta_chest = BlockPos { x: 7, y: 64, z: 7 };
+        assert!(unsafe { factory_add_belt(handle, belt_pos.x, belt_pos.y, belt_pos.z, 1, 8) });
+        seed_chest_store(bare_chest, 8, &[]);
+        // A store whose "output" list is MISSING (metadata-only block): the
+        // provider serves it (metadata non-empty) but the list is absent.
+        TEST_META.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(no_meta_chest),
+                vec![(
+                    block_store_list_name(no_meta_chest, "ore_type"),
+                    b"x".to_vec(),
+                )],
+            );
+        });
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            sim.belt_push_item(
+                belt_pos,
+                crate::sim::BeltItem {
+                    item_id: XFER_ITEM,
+                    count: 1,
+                    progress: 255,
+                },
+            );
+        }
+
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 4] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 4,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+
+        // Batch: [missing-list chest → 3, unknown item → 4].
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [
+            transfer_op(
+                belt_pos,
+                no_meta_chest,
+                XFER_ITEM,
+                1,
+                0,
+                1,
+                -1,
+                -1,
+                TRANSFER_INTENT_UNASSIGNED,
+            ),
+            transfer_op(
+                belt_pos,
+                bare_chest,
+                65000,
+                1,
+                0,
+                1,
+                -1,
+                -1,
+                TRANSFER_INTENT_UNASSIGNED,
+            ),
+        ];
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                2,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "expected per-intent rejections");
+        assert_eq!(prep.write_count, 0, "nothing moves");
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
+            PERSIST_STATUS_OK
+        );
+        let results = drain_transfer_results(handle);
+        assert_eq!(results.len(), 2);
+        // Results are reported in ascending intent-id order = op order.
+        assert_eq!(results[0].status, TRANSFER_STATUS_METADATA_SKIP);
+        assert_eq!(results[0].moved, 0);
+        assert_eq!(results[1].status, TRANSFER_STATUS_INVALID);
+        assert_eq!(results[1].moved, 0);
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        // The belt kept its item (nothing approved).
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let belt = sim.belts.get(&belt_pos).expect("belt");
+            assert_eq!(belt.items.len(), 1);
+        }
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    // === F02 step 6: accepted-submit batch tests ============================
+
+    /// F02 step 6 helper: one OP_KIND_FORMSPEC_SUBMIT hint carrying the
+    /// serialized fields.
+    fn formspec_submit_op(pos: BlockPos, fields: &str) -> FactoryBatchOpPod {
+        let bytes = fields.as_bytes();
+        let n = bytes.len().min(256);
+        let mut fields_buf = [0u8; 256];
+        fields_buf[..n].copy_from_slice(&bytes[..n]);
+        FactoryBatchOpPod {
+            kind: OP_KIND_FORMSPEC_SUBMIT,
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            fields_len: n as u32,
+            fields: fields_buf,
+            ..Default::default()
+        }
+    }
+
+    fn zeroed_prep() -> FactoryBatchPrepareOutPod {
+        FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: std::ptr::null_mut(),
+            stores_cap: 0,
+            writes: std::ptr::null_mut(),
+            writes_cap: 0,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        }
+    }
+
+    /// An accepted machine recipe submit routes through the batch (prepare →
+    /// commit); the machine record delta carries the new recipe.
+    #[test]
+    fn formspec_submit_recipe_accepted() {
+        let world = TempWorld::new("submit_recipe");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let pos = BlockPos { x: 3, y: 64, z: -5 };
+        assert!(unsafe { factory_add_machine(handle, pos.x, pos.y, pos.z, 1) });
+        let first_recipe = {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let mt = sim.machines.get(&pos).unwrap().machine_type;
+            sim.recipes
+                .all()
+                .iter()
+                .filter(|r| r.machine_type == mt)
+                .map(|r| r.id)
+                .next()
+                .expect("a furnace recipe exists")
+        };
+
+        let mut prep = zeroed_prep();
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let op = formspec_submit_op(pos, "recipe_list=CHG:1\n");
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                &op,
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the recipe submit applies");
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
+            PERSIST_STATUS_OK
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // The machine record delta carried the new recipe.
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            assert_eq!(sim.machines.get(&pos).unwrap().recipe_id, first_recipe);
+        }
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// A refused submit (unknown key, CHG:0, an index beyond the recipe list,
+    /// a non-numeric value) mutates NOTHING: the batch refuses (no journal
+    /// record), the recipe and the generation stay equal.
+    #[test]
+    fn formspec_submit_rejected_no_mutation() {
+        let world = TempWorld::new("submit_rejected");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let pos = BlockPos { x: 3, y: 64, z: -5 };
+        assert!(unsafe { factory_add_machine(handle, pos.x, pos.y, pos.z, 1) });
+        let (before_recipe, before_gen) = {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            (
+                sim.machines.get(&pos).unwrap().recipe_id,
+                sim.current_generation(),
+            )
+        };
+
+        // Each hostile submit refuses on its own.
+        for fields in [
+            "unknown_key=1\n",         // unknown key
+            "recipe_list=CHG:0\n",     // zero-based index
+            "recipe_list=CHG:99999\n", // beyond the recipe list
+            "recipe_list=CHG:abc\n",   // non-numeric
+            "recipe_list=QRT:1\n",     // unknown CHG/DCL kind
+        ] {
+            let mut prep = zeroed_prep();
+            assert!(unsafe { factory_write_transaction_begin(handle) });
+            let op = formspec_submit_op(pos, fields);
+            let st = unsafe {
+                factory_batch_prepare_locked(
+                    handle,
+                    &op,
+                    1,
+                    Some(test_provider),
+                    std::ptr::null_mut(),
+                    &mut prep,
+                )
+            };
+            assert_eq!(st, PREP_STATUS_OK);
+            assert_eq!(
+                prep.status, PREP_STATUS_REFUSED,
+                "the hostile submit '{}' refuses",
+                fields
+            );
+            assert!(unsafe { factory_write_transaction_end(handle) });
+        }
+
+        // Native state, Rust state and generation are unchanged.
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            assert_eq!(sim.machines.get(&pos).unwrap().recipe_id, before_recipe);
+            assert_eq!(sim.current_generation(), before_gen);
+        }
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// An accepted logistics config submit routes through the batch; the
+    /// commit applies the config inside its locked scope.
+    #[test]
+    fn formspec_submit_logistics_config_accepted() {
+        let world = TempWorld::new("submit_logistics");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let pos = BlockPos { x: 8, y: 64, z: -2 };
+        // A sorter (logistics_type 0).
+        assert!(unsafe { factory_add_logistics(handle, pos.x, pos.y, pos.z, 0, 0) });
+
+        let mut prep = zeroed_prep();
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        // sorter_mode selection 3 = Allow List (mode 2).
+        let op = formspec_submit_op(pos, "sorter_mode=3\n");
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                &op,
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the config submit applies");
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
+            PERSIST_STATUS_OK
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // The commit applied the config inside its locked scope.
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let node = sim.logistics.get_node(pos).expect("sorter");
+            let cfg = node.sorter_config.as_ref().expect("sorter config");
+            assert_eq!(cfg.mode, crate::sim::SorterMode::AllowList);
+        }
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    // === F04 step 12 / increment 4.4: FFI poison + panic containment ========
+
+    /// A poisoned Rust lock must fail FAST (sim_lock → None) — every locked
+    /// FFI call returns an explicit fail-closed result, never a deadlock and
+    /// never a panic crossing the FFI boundary.
+    #[test]
+    fn poisoned_sim_lock_fails_fast() {
+        let world = TempWorld::new("guard_poison");
+        let handle = factory_init();
+        init_world(handle, &world);
+
+        // Poison the sim mutex: panic while holding the lock (caught here).
+        {
+            let h = unsafe { &*handle };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _sim = h.sim.lock().unwrap();
+                panic!("simulated panic while holding the sim lock");
+            }));
+            assert!(result.is_err(), "the panic is caught by the harness");
+        }
+
+        // The sim lock is poisoned. A read-only observer fails closed.
+        assert_eq!(unsafe { factory_belt_count(handle) }, 0);
+        // A locked batch prepare fails fast on the poisoned lock (dual_lock →
+        // None) — an explicit error status, never a hang, never a panic.
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let mut prep = zeroed_prep();
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                std::ptr::null(),
+                0,
+                None,
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_ne!(
+            st, PREP_STATUS_OK,
+            "the poisoned lock fails the batch closed"
+        );
+        // The transaction guard still closes cleanly (no wedge), and destroy
+        // drops the poisoned mutex without panicking.
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe {
+            factory_destroy(handle);
         }
     }
 }
@@ -6357,5 +8913,30 @@ mod veto_tests {
         assert_eq!(std::mem::size_of::<FactoryInventoryVetoPod>(), 36);
         assert_eq!(std::mem::align_of::<FactoryInventoryVetoPod>(), 4);
         let _ = MachineType::Furnace as u32;
+    }
+
+    /// F02 step 4: the priv-query FFI returns 0 (no gate) for the every-player
+    /// `factuanti_tech` and an unknown command, NUL-terminating the buffer; a
+    /// priv-gated command (a later wave) would return its privilege length.
+    #[test]
+    fn command_required_priv_ffi() {
+        let mut buf = [0u8; 64];
+        let cmd = std::ffi::CString::new("factuanti_tech").unwrap();
+        let len =
+            unsafe { factory_command_required_priv(cmd.as_ptr(), buf.as_mut_ptr() as *mut _, 64) };
+        assert_eq!(len, 0, "factuanti_tech is every-player (no gate)");
+        assert_eq!(buf[0], 0, "the buffer is NUL-terminated");
+
+        // An unknown command has no gate either.
+        let unknown = std::ffi::CString::new("factuanti_nope").unwrap();
+        let len2 = unsafe {
+            factory_command_required_priv(unknown.as_ptr(), buf.as_mut_ptr() as *mut _, 64)
+        };
+        assert_eq!(len2, 0);
+        // A null command is fail-closed (no gate, no crash).
+        let len3 = unsafe {
+            factory_command_required_priv(std::ptr::null(), buf.as_mut_ptr() as *mut _, 64)
+        };
+        assert_eq!(len3, 0);
     }
 }

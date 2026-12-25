@@ -839,6 +839,30 @@ bool NativePersistenceAdapter::runDrainedBatch(
 	// 6. The sole commit/close: append the committed record and apply the Rust
 	//    delta. The caller performs no second append/close.
 	const bool committed = batchCommit(out.batch_id);
+	// F04 step 11: report the ACTUAL transfer results of the committed batch
+	// inside the locked scope (roadmap §6.4) — a pure reporter, never a
+	// second generation owner, never a journal record. Every non-applied
+	// outcome is EXPLICIT (typed status + actual moved): never a silent
+	// return, never a "lost" log. The buffer matches the drained-batch
+	// intent cap; a larger true count is never truncated (the FFI reports it
+	// and drains nothing).
+	if (committed) {
+		FactoryTransferResultPod results[256];
+		const uint32_t result_cap =
+				static_cast<uint32_t>(sizeof(results) / sizeof(results[0]));
+		const uint32_t result_count =
+				factory_transfer_result_locked(m_handle, results, result_cap);
+		if (result_count > 0 && result_count <= result_cap) {
+			for (uint32_t i = 0; i < result_count; ++i) {
+				if (results[i].status != 0) {
+					infostream << "Factuanti: transfer intent "
+							<< results[i].intent_id << " status="
+							<< results[i].status << " moved="
+							<< results[i].moved << std::endl;
+				}
+			}
+		}
+	}
 	if (outcome) {
 		outcome->committed = committed;
 	}

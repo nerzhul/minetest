@@ -40,6 +40,100 @@ bool parseFormspecFormname(const std::string &formname, v3s16 *pos)
 	return true;
 }
 
+// === F02 step 3: read-only session form namespace ===========================
+//
+// A read-only feature view (tech tree, scanner, stats, logistics, weather) is
+// shown under the form name "factuanti session <kind> <nonce>" with a
+// server-generated nonce unique among live sessions. The session record binds
+// the nonce to the owning peer, the kind and the last-shown name; every submit
+// is validated against that binding and EVERY mutating field is rejected (the
+// view is read-only) — only a valid `quit` untracks. Node names
+// ("factuanti <x> <y> <z>") and session names cannot be swapped: the node
+// parser rejects the "session" token (not an integer) and the session parser
+// requires the literal "factuanti session " prefix.
+
+std::string buildSessionFormname(const std::string &kind, uint64_t nonce)
+{
+	return "factuanti session " + kind + " " + std::to_string(nonce);
+}
+
+bool parseSessionFormname(const std::string &formname,
+		std::string *kind, uint64_t *nonce)
+{
+	static const std::string PREFIX = "factuanti session ";
+	if (formname.size() < PREFIX.size() ||
+			formname.compare(0, PREFIX.size(), PREFIX) != 0)
+		return false;
+
+	std::istringstream is(formname.substr(PREFIX.size()));
+	std::string k;
+	unsigned long long n = 0;
+	char extra = 0;
+	if (!(is >> k >> n))
+		return false;
+	if (is >> extra) // extra tokens after kind + nonce
+		return false;
+	if (k.empty() || k.find(' ') != std::string::npos)
+		return false;
+
+	if (kind)
+		*kind = k;
+	if (nonce)
+		*nonce = (uint64_t) n;
+	return true;
+}
+
+void trackSessionForm(FactoryBridge *bridge, uint16_t peer_id,
+		const std::string &kind, uint64_t nonce, const std::string &last_shown)
+{
+	if (!bridge)
+		return;
+	auto &entries = bridge->sessionForms();
+	// Replace the existing entry (peer, nonce) if present — the nonce is
+	// stable across refreshes.
+	for (auto &e : entries) {
+		if (e.peer_id == peer_id && e.nonce == nonce) {
+			e.kind = kind;
+			e.last_shown = last_shown;
+			e.read_only = true;
+			return;
+		}
+	}
+	entries.push_back({peer_id, kind, nonce, last_shown, true});
+}
+
+void untrackSessionForm(FactoryBridge *bridge, uint16_t peer_id, uint64_t nonce)
+{
+	if (!bridge)
+		return;
+	auto &entries = bridge->sessionForms();
+	for (size_t i = 0; i < entries.size(); i++) {
+		if (entries[i].peer_id == peer_id && entries[i].nonce == nonce) {
+			entries[i] = entries.back();
+			entries.pop_back();
+			return;
+		}
+	}
+}
+
+bool validateSessionSubmit(FactoryBridge *bridge, uint16_t peer_id,
+		const std::string &formname, const std::string &kind, uint64_t nonce)
+{
+	if (!bridge)
+		return false;
+	// The session must be live AND bound to the submitting peer, the parsed
+	// kind and the last-shown name. A forged nonce, a wrong kind, another
+	// peer's session or a stale name all fail closed (the caller does nothing).
+	auto &entries = bridge->sessionForms();
+	for (const auto &e : entries) {
+		if (e.nonce != nonce)
+			continue;
+		return e.peer_id == peer_id && e.kind == kind &&
+				e.last_shown == formname && e.read_only;
+	}
+	return false;
+}
+
 std::string getFormspecForNode(FactoryBridge *bridge,
 		ServerEnvironment *env, v3s16 pos)
 {
@@ -105,17 +199,21 @@ bool syncMachineInventories(FactoryBridge *bridge,
 			out_buf.empty() ? nullptr : out_buf.data(), out_buf.size());
 }
 
-bool handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
+std::string handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
 		v3s16 pos, const StringMap &fields)
 {
 	if (!bridge || !env)
-		return false;
+		return std::string();
 
 	// Sync d'abord : les drag & drop du joueur ont déjà été appliqués à la
 	// node metadata par le moteur (TOSERVER_INVENTORY_ACTION, natif).
 	syncMachineInventories(bridge, env, pos);
 
-	// Sérialise les champs en lignes "key=value\n" pour la FFI Rust.
+	// F02 step 6 : sérialise les champs en lignes "key=value\n" pour l'op
+	// batch. Le Server route le submit accepté through le batch drainé
+	// canonique (OP_KIND_FORMSPEC_SUBMIT) — la FFI de submit direct legacy
+	// n'est plus appelée ici (supprimée au step 7). Un submit refusé
+	// (clé inconnue / valeur malformée / recette incompatible) ne mute rien.
 	std::string serialized;
 	serialized.reserve(256);
 	for (const auto &pair : fields) {
@@ -124,8 +222,7 @@ bool handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
 		serialized += pair.second;
 		serialized += '\n';
 	}
-
-	return bridge->submitFormspecFields(pos, serialized);
+	return serialized;
 }
 
 void trackFormspec(FactoryBridge *bridge, uint16_t peer_id, v3s16 pos,

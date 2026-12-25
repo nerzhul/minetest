@@ -14,7 +14,6 @@
 
 use super::delta::SimDelta;
 use super::BlockPos;
-use crossbeam::queue::SegQueue;
 use std::collections::{HashMap, HashSet};
 
 /// Fluid type.
@@ -302,7 +301,11 @@ impl FluidGridManager {
     /// Returns the (position, EU) PER TURBINE — FactorySim injects the
     /// production into the power grid (generator node at each turbine
     /// position, phase 6).
-    pub fn tick(&mut self, delta_queue: &SegQueue<SimDelta>) -> Vec<(BlockPos, u32)> {
+    ///
+    /// F04 step 12: the fluid deltas are COLLECTED into `deltas` (not pushed
+    /// to the public queue) — FactorySim routes them through the TickResults
+    /// generation-gated boundary, so a stale fluid tick never publishes.
+    pub fn tick(&mut self, deltas: &mut Vec<SimDelta>) -> Vec<(BlockPos, u32)> {
         let mut turbine_eu: Vec<(BlockPos, u32)> = Vec::new();
 
         // 1. Pumps: extract water (infinite source in phase 4b) and inject
@@ -343,7 +346,7 @@ impl FluidGridManager {
                         node.fluid_type = FluidType::None;
                     }
 
-                    delta_queue.push(SimDelta::fluid_state_change(
+                    deltas.push(SimDelta::fluid_state_change(
                         pos,
                         node.fluid_type as u8,
                         node.fill_percent(),
@@ -354,13 +357,13 @@ impl FluidGridManager {
 
         // 3. Passive flow: equalise levels between connected nodes
         //    (communicating vessels).
-        self.equalize_networks(delta_queue);
+        self.equalize_networks(deltas);
 
         turbine_eu
     }
 
     /// Equalises fluid levels in each network (communicating vessels).
-    fn equalize_networks(&mut self, delta_queue: &SegQueue<SimDelta>) {
+    fn equalize_networks(&mut self, deltas: &mut Vec<SimDelta>) {
         let network_ids: Vec<u32> = self.networks.keys().copied().collect();
 
         for net_id in network_ids {
@@ -419,7 +422,7 @@ impl FluidGridManager {
                             }
                         }
 
-                        delta_queue.push(SimDelta::fluid_state_change(
+                        deltas.push(SimDelta::fluid_state_change(
                             *pos,
                             node.fluid_type as u8,
                             node.fill_percent(),

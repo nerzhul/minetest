@@ -241,6 +241,12 @@ pub struct NodeRegInfoPod {
     pub fluid_type: u8,
     /// LogisticsType value, or 255 when the node is not a logistics node.
     pub logistics_type: u8,
+    /// True when the node owns native inventory lists (F04 step 10). The
+    /// C++ map-event adapter gates its ONE generic container-metadata
+    /// storage call on this signal, independent of engine groups —
+    /// `factuanti:chest` carries no factory group but must still get its
+    /// real 8+8 lists.
+    pub has_inventory: bool,
 }
 
 // === F08/F04 persistence and drained-batch PODs =============================
@@ -352,10 +358,24 @@ pub type FactoryStoreApplierFn = unsafe extern "C" fn(
 /// One drained-batch hint (F04/F08 §0.3), collected OUTSIDE the locks.
 /// `kind` 1 = RecipeCycleOperation (a machine cycle completed), 2 =
 /// ManualDigOperation (F07: a player manual dig), 3 = MinerExtractOperation
-/// (F07: a drill extraction). Positions are the machine/deposit block
-/// positions. The `player_key`/`ore_name` fields carry the ManualDig
-/// operation's digger identity and dug deposit node name (zero for every
-/// other kind).
+/// (F07: a drill extraction), 4 = OP_KIND_TRANSFER (F04 step 11: a typed
+/// transfer intent), 5 = OP_KIND_FORMSPEC_SUBMIT (F02 step 6: an accepted
+/// formspec/config submit). Positions are the machine/deposit block
+/// positions; for a transfer `x/y/z` is the SOURCE endpoint and
+/// `to_x/to_y/to_z` the destination; for a submit `x/y/z` is the submitted
+/// node. The `player_key`/`ore_name` fields carry the ManualDig operation's
+/// digger identity and dug deposit node name (zero for every other kind).
+///
+/// F04 step 11 (OP_KIND_TRANSFER): the transfer fields carry the
+/// `TransferIntent` contract (roadmap §6.4) — `item_id`/`count` the moved
+/// stack, `from_list`/`to_list` the native list selector (0 = "input",
+/// 1 = "output"), `from_slot`/`to_slot` (-1 = first fitting slot, >= 0 =
+/// exact, out-of-range invalid) and `intent_id` (`u64::MAX` = the batch
+/// allocates the monotonic id from the session allocation high-water; an
+/// explicit id is validated: at/above the allocation high-water → invalid
+/// (4), below the completed high-water or repeated in the batch → duplicate
+/// (6)). The Rust-only endpoints (belt items, logistics buffers) ignore the
+/// list/slot fields.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FactoryBatchOpPod {
@@ -377,6 +397,33 @@ pub struct FactoryBatchOpPod {
     /// "factuanti:ore_iron"). Rust validates it through the single
     /// `OreIdentity` authority (fail closed on an unknown/truncated name).
     pub ore_name: [u8; 32],
+    // F04 step 11 transfer fields (OP_KIND_TRANSFER only; zero for the
+    // other kinds). Field order is part of the ABI — the C++ mirror
+    // (factory_persistence.h) must match, and the layout static_asserts in
+    // test_factuanti.cpp lock both sides.
+    pub from_slot: i16,
+    pub to_slot: i16,
+    pub item_id: u16,
+    pub count: u16,
+    pub from_list: u8,
+    pub to_list: u8,
+    pub _pad2: u16,
+    pub to_x: i16,
+    pub to_y: i16,
+    pub to_z: i16,
+    pub _pad3: u16,
+    /// Transfer intent id: `TRANSFER_INTENT_UNASSIGNED` (u64::MAX) asks the
+    /// batch to allocate; an explicit id is validated against the
+    /// allocation/completed high-waters.
+    pub intent_id: u64,
+    // F02 step 6 submit fields (OP_KIND_FORMSPEC_SUBMIT only; zero for the
+    // other kinds). `fields` carries the serialized "key=value\n" formspec
+    // fields of the accepted submit; `x/y/z` the node position. Rust strictly
+    // parses the KNOWN fields and returns the complete poststate or a
+    // refusal; a refused submit produces no journal record and no generation
+    // bump. An oversized submit (fields_len beyond the buffer) fails closed.
+    pub fields_len: u32,
+    pub fields: [u8; 256],
 }
 
 impl Default for FactoryBatchOpPod {
@@ -391,8 +438,40 @@ impl Default for FactoryBatchOpPod {
             player_key: [0u8; 64],
             ore_name_len: 0,
             ore_name: [0u8; 32],
+            from_slot: 0,
+            to_slot: 0,
+            item_id: 0,
+            count: 0,
+            from_list: 0,
+            to_list: 0,
+            _pad2: 0,
+            to_x: 0,
+            to_y: 0,
+            to_z: 0,
+            _pad3: 0,
+            // The safe default: a zeroed op that reaches the transfer path
+            // asks for allocation instead of claiming intent id 0.
+            intent_id: crate::sim::delta::TRANSFER_INTENT_UNASSIGNED,
+            fields_len: 0,
+            fields: [0u8; 256],
         }
     }
+}
+
+/// F04 step 11: one ACTUAL transfer result of the committed batch, reported
+/// by `factory_transfer_result_locked` inside the commit's locked scope
+/// (roadmap §6.4). `status` carries the per-intent outcome (0 applied,
+/// 1 source changed, 2 dest limited/full, 3 metadata skip, 4 invalid,
+/// 5 stale generation, 6 duplicate/replay) and `moved` the actual count the
+/// native lists absorbed — the remainder stayed at the source. This is a
+/// pure reporter: never a second generation owner, never a journal record.
+/// C++ mirror: `FactoryTransferResultPod` (factory_persistence.h).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryTransferResultPod {
+    pub intent_id: u64,
+    pub status: u32,
+    pub moved: u32,
 }
 
 /// One native PLAYER inventory write of the approved poststate (F07 manual
@@ -581,8 +660,10 @@ mod persistence_pod_layout_tests {
 
     #[test]
     fn batch_pod_layout() {
-        assert_eq!(std::mem::size_of::<FactoryBatchOpPod>(), 116);
-        assert_eq!(std::mem::align_of::<FactoryBatchOpPod>(), 4);
+        // F02 step 6: the formspec-submit fields buffer (256 bytes + length)
+        // grew the op POD from 144 to 408 bytes.
+        assert_eq!(std::mem::size_of::<FactoryBatchOpPod>(), 408);
+        assert_eq!(std::mem::align_of::<FactoryBatchOpPod>(), 8);
         assert_eq!(std::mem::size_of::<FactoryInvWritePod>(), 36);
         assert_eq!(std::mem::align_of::<FactoryInvWritePod>(), 4);
         assert_eq!(std::mem::size_of::<FactoryMetaWritePod>(), 64);
@@ -593,6 +674,9 @@ mod persistence_pod_layout_tests {
         assert_eq!(std::mem::align_of::<FactoryStoreRefPod>(), 4);
         assert_eq!(std::mem::size_of::<FactoryBatchPrepareOutPod>(), 128);
         assert_eq!(std::mem::align_of::<FactoryBatchPrepareOutPod>(), 8);
+        // F04 step 11: the transfer result reporter POD.
+        assert_eq!(std::mem::size_of::<FactoryTransferResultPod>(), 16);
+        assert_eq!(std::mem::align_of::<FactoryTransferResultPod>(), 8);
     }
 
     #[test]

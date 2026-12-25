@@ -147,14 +147,14 @@ pub struct FactorySim {
     /// when building the poststate delta.
     pub(crate) machines: HashMap<BlockPos, Machine>,
     machines_by_chunk: HashMap<ChunkPos, Vec<BlockPos>>,
-    belts: HashMap<BlockPos, Belt>,
+    pub(crate) belts: HashMap<BlockPos, Belt>,
     belts_by_chunk: HashMap<ChunkPos, Vec<BlockPos>>,
     /// Power grid manager (phase 4).
     power_grid: PowerGridManager,
     /// Fluid network manager (phase 4b).
     fluid_grid: FluidGridManager,
     /// Logistics node manager (phase 5b: sorters, mergers, splitters).
-    logistics: LogisticsManager,
+    pub(crate) logistics: LogisticsManager,
     /// `pub(crate)`: the F08 FFI tests resolve recipe ids through it.
     pub(crate) recipes: RecipeRegistry,
     #[allow(dead_code)]
@@ -198,6 +198,14 @@ pub struct FactorySim {
     /// every snapshot, never decreasing. Session-scoped intent ALLOCATION
     /// high-waters are separate and rebuilt after restart.
     next_intent_id: u64,
+
+    /// The session-scoped intent ALLOCATION high-water (roadmap §6.4): the
+    /// next monotonic u64 id the drained batch may issue. In-memory only —
+    /// rebuilt after restart from the recovered durable `next_intent_id`
+    /// (an allocated-but-never-prepared id may be reused only as a fresh
+    /// post-restart intent). Never decreases; checked overflow refuses
+    /// issuance read-only.
+    intent_alloc_high_water: u64,
 }
 
 impl FactorySim {
@@ -232,6 +240,7 @@ impl FactorySim {
             discovered_ores: HashSet::new(),
             built_machines: HashSet::new(),
             next_intent_id: 0,
+            intent_alloc_high_water: 0,
         }
     }
 
@@ -346,6 +355,12 @@ impl FactorySim {
 
     /// Removes up to `count` items from the first non-empty output slot.
     /// Returns the stack actually removed (EMPTY if nothing).
+    ///
+    /// F04 step 12: test-only observation of the output mirror — the
+    /// per-machine `take_output` FFI is deleted (direct mirror mutations
+    /// outside the drained batch were a second game-rules path); the batch
+    /// owns production and the commit reconciles the mirrors.
+    #[cfg(test)]
     pub fn machine_take_output(&mut self, pos: BlockPos, count: u16) -> ItemStack {
         let Some(machine) = self.machines.get_mut(&pos) else {
             return ItemStack::EMPTY;
@@ -376,6 +391,10 @@ impl FactorySim {
         taken
     }
 
+    /// F04 step 12: test-only observer — the per-machine `count` FFI is
+    /// deleted with the family (machine existence is observed through the
+    /// recipe FFI in the C++ lifecycle test).
+    #[cfg(test)]
     pub fn machine_count(&self) -> usize {
         self.machines.len()
     }
@@ -487,12 +506,23 @@ impl FactorySim {
         };
         let _ = priority; // default priority (128) — UI phase 5+
         self.power_grid.add_node(node);
+        // F04 step 9 audit: power/fluid node registration is a mutation that
+        // can race an in-flight tick (whose `has_power` snapshot is frozen
+        // from the grid) — bump the generation so the stale tick is dropped
+        // and re-run against the new grid, exactly like machine/belt
+        // registration. One Rust generation owner per mutation.
+        self.bump_generation();
     }
 
     /// Removes a power node. Returns true if it existed.
     pub fn remove_power_node(&mut self, pos: BlockPos) -> bool {
         self.dynamic_generators.remove(&pos);
-        self.power_grid.remove_node(pos).is_some()
+        let removed = self.power_grid.remove_node(pos).is_some();
+        if removed {
+            // F04 step 9 audit: see add_power_node — invalidate the stale tick.
+            self.bump_generation();
+        }
+        removed
     }
 
     pub fn power_node_count(&self) -> usize {
@@ -540,6 +570,10 @@ impl FactorySim {
             FluidNodeType::Refinery => FluidNode::new_pipe(pos),
         };
         self.fluid_grid.add_node(node);
+        // F04 step 9 audit: fluid node registration is a mutation that can
+        // race an in-flight tick — bump the generation (one Rust generation
+        // owner per mutation), exactly like machine/belt registration.
+        self.bump_generation();
     }
 
     /// Removes a fluid node. Returns true if it existed.
@@ -551,6 +585,10 @@ impl FactorySim {
                 // Also remove the power grid generator node
                 self.power_grid.remove_node(pos);
             }
+        }
+        if removed.is_some() {
+            // F04 step 9 audit: see add_fluid_node — invalidate the stale tick.
+            self.bump_generation();
         }
         removed.is_some()
     }
@@ -608,17 +646,24 @@ impl FactorySim {
 
     /// Phase 4b: ticks the fluids — SYNCHRONOUS (main thread, before the
     /// machine snapshot): light O(n), no snapshot / result box needed for
-    /// fluids in phase 4b. Deltas are pushed directly into the shared queue.
+    /// fluids in phase 4b.
     ///
-    /// Turbine EU are NOT yet injected into the power grid (TODO phase 6) —
-    /// a global TurbinePowerOutput delta is emitted so the C++ can log them.
-    fn tick_fluids(&mut self) {
+    /// F04 step 12: the fluid deltas are COLLECTED and returned (not pushed
+    /// to the public queue) — `request_tick` routes them through the
+    /// TickResults generation-gated boundary, so a stale fluid tick never
+    /// publishes (no push outside the generation gate).
+    ///
+    /// Turbine EU are injected into the power grid (generator node at each
+    /// turbine position).
+    fn tick_fluids(&mut self) -> Vec<SimDelta> {
+        let mut deltas: Vec<SimDelta> = Vec::new();
+
         // Phase 6: boiler coal burning — needs the machines (the boiler's
         // coal inventory, also registered as a machine).
-        self.tick_boilers();
+        self.tick_boilers(&mut deltas);
 
         // Fluid tick (pumps, turbines, equalisation) — EU PER turbine.
-        let turbine_eu = self.fluid_grid.tick(&self.delta_queue);
+        let turbine_eu = self.fluid_grid.tick(&mut deltas);
 
         // Phase 6: inject turbine EU into the power grid (generator node at
         // each turbine position — registered by add_fluid_node). Network
@@ -632,11 +677,12 @@ impl FactorySim {
         if total_eu > 0 {
             // ProducePower milestone (phase 6)
             self.total_eu_produced += total_eu as u64;
-            self.delta_queue.push(SimDelta::turbine_power_output(
+            deltas.push(SimDelta::turbine_power_output(
                 BlockPos { x: 0, y: 0, z: 0 }, // global position, not specific
                 total_eu,
             ));
         }
+        deltas
     }
 
     /// Phase 6: boiler combustion. Phase 6b: fuel table (fuel_heat) —
@@ -649,7 +695,10 @@ impl FactorySim {
     /// metadata->Rust via the submit/refresh forms, phase 5). Boil: +1
     /// temperature/tick with fuel, conversion min(volume, 100) at 100,
     /// BOIL_FUEL_HEAT heat units consumed per boil.
-    fn tick_boilers(&mut self) {
+    ///
+    /// F04 step 12: the boiler fluid deltas are COLLECTED into `deltas`
+    /// (routed through the TickResults generation-gated boundary).
+    fn tick_boilers(&mut self, deltas: &mut Vec<SimDelta>) {
         if self.boiler_positions.is_empty() {
             return;
         }
@@ -691,7 +740,7 @@ impl FactorySim {
                         consume_fuel(machine, BOIL_FUEL_HEAT);
                     }
 
-                    self.delta_queue.push(SimDelta::fluid_state_change(
+                    deltas.push(SimDelta::fluid_state_change(
                         pos,
                         FluidType::Steam as u8,
                         node.fill_percent(),
@@ -791,12 +840,18 @@ impl FactorySim {
         self.built_machines.insert(node_name.to_owned());
     }
 
-    /// Phase 6: checks reached milestones and pushes MilestoneReached
+    /// Phase 6: checks reached milestones and RETURNS the MilestoneReached
     /// deltas (broadcast in chat by the C++). Called in poll_deltas after
     /// production counting.
-    fn check_milestones(&mut self) {
+    ///
+    /// F04 step 12: the milestone deltas are RETURNED (not pushed to the
+    /// public queue) — poll_deltas appends them straight to its buffer, so
+    /// no delta is pushed outside the generation-gated boundary. (They are
+    /// one-shot chat messages, drained within the same poll call.)
+    fn check_milestones(&mut self) -> Vec<SimDelta> {
         use crate::content::progression::{load_milestones, MilestoneCondition};
 
+        let mut deltas: Vec<SimDelta> = Vec::new();
         for milestone in load_milestones() {
             if self.completed_milestones.contains(&milestone.id) {
                 continue;
@@ -817,12 +872,13 @@ impl FactorySim {
 
             if reached {
                 self.completed_milestones.insert(milestone.id);
-                self.delta_queue.push(SimDelta::milestone_reached(
+                deltas.push(SimDelta::milestone_reached(
                     milestone.id,
                     milestone.unlock.message.as_ptr(),
                 ));
             }
         }
+        deltas
     }
 
     // === F10 progression queries (rule-engine interface) ====================
@@ -977,6 +1033,35 @@ impl FactorySim {
     /// Advance the durable high-water (monotonic: never decreases).
     pub fn note_intents_completed(&mut self, highest: u64) {
         self.next_intent_id = self.next_intent_id.max(highest);
+        // The allocation high-water can never fall behind the completed
+        // high-water: an id below it is a replay (status 6), never issuable.
+        self.intent_alloc_high_water = self.intent_alloc_high_water.max(highest);
+    }
+
+    /// The durable completed/replay high-water (roadmap §6.4).
+    pub fn completed_intent_high_water(&self) -> u64 {
+        self.next_intent_id
+    }
+
+    /// The session-scoped intent ALLOCATION high-water (roadmap §6.4): the
+    /// next id the batch may issue. An explicit intent id at/above it is
+    /// invalid (never issued).
+    pub fn intent_alloc_high_water(&self) -> u64 {
+        self.intent_alloc_high_water.max(self.next_intent_id)
+    }
+
+    /// Allocate one monotonic transfer intent id from the session ALLOCATION
+    /// high-water (roadmap §6.4, guide 11a F04 §4). Called by the drained-batch
+    /// prepare under the Rust lock. The allocation high-water is session-scoped
+    /// (never persisted); after a restart it rebuilds from the recovered
+    /// durable `next_intent_id`. Checked overflow refuses issuance (None) —
+    /// the caller fails the batch read-only, never wrapping around.
+    pub fn allocate_intent_id(&mut self) -> Option<u64> {
+        // The allocation high-water never trails the completed high-water.
+        self.intent_alloc_high_water = self.intent_alloc_high_water.max(self.next_intent_id);
+        let id = self.intent_alloc_high_water;
+        self.intent_alloc_high_water = self.intent_alloc_high_water.checked_add(1)?;
+        Some(id)
     }
 
     /// Capture the Rust-owned sections (§4.3) of the live state. Sections 1–5
@@ -1873,8 +1958,11 @@ impl FactorySim {
 
         // Phase 6: fluids first — boiler coal burning + turbine EU injected
         // into the power grid BEFORE the power tick (the networks recompute
-        // with these productions).
-        self.tick_fluids();
+        // with these productions). F04 step 12: the fluid deltas are
+        // collected and routed through the TickResults generation-gated
+        // boundary (passed to the worker below) — never pushed to the public
+        // queue directly.
+        let fluid_deltas = self.tick_fluids();
 
         // Phase 6: dynamic generators (solar x day/night cycle).
         self.update_dynamic_generators();
@@ -1976,6 +2064,13 @@ impl FactorySim {
             // 6. Drop the results for the main thread (only on success: a
             // contained panic publishes nothing).
             if let Ok((machine_state, belt_snapshot, logi_snapshot, worker_deltas)) = outcome {
+                // F04 step 12: the main-thread fluid deltas (collected by
+                // tick_fluids) ride the SAME generation-gated TickResults
+                // boundary as the worker deltas — a stale fluid tick is
+                // dropped together with the stale results, never published
+                // outside the generation gate.
+                let mut worker_deltas = worker_deltas;
+                worker_deltas.extend(fluid_deltas);
                 if let Ok(mut box_) = results.lock() {
                     *box_ = Some(TickResults {
                         generation,
@@ -2021,10 +2116,8 @@ impl FactorySim {
             }
         }
         self.apply_results();
-        // Phase 6: progression milestones — the MilestoneReached deltas
-        // pushed are drained immediately if buffer space remains (otherwise
-        // at the next poll).
-        self.check_milestones();
+        // F04 step 12: drain the worker deltas (pushed to the queue by
+        // apply_results — generation-gated) into the buffer.
         while count < buffer.len() {
             match self.delta_queue.pop() {
                 Some(delta) => {
@@ -2032,6 +2125,19 @@ impl FactorySim {
                     count += 1;
                 }
                 None => break,
+            }
+        }
+        // Phase 6 / F04 step 12: progression milestones — the MilestoneReached
+        // deltas are RETURNED by check_milestones and appended straight to the
+        // buffer (no queue push outside the generation-gated boundary). The
+        // rare buffer-full overflow goes back to the queue for the next poll
+        // (a milestone is a one-shot chat fact, never a conservation item).
+        for delta in self.check_milestones() {
+            if count < buffer.len() {
+                buffer[count] = delta;
+                count += 1;
+            } else {
+                self.delta_queue.push(delta);
             }
         }
         count

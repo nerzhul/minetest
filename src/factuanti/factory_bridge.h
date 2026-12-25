@@ -83,6 +83,39 @@ enum DeltaTypePod : std::int32_t {
 	DTP_FLUID_STATE_CHANGE = 7,
 	DTP_TURBINE_POWER_OUTPUT = 8,
 	DTP_MILESTONE_REACHED = 9,
+	// RESERVED (roadmap §6.7): MinerExtractRequest — never assigned to
+	// another delta type; F07 drill extraction rides the drained-batch hint
+	// channel instead.
+	DTP_MINER_EXTRACT_RESERVED = 10,
+	// F04 step 11 (roadmap §6.7 reserved slot 11): a typed transfer intent —
+	// hint-only; the adapter collects it as an OP_KIND_TRANSFER drained-batch
+	// op and never applies the move natively.
+	DTP_TRANSFER_INTENT = 11,
+};
+
+/// F04 step 11: the typed transfer intent payload (roadmap §6.4). One
+/// logical move of `count` items of `item_id` from the source endpoint to the
+/// destination endpoint. `from_list`/`to_list` select the native list
+/// (0 = "input", 1 = "output"); slots use -1 = first fitting slot and >= 0 =
+/// exact slot. For Rust-only endpoints (belt items, logistics buffers) the
+/// list/slot fields are ignored. `intent_id` UINT64_MAX = the drained batch
+/// allocates the monotonic id. Mirror of the Rust `TransferIntentPayload`
+/// (layout locked by the static_asserts in test_factuanti.cpp).
+struct TransferIntentPayloadPod {
+	uint64_t intent_id;
+	int16_t from_x;
+	int16_t from_y;
+	int16_t from_z;
+	int16_t to_x;
+	int16_t to_y;
+	int16_t to_z;
+	uint16_t item_id;
+	uint16_t count;
+	uint8_t from_list;
+	uint8_t to_list;
+	int16_t from_slot;
+	int16_t to_slot;
+	uint16_t _pad;
 };
 
 struct BlockPosPod {
@@ -171,6 +204,8 @@ union DeltaPayloadPod {
 	FluidStatePayloadPod fluid_state;
 	TurbinePowerPayloadPod turbine_power;
 	MilestonePayloadPod milestone;
+	// F04 step 11: the typed transfer intent (32 bytes — fits the union).
+	TransferIntentPayloadPod transfer;
 };
 
 struct SimDeltaPod {
@@ -194,11 +229,6 @@ void factory_remove_machine(FactoryHandle *handle, int16_t x, int16_t y,
 		int16_t z);
 bool factory_set_recipe(FactoryHandle *handle, int16_t x, int16_t y,
 		int16_t z, uint16_t recipe_id);
-bool factory_machine_put_input(FactoryHandle *handle, int16_t x, int16_t y,
-		int16_t z, uint16_t item_id, uint16_t count, uint8_t slot);
-SimItemStackPod factory_machine_take_output(FactoryHandle *handle,
-		int16_t x, int16_t y, int16_t z, uint16_t count);
-uint32_t factory_machine_count(FactoryHandle *handle);
 void factory_tick_blocking(FactoryHandle *handle);
 double factory_benchmark_machines(uint32_t count, uint32_t ticks);
 
@@ -250,6 +280,14 @@ bool factory_handle_formspec_submit(FactoryHandle *handle, int16_t x,
 bool factory_sync_machine_inventories(FactoryHandle *handle, int16_t x,
 		int16_t y, int16_t z, const SimItemStackPod *input, uint32_t n_in,
 		const SimItemStackPod *output, uint32_t n_out);
+// F04 step 12 (11a §0.3:88): the canonical GUARDED mirror reconciliation —
+// synchronise the derived Rust mirrors from the ACTUAL native inventories
+// inside the same batch scope (the commit path). Requires the active
+// SimWriteTransaction (fails fast otherwise); never a second game-rules
+// authority, never an independent generation bump.
+bool factory_sync_machine_inventories_locked(FactoryHandle *handle, int16_t x,
+		int16_t y, int16_t z, const SimItemStackPod *input, uint32_t n_in,
+		const SimItemStackPod *output, uint32_t n_out);
 
 // --- Phase 5c : generic command transport (F02) ---
 // Callback delivering a command response; each string is null when absent.
@@ -263,6 +301,13 @@ typedef void (*CommandResponseCallback)(void *user_data, const char *chat,
 bool factory_dispatch_command(FactoryHandle *handle, const char *command,
 		const char *args, uint32_t peer_id, void *user_data,
 		CommandResponseCallback callback);
+// F02 step 4: copies the privilege a command requires into `out`
+// (NUL-terminated) and returns its length (0 = an every-player or unknown
+// command — no gate). The caller enforces it with Server::checkPriv() BEFORE
+// dispatching, so a priv-gated command rejects a lacking peer before any
+// mutation.
+uint32_t factory_command_required_priv(const char *command, char *out,
+		uint32_t cap);
 
 // --- Phase 5b : nodes logistiques (trieurs, groupeurs, répartiteurs) ---
 // logistics_type : 0=Sorter, 1=Merger, 2=Splitter. param2 : facedir du
@@ -336,6 +381,11 @@ struct NodeRegInfoPod {
 	uint32_t power_capacity;    ///< Storage capacity (EU).
 	uint8_t fluid_type;         ///< FluidNodeType value, or 255.
 	uint8_t logistics_type;     ///< LogisticsType value, or 255.
+	///< True when the node owns native inventory lists (F04 step 10). The
+	/// map-event adapter gates its ONE generic container-metadata storage
+	/// call on this signal, independent of engine groups — factuanti:chest
+	/// carries no factory group but must still get its real 8+8 lists.
+	bool has_inventory;
 };
 
 /// Full logical registration info for a node by exact name (F01 step 6 /
@@ -347,6 +397,8 @@ NodeRegInfoPod factory_node_registration_info(const char *name);
 
 class ServerEnvironment;
 class PlayerSAO;
+class Map;
+class IGameDef;
 
 struct InventoryAction;
 
@@ -357,6 +409,15 @@ class NativePersistenceAdapter;
 /// Détermine le type de machine (MTP_*) à partir du nom du node.
 /// Retourne 255 si le nom ne correspond à aucune machine connue.
 uint8_t machineTypeFromNodeName(const std::string &name);
+
+/// F04 step 10: applies one DTP_NODE_CHANGE delta — the typed actual-event
+/// path for delta-driven placement. Sets the node, raises the block
+/// modified, runs the ONE generic container-metadata storage helper (the
+/// map-event hooks are suppressed while deltas apply, so this path must
+/// invoke the storage explicitly — a NODE_CHANGE-placed chest gets the same
+/// real lists as a player-placed one), then dispatches MEET_ADDNODE.
+void applyNodeChangeDelta(Map &map, IGameDef *gamedef, v3s16 pos,
+		const std::string &name);
 
 /// La réponse d'une commande Factuanti dispatchée (transport F02) : une ligne
 /// de chat et/ou un formspec en lecture seule. Chaînes vides = absentes.
@@ -415,6 +476,16 @@ public:
 	/// mutates the deposit.
 	std::vector<v3s16> drainMinerPositions();
 
+	/// F04 step 11 drained-batch live path: the typed transfer intents
+	/// collected during the last `pollAndApplyDeltas`. The Server drains these
+	/// into `runDrainedBatch` as `OP_KIND_TRANSFER` ops — the batch owns the
+	/// native validation (source/dest lists against their preimages), the
+	/// approved move (field-scoped postimages) and the ACTUAL per-intent
+	/// result (reported by `factory_transfer_result_locked`). The C++ adapter
+	/// NEVER applies an item move natively (the old `applyInventory` game
+	/// rules are gone).
+	std::vector<TransferIntentPayloadPod> drainTransferIntents();
+
 	/// Machine posée (hook onMapEditEvent MEET_ADDNODE).
 	void onMachinePlaced(v3s16 pos, uint8_t machine_type);
 
@@ -466,8 +537,6 @@ public:
 	/// true pendant l'application de deltas — les hooks onMapEditEvent
 	/// doivent l'ignorer pour éviter la ré-entrance.
 	bool isApplyingDeltas() const { return m_applying_deltas; }
-
-	uint32_t getMachineCount() const;
 
 	uint32_t getBeltCount() const;
 
@@ -521,6 +590,12 @@ public:
 			const std::string &args, uint32_t peer_id,
 			CommandResult &out) const;
 
+	/// F02 step 4: the privilege a command requires ("" = an every-player or
+	/// unknown command — no gate). The caller enforces it with
+	/// Server::checkPriv() BEFORE dispatchCommand, so a priv-gated command
+	/// rejects a lacking peer before any mutation.
+	std::string commandRequiredPriv(const std::string &command) const;
+
 	/// Un formspec factory ouvert (suivi pour le rafraîchissement périodique).
 	struct OpenFormspec {
 		uint16_t peer_id; // session_t
@@ -528,16 +603,41 @@ public:
 		std::string last_formspec;
 	};
 
+	/// F02 step 3: a read-only session form (a feature view — tech tree,
+	/// scanner, stats, logistics, weather — shown through the stock
+	/// TOCLIENT_SHOW_FORMSPEC). The session record binds the server-generated
+	/// nonce to the owning peer, the view kind and the last-shown form name;
+	/// the form is READ-ONLY (every mutating field is rejected at submit). The
+	/// nonce is stable across refreshes and the record is pruned on disconnect.
+	struct SessionForm {
+		uint16_t peer_id;        // session_t — the owning peer
+		std::string kind;        // the view kind ("tech", "scan", ...)
+		uint64_t nonce;          // server-generated, unique among live sessions
+		std::string last_shown;  // the last-shown form name (validation)
+		bool read_only;          // session forms are always read-only
+	};
+
 	/// Liste mutable des formspecs ouverts — gérée par les fonctions
 	/// formspec_bridge (track/untrack/refresh).
 	std::vector<OpenFormspec> &openFormspecs() { return m_open_formspecs; }
 	const std::vector<OpenFormspec> &openFormspecs() const { return m_open_formspecs; }
 
+	/// F02 step 3: the live read-only session forms (géré par formspec_bridge).
+	std::vector<SessionForm> &sessionForms() { return m_session_forms; }
+	const std::vector<SessionForm> &sessionForms() const { return m_session_forms; }
+
+	/// F02 step 3: allocate a fresh session nonce (monotonic, unique among
+	/// live sessions — the peer/kind/last-shown binding is the security
+	/// boundary, the nonce only disambiguates concurrent sessions).
+	uint64_t nextSessionNonce();
+
 	// --- API machines (phase 5 : formspecs) ---
+	// F04 step 12: the per-machine inventory mutators (machinePutInput /
+	// machineTakeOutput) and the machine counter are DELETED — direct mirror
+	// mutations outside the drained batch were a second game-rules path.
+	// Machine inventory moves ride the batch (OP_KIND_TRANSFER) and the
+	// commit reconciles the mirrors.
 	bool setMachineRecipe(v3s16 pos, uint16_t recipe_id);
-	bool machinePutInput(v3s16 pos, uint16_t item_id, uint16_t count,
-			uint8_t slot);
-	SimItemStackPod machineTakeOutput(v3s16 pos, uint16_t count);
 
 	// --- Mapping items ---
 	/// Nom C++ d'un item Rust par son ID ("" si inconnu).
@@ -571,6 +671,12 @@ private:
 	/// Formspecs factory ouverts (phase 5) — gérés par formspec_bridge.
 	std::vector<OpenFormspec> m_open_formspecs;
 
+	/// F02 step 3: live read-only session forms — gérés par formspec_bridge.
+	std::vector<SessionForm> m_session_forms;
+	/// F02 step 3: the monotonic session-nonce allocator (unique among live
+	/// sessions; never reused while a session lives).
+	uint64_t m_session_nonce_counter = 0;
+
 	/// Messages de jalons en attente (phase 6) — diffusés en chat par le
 	/// Server après pollAndApplyDeltas.
 	std::vector<std::string> m_pending_milestone_messages;
@@ -584,9 +690,17 @@ private:
 	/// into runDrainedBatch as OP_KIND_MINER_EXTRACT ops.
 	std::vector<v3s16> m_pending_miner_positions;
 
+	/// F04 step 11: typed transfer intents collected during
+	/// pollAndApplyDeltas, drained by the Server into runDrainedBatch as
+	/// OP_KIND_TRANSFER ops. Capped so a stuck frontier (an item waiting for
+	/// batch approval re-emits its intent every tick) can never grow without
+	/// bound: the oldest hints are dropped — the item stays at source and is
+	/// re-hinted by the next tick.
+	static const size_t MAX_PENDING_TRANSFERS = 4096;
+	std::vector<TransferIntentPayloadPod> m_pending_transfers;
+
 	void buildItemMaps();
 	void applyDelta(const SimDeltaPod &delta, ServerEnvironment *env);
-	void applyInventory(const SimDeltaPod &delta, ServerEnvironment *env);
 };
 
 /// Result of the engine-side default dig for a Factuanti node. The caller

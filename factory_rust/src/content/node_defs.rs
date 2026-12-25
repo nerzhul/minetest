@@ -59,6 +59,14 @@ pub struct NodeDef {
     pub terrain: bool,
     /// Container node: chest-like native inventory.
     pub container: bool,
+    /// True when the node owns native inventory lists (machine input/output,
+    /// chest input/output). The C++ map-event adapter gates its single
+    /// generic container-metadata storage call on this signal (F04 step 10),
+    /// independent of the engine groups — `factuanti:chest` carries no
+    /// factory group but must still get its real 8+8 lists. Locked against
+    /// the engine `NodeDefPod.has_inventory` by
+    /// `engine_inventory_flags_match_registry_roles`.
+    pub has_inventory: bool,
     /// True when a player places this node from the hand (crafted factory and
     /// container nodes). Terrain and ore are mapgen-placed, not player-
     /// placeable in survival.
@@ -98,6 +106,7 @@ impl NodeDef {
             ore: false,
             terrain: false,
             container: false,
+            has_inventory: false,
             placeable: false,
             unlock_tier: 0,
             param2_facedir: false,
@@ -145,6 +154,9 @@ impl NodeRegistry {
             let mut d = NodeDef::new(name);
             d.machine = Some(m);
             d.placeable = true;
+            // Every machine owns native input/output lists (F04 step 10);
+            // locked against the engine NodeDefPod by the inventory-flag test.
+            d.has_inventory = true;
             d
         }
         fn belt(name: &'static str, speed: u8) -> NodeDef {
@@ -190,6 +202,9 @@ impl NodeRegistry {
             let mut d = NodeDef::new(name);
             d.container = true;
             d.placeable = true;
+            // The chest is the conservation case (F04 step 10): no factory
+            // group, but real native input/output lists.
+            d.has_inventory = true;
             d
         }
 
@@ -385,6 +400,7 @@ impl NodeRegistry {
             power_capacity: n.power_capacity,
             fluid: n.fluid,
             logistics: n.logistics,
+            has_inventory: n.has_inventory,
         })
     }
 }
@@ -403,6 +419,10 @@ pub struct NodeRegInfo {
     pub power_capacity: u32,
     pub fluid: Option<FluidNodeType>,
     pub logistics: Option<LogisticsType>,
+    /// True when the node owns native inventory lists (F04 step 10): the
+    /// C++ map-event adapter gates its single generic container-metadata
+    /// storage call on this, independent of engine groups.
+    pub has_inventory: bool,
 }
 
 #[cfg(test)]
@@ -482,6 +502,50 @@ mod tests {
                 "{name}: logistics group"
             );
         }
+    }
+
+    /// F04 step 10: the engine `NodeDefPod.has_inventory` flag (consumed by
+    /// the C++ `createMachineMetadata` list sizes) and the registry
+    /// `has_inventory` signal (consumed by the C++ generic container-storage
+    /// gate through `factory_node_registration_info`) are two representations
+    /// of the same fact. They must not diverge, or a node could get lists but
+    /// never be gated for metadata storage (the chest conservation bug).
+    #[test]
+    fn engine_inventory_flags_match_registry_roles() {
+        let reg = node_registry();
+        let mut inventory_nodes = 0;
+        for pod in crate::nodes::get_node_definitions() {
+            let name = unsafe { std::ffi::CStr::from_ptr(pod.name) }
+                .to_string_lossy()
+                .into_owned();
+            let Some(def) = reg.get(&name) else {
+                continue; // name coverage: registry_covers_every_engine_node
+            };
+            assert_eq!(
+                pod.has_inventory, def.has_inventory,
+                "{name}: engine pod vs registry has_inventory"
+            );
+            if def.has_inventory {
+                inventory_nodes += 1;
+            }
+        }
+        // The chest is the regression case: no factory group, real 8+8 lists.
+        let chest = reg.registration_info("factuanti:chest").unwrap();
+        assert!(chest.has_inventory, "chest must own native lists");
+        assert!(chest.machine.is_none(), "chest carries no machine role");
+        // Every inventory node must also be a machine or a container — the
+        // signal never leaks onto belts, power, fluid, logistics, ore or
+        // terrain nodes.
+        for n in reg.all() {
+            if n.has_inventory {
+                assert!(
+                    n.machine.is_some() || n.container,
+                    "{} has_inventory without a machine/container role",
+                    n.name
+                );
+            }
+        }
+        assert!(inventory_nodes >= 11, "expected the 10 machines + chest");
     }
 
     /// Factory-role nodes are exactly the placeable, factory-classified set;

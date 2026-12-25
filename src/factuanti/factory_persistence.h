@@ -85,9 +85,12 @@ typedef uint8_t (*FactoryStoreApplierFn)(uint32_t store_class,
 
 /// One drained-batch hint (collected OUTSIDE the locks). kind 1 =
 /// RecipeCycleOperation, 2 = ManualDigOperation (F07), 3 =
-/// MinerExtractOperation (F07). The `player_key`/`ore_name` fields carry the
-/// ManualDig operation's digger identity and dug deposit node name (zero for
-/// every other kind).
+/// MinerExtractOperation (F07), 4 = OP_KIND_TRANSFER (F04 step 11), 5 =
+/// OP_KIND_FORMSPEC_SUBMIT (F02 step 6). The `player_key`/`ore_name` fields
+/// carry the ManualDig operation's digger identity and dug deposit node name
+/// (zero for every other kind). The transfer fields carry the `TransferIntent`
+/// contract (roadmap §6.4) for OP_KIND_TRANSFER hints; the `fields` buffer
+/// carries the serialized formspec fields for OP_KIND_FORMSPEC_SUBMIT.
 struct FactoryBatchOpPod {
 	uint32_t kind;
 	int16_t x;
@@ -106,6 +109,44 @@ struct FactoryBatchOpPod {
 	// "factuanti:ore_iron"); Rust validates it through the single OreIdentity
 	// authority (fail closed on an unknown/truncated name).
 	uint8_t ore_name[32];
+	// F04 step 11 transfer fields (OP_KIND_TRANSFER only; zero for the other
+	// kinds). The SOURCE endpoint is x/y/z, the destination to_x/to_y/to_z.
+	// Mirrors the Rust `TransferIntent` payload (roadmap §6.4).
+	int16_t from_slot; ///< -1 = first fitting slot, >= 0 = exact slot.
+	int16_t to_slot;   ///< -1 = first fitting slot, >= 0 = exact slot.
+	uint16_t item_id;  ///< The moved stack's item.
+	uint16_t count;    ///< The requested count — the ACTUAL moved is reported
+	                  /// by factory_transfer_result_locked.
+	uint8_t from_list; ///< 0 = "input", 1 = "output" (native list selector).
+	uint8_t to_list;   ///< 0 = "input", 1 = "output" (native list selector).
+	uint16_t _pad2;    ///< Alignment padding (must be 0).
+	int16_t to_x;      ///< Destination endpoint position.
+	int16_t to_y;
+	int16_t to_z;
+	uint16_t _pad3;    ///< Alignment padding (must be 0).
+	uint64_t intent_id; ///< UINT64_MAX = the batch allocates the monotonic
+	                    /// id; an explicit id is validated against the
+	                    /// allocation/completed high-waters.
+	// F02 step 6 submit fields (OP_KIND_FORMSPEC_SUBMIT only; zero for the
+	// other kinds). `fields` carries the serialized "key=value\n" formspec
+	// fields of the accepted submit; x/y/z the node position. Rust strictly
+	// parses the KNOWN fields and returns the complete poststate or a
+	// refusal; a refused submit produces no journal record and no generation
+	// bump. An oversized submit (fields_len beyond the buffer) fails closed.
+	uint32_t fields_len;
+	uint8_t fields[256];
+};
+
+/// F04 step 11 (roadmap §6.4): one ACTUAL transfer result of the committed
+/// batch, reported by `factory_transfer_result_locked` inside the commit's
+/// locked scope. `status`: 0 applied, 1 source changed, 2 dest limited/full,
+/// 3 metadata skip, 4 invalid, 5 stale generation, 6 duplicate/replay.
+/// `moved` is the actual absorbed count — the remainder stayed at source.
+/// Mirror of the Rust `FactoryTransferResultPod` (types.rs) — keep in sync.
+struct FactoryTransferResultPod {
+	uint64_t intent_id; ///< The issued intent id.
+	uint32_t status;    ///< The per-intent outcome (see above).
+	uint32_t moved;     ///< The ACTUAL moved count.
 };
 
 /// One native PLAYER inventory write of the approved poststate (F07 manual
@@ -301,6 +342,15 @@ void factory_set_world_seed(void *handle, uint64_t seed);
 /// 1 invalid, 2 internal, 3 read-only, 5 not initialized, 7 no active write
 /// transaction (F04 guard discipline — fail fast).
 uint32_t factory_batch_commit_locked(void *handle, uint64_t batch_id);
+
+/// F04 step 11 (roadmap §6.4): drain the ACTUAL transfer results of the last
+/// durable commit inside the commit's locked scope. Returns the number of
+/// results filled; when the true count exceeds `cap`, nothing is drained and
+/// the true count is returned (never truncated). A pure reporter — it never
+/// mutates the simulation, never bumps a generation, never writes a journal
+/// record. Returns 0 without a write transaction or an invalid handle.
+uint32_t factory_transfer_result_locked(void *handle,
+		FactoryTransferResultPod *out, uint32_t cap);
 
 /// F04 SimWriteTransaction guard discipline: the locked write scope a drained
 /// batch runs in. The adapter opens it AFTER holding the engine EnvAutoLock

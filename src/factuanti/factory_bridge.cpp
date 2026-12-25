@@ -1,6 +1,7 @@
 #include "factory_bridge.h"
 
 #include "environment.h"
+#include "factuanti/machine_inventory.h"
 #include "factuanti/node_registration.h"
 #include "factuanti/ore_registration.h"
 #include "factuanti/persistence.h"
@@ -154,6 +155,45 @@ std::vector<v3s16> FactoryBridge::drainMinerPositions()
 	return positions;
 }
 
+std::vector<TransferIntentPayloadPod> FactoryBridge::drainTransferIntents()
+{
+	// F04 step 11: move the collected typed transfer intents out (the Server
+	// runs them through the durable batch as OP_KIND_TRANSFER ops; the batch
+	// owns the native validation + the approved move + the ACTUAL result).
+	std::vector<TransferIntentPayloadPod> intents;
+	intents.swap(m_pending_transfers);
+	return intents;
+}
+
+void applyNodeChangeDelta(Map &map, IGameDef *gamedef, v3s16 pos,
+		const std::string &name)
+{
+	const NodeDefManager *nodedef = gamedef->getNodeDefManager();
+	const content_t id = nodedef->getId(name);
+	if (id == CONTENT_IGNORE) {
+		warningstream << "Factuanti: NODE_CHANGE to unknown node '"
+				<< name << "'" << std::endl;
+		return;
+	}
+	map.setNode(pos, MapNode(id));
+	// Persistence + client sync. The event re-enters onMapEditEvent but is
+	// ignored there (m_applying_deltas == true), so the Factuanti hooks do
+	// not double-run.
+	if (MapBlock *block = map.getBlockNoCreateNoEx(getNodeBlockPos(pos)))
+		block->raiseModified(MOD_STATE_WRITE_NEEDED, MOD_REASON_SET_NODE);
+	// F04 step 10: delta-driven placement suppresses the map-event hooks,
+	// so the ONE generic container storage must run explicitly here — a
+	// NODE_CHANGE-placed chest gets the same real lists as a player-placed
+	// one. The helper is idempotent and Rust-gated (has_inventory only).
+	storeNodeContainerMetadata(map, pos, name,
+			gamedef->getItemDefManager());
+	MapEditEvent event;
+	event.type = MEET_ADDNODE;
+	event.setPositionModified(pos);
+	event.n = MapNode(id);
+	map.dispatchEvent(event);
+}
+
 void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 		ServerEnvironment *env)
 {
@@ -202,28 +242,18 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 		const char *name = delta.payload.node_change.new_node_name;
 		if (!name || !name[0])
 			break;
-		const NodeDefManager *nodedef = env->getGameDef()->getNodeDefManager();
-		const content_t id = nodedef->getId(name);
-		if (id == CONTENT_IGNORE) {
-			warningstream << "Factuanti: NODE_CHANGE to unknown node '"
-					<< name << "'" << std::endl;
-			break;
-		}
-		map.setNode(pos, MapNode(id));
-		// Persistance + sync client. L'événement repassera par
-		// onMapEditEvent mais sera ignoré (m_applying_deltas == true).
-		if (MapBlock *block = map.getBlockNoCreateNoEx(getNodeBlockPos(pos)))
-			block->raiseModified(MOD_STATE_WRITE_NEEDED, MOD_REASON_SET_NODE);
-		MapEditEvent event;
-		event.type = MEET_ADDNODE;
-		event.setPositionModified(pos);
-		event.n = MapNode(id);
-		map.dispatchEvent(event);
+		applyNodeChangeDelta(map, env->getGameDef(), pos, name);
 		break;
 	}
+	// F04 step 11: DTP_INVENTORY_PUT/TAKE are no longer emitted — every
+	// native-crossing item move rides a typed DTP_TRANSFER_INTENT hint into
+	// the drained batch (OP_KIND_TRANSFER). The delta-type values stay
+	// reserved for ABI stability; the C++ adapter applies NO item-move game
+	// rules (the old applyInventory path is deleted). Explicit no-op cases
+	// keep the switch exhaustive (-Wswitch).
 	case DTP_INVENTORY_PUT:
 	case DTP_INVENTORY_TAKE:
-		applyInventory(delta, env);
+	case DTP_MINER_EXTRACT_RESERVED:
 		break;
 	case DTP_BELT_VISUAL_UPDATE: {
 		// Phase 3 : représentation visuelle simple — le nombre d'items
@@ -268,67 +298,22 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 			m_pending_milestone_messages.emplace_back(p.message);
 		break;
 	}
+	case DTP_TRANSFER_INTENT: {
+		// F04 step 11: a typed transfer intent — hint-only. The Server drains
+		// these into runDrainedBatch as OP_KIND_TRANSFER ops; the batch owns
+		// the native validation (source/dest lists against their preimages),
+		// the approved move (field-scoped postimages) and the ACTUAL
+		// per-intent result. The C++ adapter NEVER applies an item move
+		// natively (the old applyInventory game rules are gone — no silent
+		// return, no "lost"/"mismatch" log). Capped: a stuck frontier
+		// re-emits its intent every tick while the item waits at source;
+		// dropping the oldest hint never loses an item (re-hinted next tick).
+		if (m_pending_transfers.size() >= MAX_PENDING_TRANSFERS)
+			m_pending_transfers.erase(m_pending_transfers.begin());
+		m_pending_transfers.push_back(delta.payload.transfer);
+		break;
 	}
-}
-
-void FactoryBridge::applyInventory(const SimDeltaPod &delta,
-		ServerEnvironment *env)
-{
-	const InventoryPayloadPod &payload = delta.payload.inventory;
-	const v3s16 pos(delta.pos.x, delta.pos.y, delta.pos.z);
-
-	ServerMap &map = env->getServerMap();
-	NodeMetadata *meta = map.getNodeMetadata(pos);
-	if (!meta)
-		return;
-
-	Inventory *inv = meta->getInventory();
-	if (!inv)
-		return;
-
-	const char *listname = payload.inventory_type == 0 ? "input" : "output";
-	InventoryList *list = inv->getList(listname);
-	if (!list || payload.slot >= list->getSize()) {
-		warningstream << "Factuanti: inventory delta: bad list/slot at ("
-				<< pos.X << "," << pos.Y << "," << pos.Z << ")" << std::endl;
-		return;
 	}
-
-	const std::string item_name = itemIdToName(payload.item_id);
-	if (item_name.empty()) {
-		warningstream << "Factuanti: inventory delta: unknown item id "
-				<< payload.item_id << std::endl;
-		return;
-	}
-
-	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
-
-	if (delta.delta_type == DTP_INVENTORY_PUT) {
-		const ItemStack item(item_name, payload.count, 0, itemdef);
-		const ItemStack leftover = list->addItem(payload.slot, item);
-		if (!leftover.empty()) {
-			warningstream << "Factuanti: inventory PUT partial: "
-					<< leftover.count << " " << item_name << " lost"
-					<< std::endl;
-		}
-	} else { // DTP_INVENTORY_TAKE
-		ItemStack &stack = list->getItem(payload.slot);
-		if (stack.name == item_name && stack.count >= payload.count) {
-			stack.count -= payload.count;
-			if (stack.count == 0)
-				list->deleteItem(payload.slot);
-		} else {
-			warningstream << "Factuanti: inventory TAKE: slot mismatch at ("
-					<< pos.X << "," << pos.Y << "," << pos.Z << ")"
-					<< std::endl;
-			return;
-		}
-	}
-
-	MapEditEvent event;
-	event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
-	event.setPositionModified(pos);
-	map.dispatchEvent(event);
 }
 
 // === Lifecycle des machines (hooks onMapEditEvent) =========================
@@ -506,13 +491,6 @@ void FactoryBridge::onLogisticsRemoved(v3s16 pos)
 	factory_remove_logistics(m_handle, pos.X, pos.Y, pos.Z);
 }
 
-uint32_t FactoryBridge::getMachineCount() const
-{
-	if (!m_handle)
-		return 0;
-	return factory_machine_count(m_handle);
-}
-
 uint32_t FactoryBridge::getBeltCount() const
 {
 	if (!m_handle)
@@ -564,22 +542,10 @@ bool FactoryBridge::setMachineRecipe(v3s16 pos, uint16_t recipe_id)
 	return factory_set_recipe(m_handle, pos.X, pos.Y, pos.Z, recipe_id);
 }
 
-bool FactoryBridge::machinePutInput(v3s16 pos, uint16_t item_id,
-		uint16_t count, uint8_t slot)
-{
-	if (!m_handle)
-		return false;
-	return factory_machine_put_input(m_handle, pos.X, pos.Y, pos.Z,
-			item_id, count, slot);
-}
-
-SimItemStackPod FactoryBridge::machineTakeOutput(v3s16 pos, uint16_t count)
-{
-	SimItemStackPod result = {0, 0};
-	if (!m_handle)
-		return result;
-	return factory_machine_take_output(m_handle, pos.X, pos.Y, pos.Z, count);
-}
+// F04 step 12: machinePutInput / machineTakeOutput are DELETED — the
+// per-machine inventory mutators were a direct mirror path outside the
+// drained batch. Machine inventory moves ride OP_KIND_TRANSFER and the
+// commit reconciles the mirrors.
 
 double FactoryBridge::benchmarkMachines(uint32_t count, uint32_t ticks)
 {
@@ -801,6 +767,25 @@ bool FactoryBridge::dispatchCommand(const std::string &command,
 	out = CommandResult();
 	return factory_dispatch_command(m_handle, command.c_str(), args.c_str(),
 			peer_id, &out, commandResponseTrampoline);
+}
+
+std::string FactoryBridge::commandRequiredPriv(const std::string &command) const
+{
+	// F02 step 4: the priv registry strings are short; a 64-byte buffer holds
+	// any priv name. The FFI NUL-terminates into the buffer and returns the
+	// true length (0 = no gate).
+	char buf[64];
+	buf[0] = '\0';
+	factory_command_required_priv(command.c_str(), buf, sizeof(buf));
+	return std::string(buf);
+}
+
+uint64_t FactoryBridge::nextSessionNonce()
+{
+	// F02 step 3: a monotonic, never-reused nonce. Uniqueness among live
+	// sessions is the requirement; the peer/kind/last-shown binding (not the
+	// nonce) is the security boundary against forgery.
+	return ++m_session_nonce_counter;
 }
 
 

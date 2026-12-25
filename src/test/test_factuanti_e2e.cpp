@@ -167,6 +167,18 @@ const ScenarioRow SCENARIO_MATRIX[] = {
 			"1", true}, // proven in the Rust suite; C++ handler proof pending
 	{"F04", "CAS mismatch after prepared -> read-only recovery", "1",
 			true}, // executed: the CAS row below drives the real FFI
+	{"F04", "generic container storage: chest 8+8 lists (Rust gate + "
+			"storage helper, delta path included)", "1",
+			true}, // executed: the chest/delta rows in test_factuanti.cpp
+	{"F04", "transfer batch: belt→chest native conservation + actual moved",
+			"1", true}, // executed: the FFI transfer_batch_* rows (real
+	                   // prepare/apply/commit + reporter)
+	{"F04", "transfer batch: full-chest backpressure, partial capacity, "
+			"id rules (4/6), metadata skip, unknown item", "1",
+			true}, // executed: the FFI transfer_batch_* rows
+	{"F04", "transfer hints: DTP_TRANSFER_INTENT collected, no C++ item-move "
+			"rules remain (applyInventory deleted)", "1",
+			true}, // executed: the delta/applyDelta source checks below
 	// F05 — boiler dual registration / fueled generator.
 	{"F05", "boiler registers exactly one machine + one fluid node", "1",
 			true}, // executed: the dual-role registration row below
@@ -239,7 +251,14 @@ TEST_CASE("Factuanti: F09 Tier-1 — F08 fresh world + batch round trip "
 	const int16_t X = 5, Y = 70, Z = -9;
 	CHECK(factory_add_machine(handle, X, Y, Z, MTP_FURNACE));
 	CHECK(factory_set_recipe(handle, X, Y, Z, 0));
-	CHECK(factory_machine_put_input(handle, X, Y, Z, 10, 1, 0));
+	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
+	// par la sync native→miroir.
+	{
+		SimItemStackPod in_buf[1] = {{10, 1}};
+		SimItemStackPod out_buf[1] = {{0, 0}};
+		CHECK(factory_sync_machine_inventories(handle, X, Y, Z, in_buf, 1,
+				out_buf, 0));
+	}
 
 	FactoryBatchOpPod op;
 	std::memset(&op, 0, sizeof(op));
@@ -354,7 +373,14 @@ TEST_CASE("Factuanti: F09 Tier-1 — F04 CAS mismatch after prepared → "
 	const v3s16 pos(7, 70, -11);
 	CHECK(factory_add_machine(handle, pos.X, pos.Y, pos.Z, MTP_FURNACE));
 	CHECK(factory_set_recipe(handle, pos.X, pos.Y, pos.Z, 0));
-	CHECK(factory_machine_put_input(handle, pos.X, pos.Y, pos.Z, 10, 1, 0));
+	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
+	// par la sync native→miroir.
+	{
+		SimItemStackPod in_buf[1] = {{10, 1}};
+		SimItemStackPod out_buf[1] = {{0, 0}};
+		CHECK(factory_sync_machine_inventories(handle, pos.X, pos.Y, pos.Z,
+				in_buf, 1, out_buf, 0));
+	}
 	E2ESyntheticStore store;
 	store.setup(pos);
 
@@ -441,7 +467,14 @@ TEST_CASE("Factuanti: F09 Tier-1 — F08 crash after prepared → recovery plans
 	const v3s16 pos(9, 70, -13);
 	CHECK(factory_add_machine(handle, pos.X, pos.Y, pos.Z, MTP_FURNACE));
 	CHECK(factory_set_recipe(handle, pos.X, pos.Y, pos.Z, 0));
-	CHECK(factory_machine_put_input(handle, pos.X, pos.Y, pos.Z, 10, 1, 0));
+	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
+	// par la sync native→miroir.
+	{
+		SimItemStackPod in_buf[1] = {{10, 1}};
+		SimItemStackPod out_buf[1] = {{0, 0}};
+		CHECK(factory_sync_machine_inventories(handle, pos.X, pos.Y, pos.Z,
+				in_buf, 1, out_buf, 0));
+	}
 	E2ESyntheticStore store;
 	store.setup(pos);
 

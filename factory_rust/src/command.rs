@@ -65,14 +65,9 @@ const COMMAND_HANDLERS: &[CommandSpec] = &[CommandSpec {
 }];
 
 /// The privilege a command requires, or None for every-player / unknown
-/// commands. The C++ transport calls `Server::checkPriv()` with this before
-/// dispatching (F02 step 4); a None means no privilege gate.
-///
-/// STAGED: the only registered command (`factuanti_tech`) is every-player, so
-/// no FFI query exists yet. A priv-gated command (e.g. F17's give/teleport)
-/// will expose this through a `factory_command_required_priv` FFI with a real
-/// consumer at that point.
-#[allow(dead_code)] // F02: staged for the priv-gated command transport.
+/// commands. The C++ transport queries it through `factory_command_required_priv`
+/// and calls `Server::checkPriv()` with it before dispatching (F02 step 4); a
+/// None means no privilege gate.
 pub fn command_required_priv(command: &str) -> Option<&'static str> {
     COMMAND_HANDLERS
         .iter()
@@ -190,5 +185,15 @@ mod tests {
         assert_eq!(command_required_priv("factuanti_tech"), None);
         // An unregistered command has no declared privilege either.
         assert_eq!(command_required_priv("factuanti_unknown"), None);
+        // F02 step 4: the priv query is the ownership matrix the C++ transport
+        // enforces before dispatch. The registry declares exactly the feature
+        // commands (the transport is never edited per feature): factuanti_tech
+        // is the read-only F10 progression view — every player, no gate. A
+        // priv-gated command (F17/F23/F24/F25, later waves) declares its
+        // privilege here and the transport rejects a lacking peer before any
+        // mutation.
+        assert_eq!(COMMAND_HANDLERS.len(), 1, "one feature command registered");
+        assert_eq!(COMMAND_HANDLERS[0].name, "factuanti_tech");
+        assert_eq!(COMMAND_HANDLERS[0].required_priv, None);
     }
 }

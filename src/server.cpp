@@ -888,9 +888,21 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 					m_factory_bridge->drainCyclePositions();
 			const std::vector<v3s16> miner_positions =
 					m_factory_bridge->drainMinerPositions();
-			if (!cycle_positions.empty() || !miner_positions.empty()) {
+			// F04 step 11: the typed transfer intents of this poll — drained
+			// into the batch as OP_KIND_TRANSFER ops (the batch owns the
+			// native validation, the approved move and the ACTUAL result).
+			// At most 256 intents per batch (roadmap §6.4); the remainder
+			// stays pending and the items re-hint on the next tick (nothing
+			// is lost: the item waits at source until the batch approves).
+			const std::vector<TransferIntentPayloadPod> transfer_intents =
+					m_factory_bridge->drainTransferIntents();
+			const size_t transfer_drain =
+					std::min(transfer_intents.size(), (size_t)256);
+			if (!cycle_positions.empty() || !miner_positions.empty()
+					|| transfer_drain > 0) {
 				std::vector<FactoryBatchOpPod> hints;
-				hints.reserve(cycle_positions.size() + miner_positions.size());
+				hints.reserve(cycle_positions.size() + miner_positions.size()
+						+ transfer_drain);
 				for (const v3s16 &p : cycle_positions) {
 					FactoryBatchOpPod op{};
 					op.kind = 1; // OP_KIND_CYCLE_COMPLETE
@@ -910,6 +922,29 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 					op.x = p.X;
 					op.y = p.Y;
 					op.z = p.Z;
+					hints.push_back(op);
+				}
+				// F04 step 11: transfer intents — the SOURCE endpoint is
+				// x/y/z, the destination to_x/to_y/to_z; UINT64_MAX intent id
+				// = the batch allocates the monotonic id from the session
+				// allocation high-water.
+				for (size_t i = 0; i < transfer_drain; ++i) {
+					const TransferIntentPayloadPod &t = transfer_intents[i];
+					FactoryBatchOpPod op{};
+					op.kind = 4; // OP_KIND_TRANSFER
+					op.x = t.from_x;
+					op.y = t.from_y;
+					op.z = t.from_z;
+					op.from_slot = t.from_slot;
+					op.to_slot = t.to_slot;
+					op.item_id = t.item_id;
+					op.count = t.count;
+					op.from_list = t.from_list;
+					op.to_list = t.to_list;
+					op.to_x = t.to_x;
+					op.to_y = t.to_y;
+					op.to_z = t.to_z;
+					op.intent_id = t.intent_id;
 					hints.push_back(op);
 				}
 				m_persistence->runDrainedBatch(hints);
@@ -1640,8 +1675,6 @@ void Server::onMapEditEvent(const MapEditEvent &event)
 
 			if (is_machine) {
 				m_factory_bridge->onMachinePlaced(event.p, reginfo.machine_type);
-				factuanti::createMachineMetadata(m_env->getMap(),
-						event.p, features.name, m_itemdef);
 				// Phase 6b: a miner placed over a deposit targets it.
 				if (reginfo.machine_type == MTP_MINER)
 					m_factory_bridge->updateMinerTarget(m_env, event.p);
@@ -1651,8 +1684,6 @@ void Server::onMapEditEvent(const MapEditEvent &event)
 				const uint8_t direction = event.n.getParam2() & 0x07;
 				m_factory_bridge->onBeltPlaced(event.p, direction,
 						reginfo.belt_speed);
-				factuanti::createMachineMetadata(m_env->getMap(),
-						event.p, features.name, m_itemdef);
 			}
 			// Standalone power node (not a machine — coal generators couple
 			// through Rust add_machine). Type + production/capacity from Rust.
@@ -1665,17 +1696,22 @@ void Server::onMapEditEvent(const MapEditEvent &event)
 			if (reginfo.fluid_type != 255) {
 				m_factory_bridge->onFluidNodePlaced(event.p,
 						reginfo.fluid_type);
-				factuanti::createMachineMetadata(m_env->getMap(),
-						event.p, features.name, m_itemdef);
 			}
 			// Logistics node: type from Rust; direction in param2 (front face).
 			if (reginfo.logistics_type != 255) {
 				const uint8_t param2 = event.n.getParam2() & 0x07;
 				m_factory_bridge->onLogisticsPlaced(event.p,
 						reginfo.logistics_type, param2);
-				factuanti::createMachineMetadata(m_env->getMap(),
-						event.p, features.name, m_itemdef);
 			}
+			// F04 step 10: ONE generic container-storage point for every
+			// placed Factuanti node — the Rust registry `has_inventory`
+			// signal is the dispatch authority, independent of engine
+			// groups. This is the chest fix: factuanti:chest carries no
+			// factory group but owns real 8+8 input/output lists. The
+			// superseded per-group createMachineMetadata calls are gone;
+			// the helper is idempotent.
+			factuanti::storeNodeContainerMetadata(m_env->getMap(),
+					event.p, features.name, m_itemdef);
 			// Phase 6b: an ore node placed under a miner re-targets it
 			// (the deposit below changed — re-read its purity/amount).
 			if (factuanti::isOreNodeName(features.name)) {
@@ -3732,6 +3768,19 @@ std::wstring Server::handleChat(const std::string &name,
 		if (!m_factory_bridge || !m_factory_bridge->isInitialized())
 			return L"-!- /factuanti_tech: the factory core is unavailable.";
 
+		// F02 step 4: enforce the command's declared privilege BEFORE any
+		// dispatch, so a priv-gated command rejects a lacking peer before it
+		// can mutate anything. factuanti_tech is every-player (no gate), but
+		// the transport queries the gate generically — future feature
+		// commands (F17/F23/F24/F25) are enforced without editing this path.
+		const std::string required_priv =
+				m_factory_bridge->commandRequiredPriv("factuanti_tech");
+		if (!required_priv.empty() && !checkPriv(name, required_priv)) {
+			actionstream << name << " lacked privilege '" << required_priv
+					<< "' for /factuanti_tech" << std::endl;
+			return L"-!- /factuanti_tech: you lack the required privilege.";
+		}
+
 		// The view is global read-only state; any trailing arguments are
 		// passed through and ignored by the handler.
 		std::string args =
@@ -3742,7 +3791,12 @@ std::wstring Server::handleChat(const std::string &name,
 			return L"-!- /factuanti_tech: command dispatch failed.";
 		}
 		if (!result.formspec.empty())
-			showFormspec(name.c_str(), result.formspec, result.formname);
+			// F02 step 1/3: every emitted Factuanti form carries the fixed
+			// v1 tag (the tech view stays a command form, but it is a sent
+			// form — stamped here).
+			showFormspec(name.c_str(),
+					factuanti::stampFormspecVersion(result.formspec),
+					result.formname);
 		if (!result.chat.empty())
 			return utf8_to_wide(result.chat);
 		return L""; // the read-only formspec is the whole response

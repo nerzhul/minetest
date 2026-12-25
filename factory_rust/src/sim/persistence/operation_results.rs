@@ -37,6 +37,20 @@ pub const OP_KIND_MANUAL_DIG: u32 = 2;
 /// record carries the drill's output poststate plus the deposit `ore_remaining`
 /// metadata write (and the deposit block preimage hash for CAS).
 pub const OP_KIND_MINER_EXTRACT: u32 = 3;
+/// F04 step 11 (roadmap §6.4): a typed transfer intent. The prepared record
+/// carries the ACTUAL per-intent outcome (status + moved) — the native
+/// source/destination lists are validated against their preimages and the
+/// approved move is applied field-scoped inside the batch.
+pub const OP_KIND_TRANSFER: u32 = 4;
+/// F02 step 6 (guide 11a F02 §5): an accepted formspec/config submit. The
+/// op carries the serialized fields (`fields`/`fields_len` on the op POD) and
+/// the node position; Rust strictly parses the KNOWN fields (recipe
+/// `CHG:`/`DCL:`, logistics sorter/splitter config) and returns either the
+/// complete poststate (the machine recipe / logistics config record) or a
+/// refusal. A refused submit produces NO journal record and NO generation
+/// bump (the batch refuses — native state, Rust state and generation stay
+/// equal).
+pub const OP_KIND_FORMSPEC_SUBMIT: u32 = 5;
 
 /// Result statuses (§4.6/§6.1): the applied outcome or an expected
 /// refusal/held outcome. These are computed poststate results, never native
@@ -47,6 +61,33 @@ pub const OP_STATUS_REFUSED_OUTPUT_FULL: u32 = 2;
 pub const OP_STATUS_REFUSED_NO_FLUID: u32 = 3;
 pub const OP_STATUS_INVALID: u32 = 4;
 pub const OP_STATUS_STALE_GENERATION: u32 = 5;
+
+/// F04 step 11 transfer result statuses (roadmap §6.4) — interpreted for
+/// `OP_KIND_TRANSFER` records/results; the numeric space overlaps the
+/// `OP_STATUS_*` discriminants above but the meaning is kind-specific:
+/// every issued intent repeats its `intent_id` and carries a status plus the
+/// ACTUAL `moved` count (the remainder stays at the source).
+pub const TRANSFER_STATUS_APPLIED: u32 = 0;
+/// The native source no longer holds the hinted stack (native wins; the
+/// entire remainder stays at source, nothing moves).
+pub const TRANSFER_STATUS_SOURCE_CHANGED: u32 = 1;
+/// The destination absorbed part or none of the stack (limited/full): the
+/// ACTUAL `moved` is reported and the remainder stays at source — full
+/// backpressure, never truncation, never a silent return.
+pub const TRANSFER_STATUS_DEST_LIMITED: u32 = 2;
+/// The destination metadata/list is missing (skip, explicit — never a
+/// silent drop).
+pub const TRANSFER_STATUS_METADATA_SKIP: u32 = 3;
+/// Invalid intent: unknown item, bad/out-of-range slot, zero count, or an
+/// explicit id at/above the session allocation high-water.
+pub const TRANSFER_STATUS_INVALID: u32 = 4;
+/// Stale generation: the hint predates a native mutation generation bump
+/// (defensive — the upstream delta purge makes this unreachable for
+/// worker-collected hints).
+pub const TRANSFER_STATUS_STALE_GENERATION: u32 = 5;
+/// Duplicate/replay: an explicit id below the completed high-water or
+/// repeated within the batch.
+pub const TRANSFER_STATUS_DUPLICATE: u32 = 6;
 
 /// One operation's expected result inside a prepared record (§4.6).
 #[derive(Debug, Clone, PartialEq, Eq)]

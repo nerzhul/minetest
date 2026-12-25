@@ -33,6 +33,34 @@ std::string buildFormspecFormname(v3s16 pos);
 /// Parse un formname "factuanti <x> <y> <z>" → true si valide.
 bool parseFormspecFormname(const std::string &formname, v3s16 *pos);
 
+// === F02 step 3: read-only session forms ====================================
+// The session namespace "factuanti session <kind> <nonce>" is disjoint from the
+// node namespace "factuanti <x> <y> <z>": neither parser accepts the other.
+
+/// The form name of a read-only session view: "factuanti session <kind> <nonce>".
+std::string buildSessionFormname(const std::string &kind, uint64_t nonce);
+
+/// Parse a session form name → the kind + nonce, or false when the name is not
+/// a session form (a node name never parses here, and vice versa).
+bool parseSessionFormname(const std::string &formname,
+		std::string *kind, uint64_t *nonce);
+
+/// Register/refresh a live read-only session (the nonce is stable across
+/// refreshes; the record binds the peer, the kind and the last-shown name).
+void trackSessionForm(FactoryBridge *bridge, uint16_t peer_id,
+		const std::string &kind, uint64_t nonce, const std::string &last_shown);
+
+/// Prune a session (a valid `quit`, or a disconnect).
+void untrackSessionForm(FactoryBridge *bridge, uint16_t peer_id, uint64_t nonce);
+
+/// Validate a session submit: the session must be live AND bound to the
+/// submitting peer, the parsed kind and the last-shown name. Returns false for
+/// a forged nonce, a wrong kind, another peer's session or a stale name (the
+/// caller does nothing). A valid session is READ-ONLY — the caller rejects
+/// every mutating field and honours only a valid `quit` (which untracks).
+bool validateSessionSubmit(FactoryBridge *bridge, uint16_t peer_id,
+		const std::string &formname, const std::string &kind, uint64_t nonce);
+
 /// Génère le formspec du node en `pos` (string vide = pas de formspec).
 /// Lit le nom du node depuis la map, interroge la FFI Rust.
 std::string getFormspecForNode(FactoryBridge *bridge,
@@ -45,10 +73,13 @@ std::string getFormspecForNode(FactoryBridge *bridge,
 bool syncMachineInventories(FactoryBridge *bridge,
 		ServerEnvironment *env, v3s16 pos);
 
-/// Traite une soumission de formspec factory validée (formname déjà
-/// vérifié anti-abuse par le moteur) : sync inventoires + application
-/// des champs (sélection de recette).
-bool handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
+/// F02 step 6: sync the machine inventories (native → mirror) and serialize
+/// the submitted fields into "key=value\n" lines. The Server routes the
+/// accepted submit through the canonical drained batch
+/// (OP_KIND_FORMSPEC_SUBMIT); this function no longer applies the fields
+/// directly (the legacy submit FFI is gone from this path). Returns the
+/// serialized fields (empty when the submit cannot be serialized).
+std::string handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
 		v3s16 pos, const StringMap &fields);
 
 /// Suivi des formspecs ouverts (pour le rafraîchissement).

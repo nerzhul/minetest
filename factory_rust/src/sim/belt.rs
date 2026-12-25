@@ -3,16 +3,16 @@
 // Items on belts are Rust data (no Luanti entities): 10 000 belts = structs,
 // not 10 000 active objects.
 //
-// DEVIATIONS FROM THE PLAN (improvements):
-// - Backpressure: an item whose target belt is full is PUT BACK on the
-//   source belt (the plan lost it silently).
-// - Machine->neighbours ejection: the plan only implemented belt->X; the
-//   miner->belt->furnace->belt->chest chain requires machines to eject
-//   their output to neighbouring belts/nodes.
-// - Belt->machine transfers actually insert into the machine's Rust state
-//   (source of truth) + a sync delta for the C++ view.
+// F04 step 11 transfer model: an arrived item STAYS on the belt until its
+// transfer is approved — Rust-only targets (belt/logistics) remove it on a
+// successful insertion, and native-crossing targets (machine/chest/unknown)
+// emit a typed `TransferIntent` hint that the drained batch validates against
+// the native lists and applies atomically (native postimages + belt Rust
+// delta + machine-mirror reconciliation). A rejected native transfer leaves
+// the ENTIRE leftover at source: no silent loss, no phantom items, no
+// removal/rollback window.
 
-use super::delta::{BeltItem, DeltaPayload, DeltaType, InventoryPayload, SimDelta};
+use super::delta::{BeltItem, SimDelta};
 use super::logistics::LogisticsNode;
 use super::machine::{stack_limit, ItemStack, Machine};
 use super::{BeltDirection, BlockPos};
@@ -135,7 +135,13 @@ impl Belt {
     ///
     /// Returns:
     /// - the visual deltas to produce
-    /// - the items that reached the belt end (to transfer)
+    /// - the items that reached the belt end (to transfer). F04 step 11:
+    ///   arrived items STAY on the belt (progress 255) until a transfer is
+    ///   approved — the Rust-only resolution removes them on a successful
+    ///   belt/logistics insertion, and the drained batch removes them through
+    ///   the batch Rust delta on a native transfer approval. A rejected
+    ///   native transfer therefore leaves the ENTIRE leftover at source
+    ///   (backpressure) with no removal/rollback window in between.
     pub fn tick(&mut self) -> (Vec<SimDelta>, Vec<BeltItem>) {
         let mut deltas = Vec::new();
         let mut arrived = Vec::new();
@@ -145,14 +151,11 @@ impl Belt {
             item.progress = item.progress.saturating_add(self.speed);
         }
 
-        // Items that reached 255 have arrived: remove them from the belt
-        // and return them for transfer.
-        let mut i = 0;
-        while i < self.items.len() {
-            if self.items[i].progress == BELT_MAX_PROGRESS {
-                arrived.push(self.items.remove(i));
-            } else {
-                i += 1;
+        // Items that reached 255 have arrived: collect them WITHOUT removing
+        // (the resolver / drained batch owns the removal — see above).
+        for item in &self.items {
+            if item.progress == BELT_MAX_PROGRESS {
+                arrived.push(*item);
             }
         }
 
@@ -171,6 +174,42 @@ impl Belt {
         }
 
         (deltas, arrived)
+    }
+
+    /// Non-mutating capacity probe (F04 step 11): would `try_insert` accept
+    /// this item right now? The ejection resolver uses it to PICK a target
+    /// without mutating the belt — the drained batch revalidates natively and
+    /// owns the actual insertion.
+    pub fn can_insert(&self, item: &BeltItem) -> bool {
+        if self.items.len() >= self.capacity as usize {
+            return false;
+        }
+        // Avoid collisions: the last item (least advanced) must have
+        // already travelled at least `speed`.
+        if let Some(last) = self.items.last() {
+            if last.progress < self.speed {
+                return false;
+            }
+        }
+        let _ = item;
+        true
+    }
+
+    /// Removes the first item matching (item_id, count) — the resolver's
+    /// removal of an arrived item approved for a Rust-only transfer.
+    /// Returns false when no matching item is on the belt (the caller then
+    /// does NOT insert into the target: never duplicate).
+    pub fn remove_item(&mut self, item_id: u16, count: u16) -> bool {
+        if let Some(idx) = self
+            .items
+            .iter()
+            .position(|i| i.item_id == item_id && i.count == count)
+        {
+            self.items.remove(idx);
+            true
+        } else {
+            false
+        }
     }
 
     /// Tries to insert an item at the start of the belt.
@@ -202,7 +241,11 @@ impl Belt {
 /// Insertion into a machine's input inventory (merge semantics).
 /// Returns the slot used, or None if no room.
 ///
-/// `pub`: used by the logistics transfer resolution (phase 5b).
+/// F04 step 11: the worker no longer mutates machine mirrors for transfers
+/// (the drained batch owns the native move + mirror reconciliation), so this
+/// insertion rule is consumed by the F12 inserter path and locked by its
+/// direct test until then — transitional allow, removed once wired.
+#[allow(dead_code)]
 pub fn insert_into_machine_input(machine: &mut Machine, item_id: u16, count: u16) -> Option<u8> {
     // Empty slot first
     for (idx, slot) in machine.input.iter().enumerate() {
@@ -227,19 +270,6 @@ pub fn insert_into_machine_input(machine: &mut Machine, item_id: u16, count: u16
     None
 }
 
-/// Removes `count` from the item in machine output slot `slot`.
-fn remove_from_machine_output(machine: &mut Machine, slot: usize, count: u16) -> bool {
-    let stack = &mut machine.output[slot];
-    if stack.count < count {
-        return false;
-    }
-    stack.count -= count;
-    if stack.count == 0 {
-        *stack = ItemStack::EMPTY;
-    }
-    true
-}
-
 // Ejection of machine outputs to neighbours
 
 /// Fixed neighbour order for ejection.
@@ -252,11 +282,40 @@ const EJECT_OFFSETS: [[i16; 3]; 6] = [
     [0, -1, 0],
 ];
 
+/// F04 step 11: non-mutating capacity probe for a machine input — would
+/// `insert_into_machine_input` accept this stack right now (empty slot, or a
+/// same-item merge within the registry stack limit)? The ejection resolver
+/// uses it to PICK a target hint; the drained batch revalidates against the
+/// native input list and owns the actual insertion.
+pub fn machine_input_can_accept(machine: &Machine, item_id: u16, count: u16) -> bool {
+    for slot in machine.input.iter() {
+        if slot.is_empty() {
+            return true;
+        }
+    }
+    for slot in machine.input.iter() {
+        if slot.item_id == item_id {
+            let total = slot.count as u32 + count as u32;
+            if total <= stack_limit(item_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Ejects machine outputs to neighbouring belts/machines (1 item per
 /// machine per tick — backpressure if no target).
 ///
-/// The InventoryTake/InventoryPut deltas synchronise the C++ view (the
-/// machine node's metadata).
+/// F04 step 11: ejection is HINT-ONLY for the native side — the machine
+/// output list, the target belt and the target machine input are NOT mutated
+/// here. The worker emits a typed `TransferIntent` delta (collected as an
+/// `OP_KIND_TRANSFER` drained-batch hint); the batch validates the native
+/// source/destination lists, applies the approved move (native postimages +
+/// belt insertion through the batch Rust delta) and reconciles the machine
+/// mirrors from the actual native readback. A rejected ejection therefore
+/// leaves the item in the machine output with the ENTIRE leftover at source
+/// — never a phantom belt item, never a silent return.
 pub fn eject_machine_outputs(
     machines: &mut HashMap<BlockPos, Machine>,
     belts: &mut HashMap<BlockPos, Belt>,
@@ -281,51 +340,56 @@ pub fn eject_machine_outputs(
                 z: source_pos.z.wrapping_add(off[2]),
             };
 
-            // Belt target?
+            // Belt target? Probe capacity WITHOUT mutating — the approved
+            // transfer inserts the item through the batch Rust delta.
             if belts.contains_key(&target) {
-                let inserted = {
-                    let belt = belts.get_mut(&target).unwrap();
-                    belt.try_insert(BeltItem {
+                let item = BeltItem {
+                    item_id,
+                    count,
+                    progress: 0,
+                };
+                let can = belts
+                    .get(&target)
+                    .is_some_and(|belt| belt.can_insert(&item));
+                if can {
+                    // Native source: the machine's output list slot. The
+                    // batch decrements it and inserts into the belt.
+                    deltas.push(SimDelta::transfer_intent(
+                        source_pos,
+                        target,
                         item_id,
                         count,
-                        progress: 0,
-                    })
-                };
-                if inserted {
-                    if let Some(machine) = machines.get_mut(&source_pos) {
-                        if remove_from_machine_output(machine, out_idx, count) {
-                            // C++ view: remove from the node "output" list
-                            deltas.push(SimDelta::inventory_take(
-                                source_pos,
-                                item_id,
-                                count,
-                                1,
-                                out_idx as u8,
-                            ));
-                        }
-                    }
+                        1, // from: machine "output" list
+                        0, // to: belt (Rust-only endpoint — lists ignored)
+                        out_idx as i16,
+                        -1, // first fitting belt position
+                    ));
                 }
                 // Belt full: try the next neighbour.
                 continue;
             }
 
-            // Machine target?
+            // Machine target? Probe the input mirror WITHOUT mutating — the
+            // batch validates the native input list and owns the insertion.
             if machines.contains_key(&target) {
-                let slot = {
-                    let target_machine = machines.get_mut(&target).unwrap();
-                    insert_into_machine_input(target_machine, item_id, count)
-                };
-                if let Some(slot) = slot {
-                    if let Some(machine) = machines.get_mut(&source_pos) {
-                        if remove_from_machine_output(machine, out_idx, count) {
-                            // C++ view: add to the target node "input" list
-                            deltas.push(SimDelta::inventory_put(target, item_id, count, 0, slot));
-                        }
-                    }
+                let can = machines
+                    .get(&target)
+                    .is_some_and(|m| machine_input_can_accept(m, item_id, count));
+                if can {
+                    deltas.push(SimDelta::transfer_intent(
+                        source_pos,
+                        target,
+                        item_id,
+                        count,
+                        1, // from: machine "output" list
+                        0, // to: machine "input" list (first fitting slot)
+                        out_idx as i16,
+                        -1,
+                    ));
                     break;
                 }
             }
-            // Non-existent or full target: next neighbour.
+            // Non-existent, full or unknown target: next neighbour.
         }
         // No target: the item stays in the output (backpressure — retried
         // at the next tick).
@@ -376,6 +440,14 @@ pub fn tick_belts(
 
 /// Tries to transfer an item to a target node. The target can be: another
 /// belt, a logistics node, a machine, a chest (or other).
+///
+/// F04 step 11: the arrived item STAYS on the source belt (see `Belt::tick`)
+/// until the transfer is approved. Rust-only targets (belt/logistics) remove
+/// it from the source on a successful insertion; native-crossing targets
+/// (machine/chest/unknown) emit a typed `TransferIntent` hint — the drained
+/// batch validates the native destination, removes the item from the source
+/// belt through the batch Rust delta on approval, and leaves the ENTIRE
+/// leftover on the belt on rejection (backpressure, never a silent loss).
 fn resolve_transfer(
     belts: &mut HashMap<BlockPos, Belt>,
     machines: &mut HashMap<BlockPos, Machine>,
@@ -385,77 +457,73 @@ fn resolve_transfer(
     target_pos: BlockPos,
     deltas: &mut Vec<SimDelta>,
 ) {
-    // Case 1: target is a belt -> try_insert
+    // Case 1: target is a belt -> probe capacity, then remove-from-source +
+    // insert (Rust-only transfer; the item never leaves the belt before the
+    // insertion is approved).
     if belts.contains_key(&target_pos) {
-        let inserted = {
-            let target_belt = belts.get_mut(&target_pos).unwrap();
-            target_belt.try_insert(item)
-        };
-        if inserted {
-            return; // transferred successfully
+        let can = belts.get(&target_pos).is_some_and(|b| b.can_insert(&item));
+        if can {
+            if let Some(source_belt) = belts.get_mut(&source_pos) {
+                if source_belt.remove_item(item.item_id, item.count) {
+                    if let Some(target_belt) = belts.get_mut(&target_pos) {
+                        target_belt.try_insert(item);
+                    }
+                }
+            }
+            return;
         }
-        // Target belt full: backpressure — put the item back on the source
-        // belt (the plan lost it silently). The source belt just lost the
-        // item on arrival: there is room.
-        if let Some(source_belt) = belts.get_mut(&source_pos) {
-            let _ = source_belt.try_insert(item);
-        }
+        // Target belt full: backpressure — the item stays on the source belt
+        // (it never left), retried at the next tick.
         return;
     }
 
-    // Case 1b (phase 5b): target is a logistics node -> try_input. Buffer
-    // full: backpressure to the source belt (upstream chain).
+    // Case 1b (phase 5b): target is a logistics node -> try_input; on success
+    // remove from the source belt. Buffer full: backpressure — the item stays
+    // on the source belt (upstream chain).
     if logistics.contains_key(&target_pos) {
         let inserted = {
             let target_node = logistics.get_mut(&target_pos).unwrap();
             target_node.try_input(item)
         };
         if inserted {
+            if let Some(source_belt) = belts.get_mut(&source_pos) {
+                source_belt.remove_item(item.item_id, item.count);
+            }
             return;
-        }
-        if let Some(source_belt) = belts.get_mut(&source_pos) {
-            let _ = source_belt.try_insert(item);
         }
         return;
     }
 
-    // Case 2: target is a machine -> real insertion into the Rust state
-    // (source of truth) + sync delta for the C++ view.
+    // Case 2: target is a machine -> typed transfer intent (native input
+    // list). The item stays on the source belt until the batch approves; the
+    // batch removes it through the belt Rust delta and writes the native
+    // input list.
     if machines.contains_key(&target_pos) {
-        let slot = {
-            let target_machine = machines.get_mut(&target_pos).unwrap();
-            insert_into_machine_input(target_machine, item.item_id, item.count)
-        };
-        if let Some(slot) = slot {
-            deltas.push(SimDelta::inventory_put(
-                target_pos,
-                item.item_id,
-                item.count,
-                0,
-                slot,
-            ));
-            return;
-        }
-        // Machine full: backpressure to the source belt.
-        if let Some(source_belt) = belts.get_mut(&source_pos) {
-            let _ = source_belt.try_insert(item);
-        }
+        deltas.push(SimDelta::transfer_intent(
+            source_pos,
+            target_pos,
+            item.item_id,
+            item.count,
+            0, // from: belt (Rust-only endpoint — lists ignored)
+            0, // to: machine "input" list (first fitting slot)
+            -1,
+            -1,
+        ));
         return;
     }
 
     // Case 3: target is a chest (or other node with an inventory, outside
-    // the simulation) -> generic InventoryPut delta; the C++ checks whether
-    // the node has an inventory and where the item lands.
-    deltas.push(SimDelta {
-        delta_type: DeltaType::InventoryPut,
-        pos: target_pos,
-        payload: DeltaPayload {
-            inventory: InventoryPayload {
-                item_id: item.item_id,
-                count: item.count,
-                inventory_type: 1, // output (chest)
-                slot: 0,
-            },
-        },
-    });
+    // the simulation) -> typed transfer intent; the batch validates the
+    // native chest list, applies the approved move and reports the actual
+    // `moved` (a full chest leaves the ENTIRE leftover on the source belt).
+    deltas.push(SimDelta::transfer_intent(
+        source_pos,
+        target_pos,
+        item.item_id,
+        item.count,
+        0, // from: belt (Rust-only endpoint — lists ignored)
+        1, // to: chest "output" list (first fitting slot)
+        -1,
+        -1,
+    ));
 }

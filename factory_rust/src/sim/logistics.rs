@@ -16,7 +16,7 @@
 //   naturally by arrival (the plan's input round-robin makes no sense with
 //   a single buffer).
 
-use super::belt::{insert_into_machine_input, Belt};
+use super::belt::{machine_input_can_accept, Belt};
 use super::delta::{BeltItem, SimDelta};
 use super::machine::Machine;
 use super::{BeltDirection, BlockPos};
@@ -472,34 +472,57 @@ fn resolve_logistics_transfer(
             continue; // belt full -> next output
         }
 
-        // Target: machine -> real insertion + C++ view delta
+        // Target: machine -> typed transfer intent (F04 step 11): the item
+        // goes back to the node buffer (backpressure — it waits there until
+        // the drained batch approves the native move and removes it through
+        // the batch Rust delta). The batch validates the native input list
+        // and owns the insertion; never a direct mirror mutation.
         if machines.contains_key(&target) {
-            let slot = {
-                let target_machine = machines.get_mut(&target).unwrap();
-                insert_into_machine_input(target_machine, item.item_id, item.count)
-            };
-            if let Some(slot) = slot {
-                deltas.push(SimDelta::inventory_put(
+            let can = machines
+                .get(&target)
+                .is_some_and(|m| machine_input_can_accept(m, item.item_id, item.count));
+            if can {
+                // Re-insert into the buffer: the item waits there until the
+                // batch approval removes it. On the (rare) concurrent buffer
+                // saturation the intent is still emitted — the batch removal
+                // then finds nothing to remove (the item already left the
+                // buffer) and a rejection reports the typed outcome instead
+                // of a silent loss.
+                if let Some(node) = logistics.get_mut(&source_pos) {
+                    node.try_input(item);
+                }
+                deltas.push(SimDelta::transfer_intent(
+                    source_pos,
                     target,
                     item.item_id,
                     item.count,
-                    0,
-                    slot,
+                    0, // from: logistics buffer (Rust-only — lists ignored)
+                    0, // to: machine "input" list (first fitting slot)
+                    -1,
+                    -1,
                 ));
                 return;
             }
             continue; // machine full -> next output
         }
 
-        // Target: chest / other node with an inventory -> generic delta
-        // (sink — the C++ applies it to the node metadata).
-        deltas.push(SimDelta::inventory_put(
+        // Target: chest / other node with an inventory -> typed transfer
+        // intent (F04 step 11): same buffer-wait backpressure as the machine
+        // case; the batch validates the native chest list, applies the
+        // approved move and reports the actual `moved`.
+        deltas.push(SimDelta::transfer_intent(
+            source_pos,
             target,
             item.item_id,
             item.count,
-            1, // output (chest)
-            0,
+            0, // from: logistics buffer (Rust-only — lists ignored)
+            1, // to: chest "output" list (first fitting slot)
+            -1,
+            -1,
         ));
+        if let Some(node) = logistics.get_mut(&source_pos) {
+            node.try_input(item);
+        }
         return;
     }
 

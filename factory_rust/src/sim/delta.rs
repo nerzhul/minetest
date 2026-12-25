@@ -28,12 +28,69 @@ pub enum DeltaType {
     TurbinePowerOutput = 8,
     /// (Phase 6) Progression milestone reached — message to broadcast.
     MilestoneReached = 9,
+    /// RESERVED (roadmap §6.7): MinerExtractRequest. Never assigned to
+    /// another delta type — F07 drill extraction rides the drained-batch
+    /// hint channel instead.
+    #[doc(hidden)]
+    MinerExtractRequestReserved = 10,
+    /// (F04 step 11 / roadmap §6.7 reserved slot 11) A typed transfer intent:
+    /// the worker resolved a transfer whose native side (machine input/output
+    /// list or chest list) must be validated and applied inside the drained
+    /// batch. The delta is hint-only — the C++ adapter collects it as an
+    /// `OP_KIND_TRANSFER` batch op; it never applies the move natively.
+    TransferIntent = 11,
 }
 
 /// Delta payload. POD union.
 ///
 /// NOTE (C++ ABI): only the active field is read — the other union fields
 /// are unsafe reads on the C++ side (see factory_bridge.h).
+/// Sentinel for an unassigned transfer intent id: the worker collects hints
+/// OUTSIDE the locks and never allocates, so every worker-built intent carries
+/// this sentinel; the drained batch allocates the monotonic u64 id from the
+/// session allocation high-water under the Rust lock (roadmap §6.4). An
+/// explicit (non-sentinel) id is validated by the batch: at/above the
+/// allocation high-water → invalid (4); below the completed high-water or
+/// repeated in the batch → duplicate (6).
+pub const TRANSFER_INTENT_UNASSIGNED: u64 = u64::MAX;
+
+/// The typed transfer intent payload (F04 step 11 / roadmap §6.4). One logical
+/// move of `count` items of `item_id` from the source endpoint to the
+/// destination endpoint. `from_list`/`to_list` select the native list
+/// (0 = "input", 1 = "output"); slots use -1 = first fitting slot and >= 0 =
+/// exact slot (out-of-range is invalid). For Rust-only endpoints (belt items,
+/// logistics buffers) the list/slot fields are ignored — only the native side
+/// (machine input/output list, chest list) is validated and written by the
+/// batch; the Rust-only side is reconciled through the batch Rust delta.
+/// C++ mirror: `TransferIntentPayloadPod` (factory_bridge.h).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TransferIntentPayload {
+    /// Session allocation sentinel (`TRANSFER_INTENT_UNASSIGNED`) or an
+    /// explicit intent id.
+    pub intent_id: u64,
+    /// Source endpoint position (a machine owning the native source list, or
+    /// a belt/logistics node whose Rust state holds the item).
+    pub from_x: i16,
+    pub from_y: i16,
+    pub from_z: i16,
+    /// Destination endpoint position (a machine/chest owning the native
+    /// destination list, or a belt/logistics node).
+    pub to_x: i16,
+    pub to_y: i16,
+    pub to_z: i16,
+    pub item_id: u16,
+    pub count: u16,
+    /// 0 = "input", 1 = "output" (native list selector; ignored for Rust-only
+    /// endpoints).
+    pub from_list: u8,
+    pub to_list: u8,
+    /// -1 = first fitting slot, >= 0 = exact slot (out-of-range invalid).
+    pub from_slot: i16,
+    pub to_slot: i16,
+    pub _pad: u16,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union DeltaPayload {
@@ -46,6 +103,7 @@ pub union DeltaPayload {
     pub fluid_state: FluidStatePayload,
     pub turbine_power: TurbinePowerPayload,
     pub milestone: MilestonePayload,
+    pub transfer: TransferIntentPayload,
 }
 
 #[repr(C)]
@@ -337,6 +395,44 @@ impl SimDelta {
                 milestone: MilestonePayload {
                     milestone_id,
                     message,
+                },
+            },
+        }
+    }
+
+    /// F04 step 11: a typed transfer intent. `pos` carries the SOURCE endpoint
+    /// (the payload repeats both endpoints for the batch). The intent id is
+    /// the allocation sentinel — the drained batch allocates the real id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transfer_intent(
+        from: BlockPos,
+        to: BlockPos,
+        item_id: u16,
+        count: u16,
+        from_list: u8,
+        to_list: u8,
+        from_slot: i16,
+        to_slot: i16,
+    ) -> Self {
+        Self {
+            delta_type: DeltaType::TransferIntent,
+            pos: from,
+            payload: DeltaPayload {
+                transfer: TransferIntentPayload {
+                    intent_id: TRANSFER_INTENT_UNASSIGNED,
+                    from_x: from.x,
+                    from_y: from.y,
+                    from_z: from.z,
+                    to_x: to.x,
+                    to_y: to.y,
+                    to_z: to.z,
+                    item_id,
+                    count,
+                    from_list,
+                    to_list,
+                    from_slot,
+                    to_slot,
+                    _pad: 0,
                 },
             },
         }
