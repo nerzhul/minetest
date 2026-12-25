@@ -13,7 +13,8 @@
 use crate::content;
 use crate::sim::delta::SimDelta;
 use crate::sim::{
-    BlockPos, FactorySim, ItemStack, MachineType, MinerExtractPoststate, NativeDepositState,
+    BlockPos, FactorySim, ItemStack, MachineType, ManualDigPoststate, MinerExtractPoststate,
+    NativeDepositState,
 };
 use std::os::raw::c_char;
 use std::os::raw::c_void;
@@ -106,6 +107,11 @@ struct PendingBatch {
     /// extraction, never after a refusal or a read-only view (guide 11a F07
     /// step 8).
     discover_ores: Vec<u16>,
+    /// F07 manual dig: the deposits this batch exhausted (initialized zero
+    /// counter). `factory_batch_commit_locked` clears every miner targeting
+    /// each of them (`factory_clear_miners_targeting_locked`) once the commit
+    /// is durable — an exhausted deposit stops all attached drills.
+    exhausted_deposits: Vec<BlockPos>,
 }
 
 /// The recovery-resolved prepared batch awaiting `finish_prepared`.
@@ -2095,8 +2101,8 @@ use crate::sim::persistence::native_store::{
     PlayerList, PlayerStore, StoreImage, StoreImageList, STORE_VERSION,
 };
 use crate::sim::persistence::operation_results::{
-    OperationResult, OperationResults, OP_KIND_CYCLE_COMPLETE, OP_KIND_MINER_EXTRACT,
-    OP_STATUS_APPLIED, OP_STATUS_INVALID,
+    OperationResult, OperationResults, OP_KIND_CYCLE_COMPLETE, OP_KIND_MANUAL_DIG,
+    OP_KIND_MINER_EXTRACT, OP_STATUS_APPLIED, OP_STATUS_INVALID,
 };
 use crate::sim::persistence::recovery::{poststate_manifest, PreparedResolution, WorldOrigin};
 use crate::sim::persistence::rust_delta::{DeltaSection, RustDelta};
@@ -2105,9 +2111,10 @@ use crate::sim::persistence::snapshot_payload::{SectionData, SECTION_MACHINE_PRO
 use crate::sim::persistence::PersistenceError;
 use crate::types::{
     FactoryBatchOpPod, FactoryBatchPrepareOutPod, FactoryInvWritePod, FactoryInventoryVetoPod,
-    FactoryMetaWritePod, FactoryPersistenceStatusPod, FactoryRawListPod, FactoryRawMapBlockPod,
-    FactoryRawMetaPod, FactoryRawNodePod, FactoryRawPlayerPod, FactoryRawSlotPod,
-    FactoryRecoverOutPod, FactoryStoreApplierFn, FactoryStoreProviderFn, FactoryStoreRefPod,
+    FactoryMetaWritePod, FactoryPersistenceStatusPod, FactoryPlayerWritePod, FactoryRawListPod,
+    FactoryRawMapBlockPod, FactoryRawMetaPod, FactoryRawNodePod, FactoryRawPlayerPod,
+    FactoryRawSlotPod, FactoryRecoverOutPod, FactoryStoreApplierFn, FactoryStoreProviderFn,
+    FactoryStoreRefPod,
 };
 
 /// Prepare-result statuses (FactoryBatchPrepareOutPod.status).
@@ -2468,6 +2475,58 @@ fn read_deposit_native(
         ore_max: field("ore_max"),
         ore_remaining: field("ore_remaining"),
     })
+}
+
+/// Parse a fixed-buffer batch-op field (player key / ore name) into a `Vec`,
+/// failing closed when the length is 0 or exceeds the buffer capacity — a
+/// truncated player key or ore name would alias another player or misresolve
+/// the deposit identity, so it is never accepted.
+fn parse_op_field(buf: &[u8], len: u32, cap: usize) -> Option<Vec<u8>> {
+    let n = usize::try_from(len).ok()?;
+    if n == 0 || n > cap {
+        return None;
+    }
+    Some(buf[..n].to_vec())
+}
+
+/// Push one deposit metadata field write (key/value are NUL-terminated in the
+/// fixed POD buffers; `value_len` is the payload byte count). Shared by the
+/// miner-extraction and manual-dig deposit counter poststate writes.
+fn push_meta_field(
+    meta_writes: &mut Vec<FactoryMetaWritePod>,
+    deposit_pos: BlockPos,
+    field: &str,
+    value_str: &str,
+) {
+    let mut key = [0u8; 16];
+    let kb = field.as_bytes();
+    key[..kb.len().min(15)].copy_from_slice(&kb[..kb.len().min(15)]);
+    let mut value = [0u8; 32];
+    let vb = value_str.as_bytes();
+    let n = vb.len().min(31);
+    value[..n].copy_from_slice(&vb[..n]);
+    meta_writes.push(FactoryMetaWritePod {
+        x: deposit_pos.x,
+        y: deposit_pos.y,
+        z: deposit_pos.z,
+        _pad: 0,
+        key,
+        value,
+        value_len: n as u32,
+        _pad2: 0,
+    });
+}
+
+/// F07 manual dig: read the player's COMPLETE inventory snapshot through the
+/// provider (store class 1, key = canonical player id). Returns `None` when
+/// the store is unreadable or undecodable — the caller fails closed (never
+/// fabricates an inventory).
+fn read_player_inventory(
+    probe: &impl Fn(u32, &[u8]) -> Option<Vec<u8>>,
+    player_key: &[u8],
+) -> Option<PlayerStore> {
+    let preimage = probe(1, player_key)?;
+    PlayerStore::from_canonical_bytes(&preimage).ok()
 }
 
 /// Attach a persistence manager to a world path (F08 §5 step 1). Call once
@@ -3147,14 +3206,17 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         }
         let out_pod = &mut *out;
         // Clear only the OUTPUT scalars: `stores`/`stores_cap`/`writes`/
-        // `writes_cap`/`meta_writes`/`meta_writes_cap` are caller-owned inputs
-        // and must survive.
+        // `writes_cap`/`meta_writes`/`meta_writes_cap`/`player_writes`/
+        // `player_writes_cap` are caller-owned inputs and must survive.
         out_pod.status = 0;
         out_pod.batch_id = 0;
         out_pod.prepared_hash = [0; 32];
         out_pod.store_count = 0;
         out_pod.write_count = 0;
         out_pod.meta_write_count = 0;
+        out_pod.player_write_count = 0;
+        out_pod.manual_dig_decision = 0;
+        out_pod.manual_dig_exhausted = 0;
 
         // 1. Copy + validate the hints (recipe cycle or miner extract).
         let op_slice: &[FactoryBatchOpPod] = if op_count == 0 {
@@ -3165,7 +3227,10 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             std::slice::from_raw_parts(ops, op_count as usize)
         };
         for op in op_slice {
-            if op.kind != OP_KIND_CYCLE_COMPLETE && op.kind != OP_KIND_MINER_EXTRACT {
+            if op.kind != OP_KIND_CYCLE_COMPLETE
+                && op.kind != OP_KIND_MINER_EXTRACT
+                && op.kind != OP_KIND_MANUAL_DIG
+            {
                 return PREP_STATUS_INVALID;
             }
         }
@@ -3193,6 +3258,15 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         let world_seed = (*handle).world_seed.load(Ordering::SeqCst);
         let mut initialized_deposits: std::collections::HashMap<BlockPos, (String, u8, u32)> =
             std::collections::HashMap::new();
+        // F07 manual dig: the applied manual-dig ops (deposit_pos, player_key,
+        // poststate), the batch's manual-dig decision/exhausted flags, the
+        // exhausted deposits (their miners are cleared at commit) and the
+        // DiscoverOre base ids of the manual digs.
+        let mut manual_dig_applied: Vec<(BlockPos, Vec<u8>, ManualDigPoststate)> = Vec::new();
+        let mut manual_dig_decision: u32 = 0;
+        let mut manual_dig_exhausted: u32 = 0;
+        let mut exhausted_deposits: Vec<BlockPos> = Vec::new();
+        let mut manual_dig_discover: Vec<u16> = Vec::new();
         for op in op_slice {
             let pos = BlockPos {
                 x: op.x,
@@ -3272,6 +3346,79 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                     }
                 }
                 op_status.push(status);
+            } else if op.kind == OP_KIND_MANUAL_DIG {
+                // F07 manual dig: the dug node IS the deposit. Read the native
+                // deposit state and the digger's COMPLETE inventory through the
+                // provider (an unreadable store fails this op closed — never
+                // fabricates a counter or an inventory).
+                let deposit_pos = pos;
+                let mut native = match read_deposit_native(&probe, deposit_pos) {
+                    Some(n) => n,
+                    None => {
+                        op_status.push(OP_STATUS_INVALID);
+                        continue;
+                    }
+                };
+                // Fold in any prior extraction on this deposit within the batch
+                // (shared poststate overlay, conservation) and re-apply an
+                // in-batch initialization so a second dig on a deposit this
+                // batch already freshened sees the Initialized fields.
+                if let Some(remaining) = deposit_overlay.get(&deposit_pos) {
+                    native.ore_remaining = Some(remaining.to_string());
+                }
+                if let Some((ore_name_s, purity, max)) = initialized_deposits.get(&deposit_pos) {
+                    native.ore_type = Some(ore_name_s.clone());
+                    native.ore_purity = Some(purity.to_string());
+                    native.ore_max = Some(max.to_string());
+                }
+                // Parse the op's player key + ore name (fail closed on an
+                // absent or oversized field — never truncate/alias).
+                let Some(player_key) = parse_op_field(&op.player_key, op.player_key_len, 64) else {
+                    op_status.push(OP_STATUS_INVALID);
+                    continue;
+                };
+                let Some(ore_name) = parse_op_field(&op.ore_name, op.ore_name_len, 32) else {
+                    op_status.push(OP_STATUS_INVALID);
+                    continue;
+                };
+                let ore_name = String::from_utf8_lossy(&ore_name).into_owned();
+                // The digger's COMPLETE player inventory through the provider.
+                let Some(inventory) = read_player_inventory(&probe, &player_key) else {
+                    op_status.push(OP_STATUS_INVALID);
+                    continue;
+                };
+                let seed = if world_seed != WORLD_SEED_UNSET {
+                    Some(world_seed)
+                } else {
+                    None
+                };
+                let run = sim.dry_run_manual_dig(deposit_pos, &ore_name, &native, &inventory, seed);
+                let status = run.status;
+                manual_dig_decision = run.decision;
+                if status == OP_STATUS_APPLIED {
+                    if let Some(post) = run.poststate {
+                        if post.first_use {
+                            initialized_deposits.insert(
+                                deposit_pos,
+                                (
+                                    post.deposit_ore_type.clone(),
+                                    post.deposit_purity,
+                                    post.deposit_max,
+                                ),
+                            );
+                        }
+                        deposit_overlay.insert(deposit_pos, post.deposit_remaining);
+                        if post.exhausts {
+                            exhausted_deposits.push(deposit_pos);
+                            manual_dig_exhausted = 1;
+                        }
+                        if !manual_dig_discover.contains(&post.discover_base_item) {
+                            manual_dig_discover.push(post.discover_base_item);
+                        }
+                        manual_dig_applied.push((deposit_pos, player_key.clone(), post));
+                    }
+                }
+                op_status.push(status);
             } else {
                 let run = sim.dry_run_cycle(pos);
                 if run.status == OP_STATUS_APPLIED {
@@ -3283,9 +3430,14 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             }
         }
 
-        if recipe_applied.is_empty() && miner_applied.is_empty() {
-            // Nothing applied: a typed refusal, no journal record.
+        if recipe_applied.is_empty() && miner_applied.is_empty() && manual_dig_applied.is_empty() {
+            // Nothing applied: a typed refusal, no journal record. The
+            // manual-dig decision is still surfaced (the C++ dig handler reads
+            // it for the refusal chat + prediction fixup even on a refused
+            // batch — a refused dig mutates nothing).
             out_pod.status = PREP_STATUS_REFUSED;
+            out_pod.manual_dig_decision = manual_dig_decision;
+            out_pod.manual_dig_exhausted = manual_dig_exhausted;
             return PREP_STATUS_OK;
         }
 
@@ -3337,7 +3489,9 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         //     deposit gets only the `ore_remaining` decrement (the overlay
         //     already folded every extraction on it), so two miners on one
         //     deposit decrement the counter exactly once each in sequence and
-        //     never double-spend it.
+        //     never double-spend it. Manual digs share the same deduplicated
+        //     counter writes (a manual dig is the deposit's first-use
+        //     initializer when its metadata is absent).
         let mut meta_writes: Vec<FactoryMetaWritePod> = Vec::new();
         let mut seen_deposits: Vec<BlockPos> = Vec::new();
         for (_miner_pos, deposit_pos, post) in &miner_applied {
@@ -3349,62 +3503,119 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 .get(deposit_pos)
                 .copied()
                 .unwrap_or(post.deposit_remaining);
-            // Build one metadata field write (key/value are NUL-terminated in
-            // the fixed POD buffers; `value_len` is the payload byte count).
-            let mut push_field = |field: &str, value_str: &str| {
-                let mut key = [0u8; 16];
-                let kb = field.as_bytes();
-                key[..kb.len().min(15)].copy_from_slice(&kb[..kb.len().min(15)]);
-                let mut value = [0u8; 32];
-                let vb = value_str.as_bytes();
-                let n = vb.len().min(31);
-                value[..n].copy_from_slice(&vb[..n]);
-                meta_writes.push(FactoryMetaWritePod {
-                    x: deposit_pos.x,
-                    y: deposit_pos.y,
-                    z: deposit_pos.z,
-                    _pad: 0,
-                    key,
-                    value,
-                    value_len: n as u32,
-                    _pad2: 0,
-                });
-            };
             if let Some((ore_name, purity, max)) = initialized_deposits.get(deposit_pos) {
-                let purity_s = purity.to_string();
-                let max_s = max.to_string();
-                let remaining_s = final_remaining.to_string();
-                push_field("ore_type", ore_name);
-                push_field("ore_purity", &purity_s);
-                push_field("ore_max", &max_s);
-                push_field("ore_remaining", &remaining_s);
+                push_meta_field(&mut meta_writes, *deposit_pos, "ore_type", ore_name);
+                push_meta_field(
+                    &mut meta_writes,
+                    *deposit_pos,
+                    "ore_purity",
+                    &purity.to_string(),
+                );
+                push_meta_field(&mut meta_writes, *deposit_pos, "ore_max", &max.to_string());
+                push_meta_field(
+                    &mut meta_writes,
+                    *deposit_pos,
+                    "ore_remaining",
+                    &final_remaining.to_string(),
+                );
             } else {
-                push_field("ore_remaining", &final_remaining.to_string());
+                push_meta_field(
+                    &mut meta_writes,
+                    *deposit_pos,
+                    "ore_remaining",
+                    &final_remaining.to_string(),
+                );
+            }
+        }
+        // F07 manual dig: the deposit counter poststate (first-use init writes
+        // all four fields; a later dig only the `ore_remaining` decrement).
+        for (deposit_pos, _player_key, post) in &manual_dig_applied {
+            if seen_deposits.contains(deposit_pos) {
+                continue;
+            }
+            seen_deposits.push(*deposit_pos);
+            let final_remaining = deposit_overlay
+                .get(deposit_pos)
+                .copied()
+                .unwrap_or(post.deposit_remaining);
+            if post.first_use {
+                push_meta_field(
+                    &mut meta_writes,
+                    *deposit_pos,
+                    "ore_type",
+                    &post.deposit_ore_type,
+                );
+                push_meta_field(
+                    &mut meta_writes,
+                    *deposit_pos,
+                    "ore_purity",
+                    &post.deposit_purity.to_string(),
+                );
+                push_meta_field(
+                    &mut meta_writes,
+                    *deposit_pos,
+                    "ore_max",
+                    &post.deposit_max.to_string(),
+                );
+            }
+            push_meta_field(
+                &mut meta_writes,
+                *deposit_pos,
+                "ore_remaining",
+                &final_remaining.to_string(),
+            );
+        }
+
+        // 3c. F07 manual dig: the player inventory postimage writes (the 1-unit
+        //     yield placed in the digger's "main" list). Each write carries the
+        //     digger's canonical player store key so the C++ applier targets the
+        //     right `PlayerSAO::Inventory`.
+        let mut player_writes: Vec<FactoryPlayerWritePod> = Vec::new();
+        for (_deposit_pos, player_key, post) in &manual_dig_applied {
+            let mut list_name = [0u8; 16];
+            list_name[..4].copy_from_slice(b"main");
+            for &(slot_index, item_id, count) in &post.player_writes {
+                let mut key = [0u8; 64];
+                let n = player_key.len().min(64);
+                key[..n].copy_from_slice(&player_key[..n]);
+                player_writes.push(FactoryPlayerWritePod {
+                    player_key_len: n as u32,
+                    player_key: key,
+                    list_name,
+                    slot_index,
+                    item_id: item_id as u32,
+                    count,
+                    _pad: 0,
+                });
             }
         }
 
-        // 4. Touched map-block stores (distinct block keys, canonical order):
-        //    recipe/miner machine blocks plus every deposit block.
-        let mut store_keys: Vec<Vec<u8>> = Vec::new();
-        for (pos, _) in &recipe_applied {
-            let key = block_store_key(*pos);
-            if !store_keys.contains(&key) {
-                store_keys.push(key);
+        // 4. Touched stores (distinct (class, key), canonical order): recipe/
+        //    miner machine blocks plus every deposit block (class 0), and every
+        //    digger's player store (class 1, F07 manual dig).
+        let mut store_keys: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut push_store = |class: u32, key: Vec<u8>| {
+            if !store_keys.contains(&(class, key.clone())) {
+                store_keys.push((class, key));
             }
+        };
+        for (pos, _) in &recipe_applied {
+            push_store(0, block_store_key(*pos));
         }
         for (miner_pos, deposit_pos, _) in &miner_applied {
-            for p in [*miner_pos, *deposit_pos] {
-                let key = block_store_key(p);
-                if !store_keys.contains(&key) {
-                    store_keys.push(key);
-                }
-            }
+            push_store(0, block_store_key(*miner_pos));
+            push_store(0, block_store_key(*deposit_pos));
+        }
+        for (deposit_pos, player_key, _) in &manual_dig_applied {
+            push_store(0, block_store_key(*deposit_pos));
+            push_store(1, player_key.clone());
         }
         store_keys.sort();
 
         // Capacity checks BEFORE any durable write (§4.1: never truncate).
         if writes.len() > out_pod.writes_cap as usize
             || meta_writes.len() > out_pod.meta_writes_cap as usize
+            || player_writes.len() > out_pod.player_writes_cap as usize
             || store_keys.len() > out_pod.stores_cap as usize
         {
             out_pod.status = PREP_STATUS_CAP;
@@ -3412,105 +3623,171 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         }
 
         // 5. Capture preimages + compute postimages per touched store. The
-        //    probe was built in step 2 (the dry-run reads the deposit stores
-        //    through the same provider).
+        //    probe was built in step 2 (the dry-run reads the deposit/player
+        //    stores through the same provider). Map block stores (class 0)
+        //    carry the machine inventory writes + deposit counter metadata
+        //    writes; player stores (class 1, F07 manual dig) carry the
+        //    digger's inventory yield writes.
         let mut images = StoreImageList {
             images: Vec::with_capacity(store_keys.len()),
         };
-        for key in &store_keys {
-            let Some(preimage) = probe(0, key) else {
+        for (class, key) in &store_keys {
+            let Some(preimage) = probe(*class, key) else {
                 // An unreadable touched store: refuse (never guess a
                 // baseline).
                 out_pod.status = PREP_STATUS_INVALID;
                 return PREP_STATUS_OK;
             };
-            let Ok(mut store) = MapBlockStore::from_canonical_bytes(&preimage) else {
-                out_pod.status = PREP_STATUS_INVALID;
-                return PREP_STATUS_OK;
-            };
-            // Apply the batch's field-scoped writes to the postimage.
-            for write in &writes {
-                let wpos = BlockPos {
-                    x: write.x,
-                    y: write.y,
-                    z: write.z,
+            let postimage = if *class == 0 {
+                let Ok(mut store) = MapBlockStore::from_canonical_bytes(&preimage) else {
+                    out_pod.status = PREP_STATUS_INVALID;
+                    return PREP_STATUS_OK;
                 };
-                if &block_store_key(wpos) != key {
-                    continue;
-                }
-                let list_name = {
-                    let end = write.list_name.iter().position(|&b| b == 0).unwrap_or(16);
-                    block_store_list_name(wpos, &String::from_utf8_lossy(&write.list_name[..end]))
-                };
-                if !store.inventory_lists.iter().any(|l| l.name == list_name) {
-                    // The machine's list does not exist yet: create it with
-                    // the machine inventory size (4 empty slots).
-                    store.inventory_lists.push(InventoryList {
-                        name: list_name.clone(),
-                        slots: (0..4u32)
-                            .map(|i| InventorySlot {
-                                slot_index: i,
-                                item_id: 0,
-                                count: 0,
-                                item_metadata: ItemMetadata::default(),
-                            })
-                            .collect(),
-                    });
-                }
-                if let Some(list) = store
-                    .inventory_lists
-                    .iter_mut()
-                    .find(|l| l.name == list_name)
-                {
-                    if let Some(slot) = list
-                        .slots
-                        .iter_mut()
-                        .find(|s| s.slot_index == write.slot_index)
-                    {
-                        slot.item_id = write.item_id;
-                        slot.count = write.count;
-                    } else if write.slot_index < 64 {
-                        list.slots.push(InventorySlot {
-                            slot_index: write.slot_index,
-                            item_id: write.item_id,
-                            count: write.count,
-                            item_metadata: ItemMetadata::default(),
+                // Apply the batch's field-scoped writes to the postimage.
+                for write in &writes {
+                    let wpos = BlockPos {
+                        x: write.x,
+                        y: write.y,
+                        z: write.z,
+                    };
+                    if &block_store_key(wpos) != key {
+                        continue;
+                    }
+                    let list_name = {
+                        let end = write.list_name.iter().position(|&b| b == 0).unwrap_or(16);
+                        block_store_list_name(
+                            wpos,
+                            &String::from_utf8_lossy(&write.list_name[..end]),
+                        )
+                    };
+                    if !store.inventory_lists.iter().any(|l| l.name == list_name) {
+                        // The machine's list does not exist yet: create it with
+                        // the machine inventory size (4 empty slots).
+                        store.inventory_lists.push(InventoryList {
+                            name: list_name.clone(),
+                            slots: (0..4u32)
+                                .map(|i| InventorySlot {
+                                    slot_index: i,
+                                    item_id: 0,
+                                    count: 0,
+                                    item_metadata: ItemMetadata::default(),
+                                })
+                                .collect(),
                         });
                     }
+                    if let Some(list) = store
+                        .inventory_lists
+                        .iter_mut()
+                        .find(|l| l.name == list_name)
+                    {
+                        if let Some(slot) = list
+                            .slots
+                            .iter_mut()
+                            .find(|s| s.slot_index == write.slot_index)
+                        {
+                            slot.item_id = write.item_id;
+                            slot.count = write.count;
+                        } else if write.slot_index < 64 {
+                            list.slots.push(InventorySlot {
+                                slot_index: write.slot_index,
+                                item_id: write.item_id,
+                                count: write.count,
+                                item_metadata: ItemMetadata::default(),
+                            });
+                        }
+                    }
                 }
-            }
-            // Apply the deposit counter metadata writes (F07): set the
-            // `ore_remaining` field on the deposit node within this store so
-            // the postimage reflects the native counter the applier writes.
-            for mw in &meta_writes {
-                let mpos = BlockPos {
-                    x: mw.x,
-                    y: mw.y,
-                    z: mw.z,
-                };
-                if &block_store_key(mpos) != key {
-                    continue;
+                // Apply the deposit counter metadata writes (F07): set the
+                // `ore_remaining` field on the deposit node within this store so
+                // the postimage reflects the native counter the applier writes.
+                for mw in &meta_writes {
+                    let mpos = BlockPos {
+                        x: mw.x,
+                        y: mw.y,
+                        z: mw.z,
+                    };
+                    if &block_store_key(mpos) != key {
+                        continue;
+                    }
+                    let field_name = {
+                        let end = mw.key.iter().position(|&b| b == 0).unwrap_or(16);
+                        String::from_utf8_lossy(&mw.key[..end]).into_owned()
+                    };
+                    let meta_key = block_store_list_name(mpos, &field_name);
+                    let n = (mw.value_len as usize).min(16);
+                    let value_bytes = mw.value[..n].to_vec();
+                    match store.metadata.iter_mut().find(|(k, _)| *k == meta_key) {
+                        Some((_, v)) => *v = value_bytes,
+                        None => store.metadata.push((meta_key, value_bytes)),
+                    }
                 }
-                let field_name = {
-                    let end = mw.key.iter().position(|&b| b == 0).unwrap_or(16);
-                    String::from_utf8_lossy(&mw.key[..end]).into_owned()
-                };
-                let meta_key = block_store_list_name(mpos, &field_name);
-                let n = (mw.value_len as usize).min(16);
-                let value_bytes = mw.value[..n].to_vec();
-                match store.metadata.iter_mut().find(|(k, _)| *k == meta_key) {
-                    Some((_, v)) => *v = value_bytes,
-                    None => store.metadata.push((meta_key, value_bytes)),
+                match store.canonical_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        out_pod.status = PREP_STATUS_INTERNAL;
+                        return PREP_STATUS_OK;
+                    }
                 }
-            }
-            let postimage = match store.canonical_bytes() {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    out_pod.status = PREP_STATUS_INTERNAL;
+            } else {
+                // F07 manual dig: the player store postimage = the preimage
+                // with the digger's yield writes applied to their list.
+                let Ok(mut store) = PlayerStore::from_canonical_bytes(&preimage) else {
+                    out_pod.status = PREP_STATUS_INVALID;
                     return PREP_STATUS_OK;
+                };
+                for write in &player_writes {
+                    let n = (write.player_key_len as usize).min(64);
+                    if &write.player_key[..n] != key {
+                        continue;
+                    }
+                    let list_name = {
+                        let end = write.list_name.iter().position(|&b| b == 0).unwrap_or(16);
+                        String::from_utf8_lossy(&write.list_name[..end]).into_owned()
+                    };
+                    if !store
+                        .touched_lists
+                        .iter()
+                        .any(|l| l.name.as_slice() == list_name.as_bytes())
+                    {
+                        // The player list does not exist yet: create it with
+                        // the stock player main-list size.
+                        store.touched_lists.push(PlayerList {
+                            name: list_name.as_bytes().to_vec(),
+                            list_size: 32,
+                            touched_slots: Vec::new(),
+                        });
+                    }
+                    if let Some(list) = store
+                        .touched_lists
+                        .iter_mut()
+                        .find(|l| l.name.as_slice() == list_name.as_bytes())
+                    {
+                        if let Some(slot) = list
+                            .touched_slots
+                            .iter_mut()
+                            .find(|s| s.slot_index == write.slot_index)
+                        {
+                            slot.item_id = write.item_id;
+                            slot.count = write.count;
+                        } else if write.slot_index < 64 {
+                            list.touched_slots.push(InventorySlot {
+                                slot_index: write.slot_index,
+                                item_id: write.item_id,
+                                count: write.count,
+                                item_metadata: ItemMetadata::default(),
+                            });
+                        }
+                    }
+                }
+                match store.canonical_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        out_pod.status = PREP_STATUS_INTERNAL;
+                        return PREP_STATUS_OK;
+                    }
                 }
             };
-            match StoreImage::new(0, STORE_VERSION, key.clone(), preimage, postimage) {
+            match StoreImage::new(*class, STORE_VERSION, key.clone(), preimage, postimage) {
                 Ok(image) => images.images.push(image),
                 Err(_) => {
                     out_pod.status = PREP_STATUS_INTERNAL;
@@ -3679,12 +3956,12 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             }
         };
 
-        // 9b. DiscoverOre base resource ids of the drill extractions in this
-        //     batch (deduplicated). The commit fires them only after the
-        //     commit is durable (guide 11a F07 step 8): discovery is reported
-        //     after an actual extraction, never after a refusal or a
-        //     read-only view. The base id resolves through the single
-        //     OreIdentity authority from each extraction's deposit node.
+        // 9b. DiscoverOre base resource ids of the drill extractions AND the
+        //     manual digs in this batch (deduplicated). The commit fires them
+        //     only after the commit is durable (guide 11a F07 step 8):
+        //     discovery is reported after an actual extraction, never after a
+        //     refusal or a read-only view. The base id resolves through the
+        //     single OreIdentity authority from each extraction's deposit node.
         let mut discover_ores: Vec<u16> = Vec::new();
         for (_miner_pos, _deposit_pos, post) in &miner_applied {
             if let Some(identity) = crate::content::ores::parse_ore_identity(&post.deposit_ore_type)
@@ -3693,6 +3970,13 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 if !discover_ores.contains(&id) {
                     discover_ores.push(id);
                 }
+            }
+        }
+        // F07 manual dig: the dig's DiscoverOre base id (already resolved by
+        // `dry_run_manual_dig` through the same authority).
+        for id in &manual_dig_discover {
+            if !discover_ores.contains(id) {
+                discover_ores.push(*id);
             }
         }
 
@@ -3707,6 +3991,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             poststate_manifest,
             store_images: images.images.clone(),
             discover_ores,
+            exhausted_deposits,
         });
         out_pod.status = PREP_STATUS_OK;
         out_pod.batch_id = batch_id;
@@ -3714,18 +3999,21 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         out_pod.store_count = images.images.len() as u32;
         out_pod.write_count = writes.len() as u32;
         out_pod.meta_write_count = meta_writes.len() as u32;
+        out_pod.player_write_count = player_writes.len() as u32;
+        out_pod.manual_dig_decision = manual_dig_decision;
+        out_pod.manual_dig_exhausted = manual_dig_exhausted;
         if !out_pod.stores.is_null() {
             let dst = std::slice::from_raw_parts_mut(out_pod.stores, out_pod.stores_cap as usize);
             for (i, image) in images.images.iter().enumerate().take(dst.len()) {
                 dst[i] = FactoryStoreRefPod {
                     store_class: image.store_class,
                     key: {
-                        let mut k = [0u8; 24];
-                        let n = image.key.len().min(24);
+                        let mut k = [0u8; 64];
+                        let n = image.key.len().min(64);
                         k[..n].copy_from_slice(&image.key[..n]);
                         k
                     },
-                    key_len: image.key.len() as u32,
+                    key_len: (image.key.len().min(64)) as u32,
                     postimage_hash: image.postimage_sha256,
                 };
             }
@@ -3743,6 +4031,15 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             );
             for (i, mw) in meta_writes.iter().enumerate().take(dst.len()) {
                 dst[i] = *mw;
+            }
+        }
+        if !out_pod.player_writes.is_null() {
+            let dst = std::slice::from_raw_parts_mut(
+                out_pod.player_writes,
+                out_pod.player_writes_cap as usize,
+            );
+            for (i, pw) in player_writes.iter().enumerate().take(dst.len()) {
+                dst[i] = *pw;
             }
         }
         PREP_STATUS_OK
@@ -3824,6 +4121,15 @@ pub unsafe extern "C" fn factory_batch_commit_locked(
                 // is idempotent (a set), so overlapping batches are safe.
                 for ore_id in pending.discover_ores {
                     sim.note_ore_mined(ore_id);
+                }
+                // F07 manual-dig exhaustion: clear every miner targeting a
+                // deposit this batch exhausted (initialized zero counter) — an
+                // exhausted deposit stops all attached drills
+                // (`factory_clear_miners_targeting_locked`, guide 11a F07 step
+                // 10). Derived state only: the native counter stays the storage
+                // of record, so conservation holds regardless.
+                for deposit_pos in pending.exhausted_deposits {
+                    sim.clear_miners_targeting_deposit(deposit_pos);
                 }
                 PERSIST_STATUS_OK
             }
@@ -3913,6 +4219,15 @@ mod ffi_persistence_tests {
             RefCell::new(HashMap::new());
     }
 
+    // F07 manual dig: the diggers' COMPLETE player inventory stores (the
+    // provider serves them for store class 1). Keyed by the canonical player
+    // store key (the player name); each entry is the list of
+    // (list name, slots) — the full "main" list contents.
+    thread_local! {
+        static TEST_PLAYERS: RefCell<HashMap<Vec<u8>, StoreLists>> =
+            RefCell::new(HashMap::new());
+    }
+
     /// The provider's persistent scratch: the out POD's pointers must remain
     /// valid until the calling FFI function returns (the C++ adapter uses
     /// member scratch; the test stands in with thread-local storage).
@@ -3938,10 +4253,72 @@ mod ffi_persistence_tests {
         key: *const u8,
         key_len: u32,
         out_map: *mut FactoryRawMapBlockPod,
-        _out_player: *mut FactoryRawPlayerPod,
+        out_player: *mut FactoryRawPlayerPod,
         _user_data: *mut c_void,
     ) -> u8 {
-        if store_class != 0 || key.is_null() || out_map.is_null() {
+        if key.is_null() {
+            return 0;
+        }
+        // F07 manual dig: serve the digger's COMPLETE player inventory store
+        // (class 1, key = canonical player id) from TEST_PLAYERS.
+        if store_class == 1 {
+            if out_player.is_null() {
+                return 0;
+            }
+            let key = std::slice::from_raw_parts(key, key_len as usize).to_vec();
+            let lists_data = TEST_PLAYERS
+                .with(|s| s.borrow().get(&key).cloned())
+                .unwrap_or_default();
+            if lists_data.is_empty() {
+                // Unknown player: unreadable (fail closed).
+                return 0;
+            }
+            TEST_PROVIDER_SCRATCH.with(|cell| {
+                let mut scratch = ProviderScratch {
+                    names: lists_data.iter().map(|(n, _)| n.clone()).collect(),
+                    slot_vecs: lists_data
+                        .iter()
+                        .map(|(_, slots)| {
+                            slots
+                                .iter()
+                                .map(|&(si, iid, cnt)| FactoryRawSlotPod {
+                                    slot_index: si,
+                                    item_id: iid,
+                                    count: cnt,
+                                    _pad: 0,
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                    lists: Vec::new(),
+                    meta_keys: Vec::new(),
+                    meta_values: Vec::new(),
+                    meta_pods: Vec::new(),
+                };
+                scratch.lists = lists_data
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, slots))| FactoryRawListPod {
+                        name: scratch.names[i].as_ptr(),
+                        name_len: name.len() as u32,
+                        list_size: slots.len() as u32,
+                        slot_count: slots.len() as u32,
+                        slots: scratch.slot_vecs[i].as_ptr(),
+                    })
+                    .collect();
+                // Build the pod (capturing the pointers) BEFORE moving the
+                // scratch: storing preserves the Vecs' heap buffers, so the
+                // pointers stay valid for the caller's canonicalization.
+                let pod = FactoryRawPlayerPod {
+                    lists: scratch.lists.as_ptr(),
+                    list_count: scratch.lists.len() as u32,
+                };
+                *cell.borrow_mut() = Some(scratch);
+                *out_player = pod;
+            });
+            return 1;
+        }
+        if store_class != 0 || out_map.is_null() {
             return 0;
         }
         let key = std::slice::from_raw_parts(key, key_len as usize).to_vec();
@@ -4069,6 +4446,71 @@ mod ffi_persistence_tests {
         (0, input_item, output_item)
     }
 
+    /// F07 manual dig: seed the player's "main" inventory store with `size`
+    /// slots, where `filled` carries the `(slot_index, item_id, count)` of the
+    /// occupied slots (every other slot is empty). Mirrors a real player main
+    /// list (every slot present, so an empty-but-valid inventory still has
+    /// room).
+    fn seed_player_main(key: &[u8], size: u32, filled: &[(u32, u16, u32)]) {
+        let slots: Vec<(u32, u32, u32)> = (0..size)
+            .map(|i| {
+                filled
+                    .iter()
+                    .find(|&&f| f.0 == i)
+                    .map(|&(_, iid, cnt)| (i, iid as u32, cnt))
+                    .unwrap_or((i, 0, 0))
+            })
+            .collect();
+        TEST_PLAYERS.with(|s| {
+            s.borrow_mut()
+                .insert(key.to_vec(), vec![(b"main".to_vec(), slots)]);
+        });
+    }
+
+    /// F07 manual dig: seed the deposit's native metadata (the four ore
+    /// fields) into the test provider's block store. An empty `fields` seeds a
+    /// READABLE but Uninitialized deposit (an unrelated marker keeps the store
+    /// readable while the ore fields stay absent — the first-use case).
+    fn seed_deposit_meta(dpos: BlockPos, fields: Vec<(&str, &str)>) {
+        let mut meta: StoreMeta = fields
+            .iter()
+            .map(|(k, v)| (block_store_list_name(dpos, k), v.as_bytes().to_vec()))
+            .collect();
+        if meta.is_empty() {
+            meta.push((
+                block_store_list_name(dpos, "unrelated_marker"),
+                b"1".to_vec(),
+            ));
+        }
+        TEST_META.with(|s| {
+            s.borrow_mut().insert(block_store_key(dpos), meta);
+        });
+    }
+
+    /// F07 manual dig: build an `OP_KIND_MANUAL_DIG` op carrying the dug
+    /// deposit position, the digger's canonical player store key and the dug
+    /// ore node name.
+    fn manual_dig_op(pos: BlockPos, player_key: &[u8], ore_name: &str) -> FactoryBatchOpPod {
+        let kn = player_key.len().min(64);
+        let mut player_key_buf = [0u8; 64];
+        player_key_buf[..kn].copy_from_slice(&player_key[..kn]);
+        let ore_bytes = ore_name.as_bytes();
+        let on = ore_bytes.len().min(32);
+        let mut ore_name_buf = [0u8; 32];
+        ore_name_buf[..on].copy_from_slice(&ore_bytes[..on]);
+        FactoryBatchOpPod {
+            kind: OP_KIND_MANUAL_DIG,
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            player_key_len: kn as u32,
+            player_key: player_key_buf,
+            ore_name_len: on as u32,
+            ore_name: ore_name_buf,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn fresh_recover_then_batch_round_trip() {
         let world = TempWorld::new("batch");
@@ -4114,7 +4556,7 @@ mod ffi_persistence_tests {
             x: pos.x,
             y: pos.y,
             z: pos.z,
-            _pad: 0,
+            ..Default::default()
         }];
         let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
         let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
@@ -4131,6 +4573,11 @@ mod ffi_persistence_tests {
             meta_writes: std::ptr::null_mut(),
             meta_write_count: 0,
             meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
         };
         let st = unsafe {
             factory_batch_prepare_locked(
@@ -4249,7 +4696,7 @@ mod ffi_persistence_tests {
             x: mpos.x,
             y: mpos.y,
             z: mpos.z,
-            _pad: 0,
+            ..Default::default()
         }];
         let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
         let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
@@ -4267,6 +4714,11 @@ mod ffi_persistence_tests {
             meta_writes: meta_buf.as_mut_ptr(),
             meta_write_count: 0,
             meta_writes_cap: 16,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
         };
         let st = unsafe {
             factory_batch_prepare_locked(
@@ -4370,7 +4822,7 @@ mod ffi_persistence_tests {
             x: mpos.x,
             y: mpos.y,
             z: mpos.z,
-            _pad: 0,
+            ..Default::default()
         }];
         let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
         let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
@@ -4388,6 +4840,11 @@ mod ffi_persistence_tests {
             meta_writes: meta_buf.as_mut_ptr(),
             meta_write_count: 0,
             meta_writes_cap: 16,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
         };
         let st = unsafe {
             factory_batch_prepare_locked(
@@ -4498,7 +4955,7 @@ mod ffi_persistence_tests {
             x: mpos.x,
             y: mpos.y,
             z: mpos.z,
-            _pad: 0,
+            ..Default::default()
         }];
         let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
         let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
@@ -4516,6 +4973,11 @@ mod ffi_persistence_tests {
             meta_writes: meta_buf.as_mut_ptr(),
             meta_write_count: 0,
             meta_writes_cap: 16,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
         };
         let st = unsafe {
             factory_batch_prepare_locked(
@@ -4655,14 +5117,14 @@ mod ffi_persistence_tests {
                 x: mpos.x,
                 y: mpos.y,
                 z: mpos.z,
-                _pad: 0,
+                ..Default::default()
             },
             FactoryBatchOpPod {
                 kind: OP_KIND_MINER_EXTRACT,
                 x: mpos.x,
                 y: mpos.y,
                 z: mpos.z,
-                _pad: 0,
+                ..Default::default()
             },
         ];
         let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
@@ -4681,6 +5143,11 @@ mod ffi_persistence_tests {
             meta_writes: meta_buf.as_mut_ptr(),
             meta_write_count: 0,
             meta_writes_cap: 16,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
         };
         let st = unsafe {
             factory_batch_prepare_locked(
@@ -4733,6 +5200,656 @@ mod ffi_persistence_tests {
         }
     }
 
+    /// F07 manual dig (guide 11a F07 §6 test 4): a successful first manual dig
+    /// through the drained batch atomically writes the initial deposit fields
+    /// and `remaining = max - 1` together with the player output (exactly one
+    /// raw item); a subsequent initialized dig decrements the ACTUAL native
+    /// counter by 1 without resetting it (a single `ore_remaining` write).
+    #[test]
+    fn manual_dig_batch_first_use_init_and_decrement() {
+        let world = TempWorld::new("mdig_init");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let dpos = BlockPos {
+            x: 51,
+            y: 63,
+            z: 15,
+        };
+        let player_key = b"mdig01".to_vec();
+        // A readable but Uninitialized deposit + an empty (but valid) player
+        // main inventory.
+        seed_deposit_meta(dpos, vec![]);
+        seed_player_main(&player_key, 32, &[]);
+        let seed = 0xC0FFEEu64;
+        unsafe { factory_set_world_seed(handle, seed) };
+
+        // The expected drop: the raw grade drawn from the deterministic purity.
+        let purity = crate::content::ores::compute_ore_purity(
+            seed,
+            dpos.x,
+            dpos.y,
+            dpos.z,
+            "factuanti:ore_iron",
+        );
+        let drop_name = crate::content::ores::raw_item_name("factuanti:ore_iron", purity).unwrap();
+        let drop_id = crate::content::item_registry().name_to_id(&drop_name) as u32;
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [manual_dig_op(dpos, &player_key, "factuanti:ore_iron")];
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut player_buf: [FactoryPlayerWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: meta_buf.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+            player_writes: player_buf.as_mut_ptr(),
+            player_write_count: 0,
+            player_writes_cap: 16,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the first-use dig applies");
+        assert_eq!(prep.manual_dig_decision, 1, "Extract");
+        assert_eq!(prep.manual_dig_exhausted, 0);
+
+        // The player write yields exactly the raw grade item (count 1) for the
+        // digger.
+        let pw = &player_buf[..prep.player_write_count as usize];
+        assert_eq!(pw.len(), 1, "one player output write");
+        assert_eq!(pw[0].item_id, drop_id);
+        assert_eq!(pw[0].count, 1);
+        assert_eq!(
+            &pw[0].player_key[..pw[0].player_key_len as usize],
+            &player_key[..],
+            "the write targets the digger"
+        );
+
+        // The init commits ALL FOUR deposit fields (not just ore_remaining).
+        let meta = &meta_buf[..prep.meta_write_count as usize];
+        let field = |name: &str| -> Option<String> {
+            meta.iter().find_map(|w| {
+                let end = w.key.iter().position(|&b| b == 0).unwrap_or(16);
+                let k = std::str::from_utf8(&w.key[..end]).ok()?;
+                (k == name).then(|| {
+                    std::str::from_utf8(&w.value[..w.value_len as usize])
+                        .unwrap_or("")
+                        .to_string()
+                })
+            })
+        };
+        assert_eq!(field("ore_type").as_deref(), Some("factuanti:ore_iron"));
+        assert_eq!(field("ore_max").as_deref(), Some("3000"));
+        let purity_w: u8 = field("ore_purity").unwrap().parse().unwrap();
+        assert_eq!(purity_w, purity, "the committed grade matches the draw");
+        let remaining: u32 = field("ore_remaining").unwrap().parse().unwrap();
+        assert_eq!(
+            remaining, 2999,
+            "the counter starts at max and decrements by the yield (1)"
+        );
+
+        let batch_id = prep.batch_id;
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, batch_id) },
+            PERSIST_STATUS_OK
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // Simulate the native apply (the C++ adapter's job): the deposit is now
+        // initialized at 2999 and the player holds the raw item in slot 0. A
+        // subsequent dig decrements the ACTUAL counter by 1 (a single
+        // ore_remaining write — no re-init) and merges the yield into the
+        // existing stack.
+        let purity_s = purity.to_string();
+        seed_deposit_meta(
+            dpos,
+            vec![
+                ("ore_type", "factuanti:ore_iron"),
+                ("ore_purity", &purity_s),
+                ("ore_max", "3000"),
+                ("ore_remaining", "2999"),
+            ],
+        );
+        seed_player_main(&player_key, 32, &[(0, drop_id as u16, 1)]);
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops2 = [manual_dig_op(dpos, &player_key, "factuanti:ore_iron")];
+        let mut meta_buf2: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut player_buf2: [FactoryPlayerWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf2: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut writes_buf2: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut prep2 = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf2.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf2.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: meta_buf2.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+            player_writes: player_buf2.as_mut_ptr(),
+            player_write_count: 0,
+            player_writes_cap: 16,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops2.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep2,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep2.status, 0, "the second dig applies");
+        assert_eq!(prep2.manual_dig_decision, 1);
+        // A single ore_remaining write (no re-init): 2999 -> 2998.
+        let meta2 = &meta_buf2[..prep2.meta_write_count as usize];
+        assert_eq!(
+            meta2.len(),
+            1,
+            "an initialized dig writes only ore_remaining"
+        );
+        let end = meta2[0].key.iter().position(|&b| b == 0).unwrap_or(16);
+        assert_eq!(
+            std::str::from_utf8(&meta2[0].key[..end]).unwrap(),
+            "ore_remaining"
+        );
+        let val = std::str::from_utf8(&meta2[0].value[..meta2[0].value_len as usize]).unwrap();
+        assert_eq!(
+            val, "2998",
+            "the actual counter decrements by 1 without resetting"
+        );
+        // The player write merges into the existing stack (slot 0: 1 -> 2).
+        let pw2 = &player_buf2[..prep2.player_write_count as usize];
+        assert_eq!(pw2.len(), 1);
+        assert_eq!(pw2[0].slot_index, 0);
+        assert_eq!(pw2[0].count, 2, "merges into the existing stack");
+        let batch_id2 = prep2.batch_id;
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, batch_id2) },
+            PERSIST_STATUS_OK
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// F07 manual dig (guide 11a F07 §6 test 3): a full player inventory
+    /// refuses the dig BEFORE any mutation — the batch reports
+    /// RefusedInventoryFull with NO player output and NO deposit metadata
+    /// write, so an absent deposit stays absent (never zero/initialized) and
+    /// no journal record is durably written.
+    #[test]
+    fn manual_dig_batch_full_inventory_refuses() {
+        let world = TempWorld::new("mdig_full");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let dpos = BlockPos {
+            x: 61,
+            y: 63,
+            z: 17,
+        };
+        let player_key = b"mdig02".to_vec();
+        // An UNINITIALIZED (absent-metadata) deposit + a FULL player inventory
+        // (every slot at the registry limit with the drawn drop item, so the
+        // 1-unit yield cannot fit).
+        seed_deposit_meta(dpos, vec![]);
+        let seed = 0xC0FFEEu64;
+        unsafe { factory_set_world_seed(handle, seed) };
+        let purity = crate::content::ores::compute_ore_purity(
+            seed,
+            dpos.x,
+            dpos.y,
+            dpos.z,
+            "factuanti:ore_iron",
+        );
+        let drop_name = crate::content::ores::raw_item_name("factuanti:ore_iron", purity).unwrap();
+        let drop_id = crate::content::item_registry().name_to_id(&drop_name);
+        let limit = crate::sim::stack_limit(drop_id);
+        let full: Vec<(u32, u16, u32)> = (0..32).map(|i| (i, drop_id, limit)).collect();
+        seed_player_main(&player_key, 32, &full);
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [manual_dig_op(dpos, &player_key, "factuanti:ore_iron")];
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut player_buf: [FactoryPlayerWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: meta_buf.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+            player_writes: player_buf.as_mut_ptr(),
+            player_write_count: 0,
+            player_writes_cap: 16,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 1, "the full-inventory dig is refused");
+        assert_eq!(prep.manual_dig_decision, 2, "RefusedInventoryFull");
+        assert_eq!(prep.player_write_count, 0, "no player output on refusal");
+        assert_eq!(prep.meta_write_count, 0, "no deposit init on refusal");
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // The refusal wrote NO durable record: the fresh world's journal holds
+        // no prepared batch (the absent deposit stays absent).
+        let journal = world.path().join("factuanti_journal.log");
+        if journal.exists() {
+            let bytes = std::fs::read(&journal).unwrap();
+            let scan = super::super::sim::persistence::journal_file::scan_journal(&bytes);
+            assert!(
+                scan.unresolved_prepared().is_none(),
+                "a refused dig leaves no prepared record"
+            );
+        }
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// F07 manual dig (guide 11a F07 §6 test 3, initialized case): a full
+    /// inventory refuses a dig on an ALREADY-INITIALIZED deposit too — no
+    /// decrement, no player output, and the deposit keeps its initialized
+    /// counter (never reset, never zeroed).
+    #[test]
+    fn manual_dig_batch_full_inventory_refuses_initialized() {
+        let world = TempWorld::new("mdig_full_init");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let dpos = BlockPos {
+            x: 62,
+            y: 63,
+            z: 17,
+        };
+        let player_key = b"mdig04".to_vec();
+        // An initialized deposit (purity 50 -> the normal raw grade) + a FULL
+        // player inventory (every slot at the registry limit with that grade).
+        seed_deposit_meta(
+            dpos,
+            vec![
+                ("ore_type", "factuanti:ore_iron"),
+                ("ore_purity", "50"),
+                ("ore_max", "3000"),
+                ("ore_remaining", "2500"),
+            ],
+        );
+        let drop_id = crate::content::item_registry().name_to_id("factuanti:raw_iron_ore_normal");
+        let limit = crate::sim::stack_limit(drop_id);
+        let full: Vec<(u32, u16, u32)> = (0..32).map(|i| (i, drop_id, limit)).collect();
+        seed_player_main(&player_key, 32, &full);
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [manual_dig_op(dpos, &player_key, "factuanti:ore_iron")];
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut player_buf: [FactoryPlayerWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: meta_buf.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+            player_writes: player_buf.as_mut_ptr(),
+            player_write_count: 0,
+            player_writes_cap: 16,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(
+            prep.status, 1,
+            "the full-inventory dig on an initialized deposit is refused"
+        );
+        assert_eq!(prep.manual_dig_decision, 2, "RefusedInventoryFull");
+        assert_eq!(prep.player_write_count, 0, "no player output on refusal");
+        assert_eq!(
+            prep.meta_write_count, 0,
+            "no decrement on refusal (the counter stays 2500)"
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// F07 manual dig (guide 11a F07 §6 test 5): only an initialized ZERO
+    /// counter returns RefusedEmpty; an Uninitialized deposit is NOT empty (it
+    /// first-use initializes and applies).
+    #[test]
+    fn manual_dig_batch_refused_empty_only_initialized_zero() {
+        let world = TempWorld::new("mdig_empty");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+        let seed = 0xC0FFEEu64;
+        unsafe { factory_set_world_seed(handle, seed) };
+        let player_key = b"mdig03".to_vec();
+
+        // Case A: an initialized ZERO counter -> RefusedEmpty (decision 3).
+        let dpos_a = BlockPos {
+            x: 71,
+            y: 63,
+            z: 19,
+        };
+        seed_deposit_meta(
+            dpos_a,
+            vec![
+                ("ore_type", "factuanti:ore_iron"),
+                ("ore_purity", "50"),
+                ("ore_max", "3000"),
+                ("ore_remaining", "0"),
+            ],
+        );
+        seed_player_main(&player_key, 32, &[]);
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [manual_dig_op(dpos_a, &player_key, "factuanti:ore_iron")];
+        let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut player_buf: [FactoryPlayerWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: meta_buf.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+            player_writes: player_buf.as_mut_ptr(),
+            player_write_count: 0,
+            player_writes_cap: 16,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 1, "the initialized-zero dig is refused");
+        assert_eq!(prep.manual_dig_decision, 3, "RefusedEmpty");
+        assert_eq!(prep.player_write_count, 0);
+        assert_eq!(prep.meta_write_count, 0);
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // Case B: an UNINITIALIZED deposit is NOT empty — it first-use
+        // initializes and applies (decision 1).
+        let dpos_b = BlockPos {
+            x: 72,
+            y: 63,
+            z: 19,
+        };
+        seed_deposit_meta(dpos_b, vec![]);
+        seed_player_main(&player_key, 32, &[]);
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops_b = [manual_dig_op(dpos_b, &player_key, "factuanti:ore_iron")];
+        let mut meta_buf_b: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut player_buf_b: [FactoryPlayerWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf_b: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut writes_buf_b: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut prep_b = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf_b.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf_b.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: meta_buf_b.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+            player_writes: player_buf_b.as_mut_ptr(),
+            player_write_count: 0,
+            player_writes_cap: 16,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops_b.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep_b,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(
+            prep_b.status, 0,
+            "the uninitialized dig applies (not empty)"
+        );
+        assert_eq!(prep_b.manual_dig_decision, 1, "Extract");
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// F07 manual dig (guide 11a F07 §6 test 4, exhaustion): a manual dig that
+    /// brings an initialized deposit to its initialized zero marks it exhausted
+    /// and the commit clears every miner targeting it
+    /// (`factory_clear_miners_targeting_locked`) — an exhausted deposit stops
+    /// all attached drills.
+    #[test]
+    fn manual_dig_batch_exhaustion_clears_targeting_miners() {
+        let world = TempWorld::new("mdig_exhaust");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        // A drill over an initialized deposit holding exactly 1 unit:
+        // `dpos = mpos - Y`, so the drill at `mpos` targets `dpos`.
+        let mpos = BlockPos {
+            x: 81,
+            y: 64,
+            z: 13,
+        };
+        let dpos = BlockPos {
+            x: 81,
+            y: 63,
+            z: 13,
+        };
+        let raw_item_id =
+            crate::content::item_registry().name_to_id("factuanti:raw_iron_ore_normal");
+        assert!(unsafe { factory_add_machine(handle, mpos.x, mpos.y, mpos.z, 0) });
+        assert!(unsafe {
+            factory_set_miner_target(handle, mpos.x, mpos.y, mpos.z, raw_item_id, 3000, 50)
+        });
+        // The drill targets the deposit (non-zero) before the dig.
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            assert_ne!(
+                sim.get_machine(mpos).unwrap().miner_target_item,
+                0,
+                "the drill targets the deposit before the dig"
+            );
+        }
+
+        // An initialized deposit with 1 unit: one manual dig exhausts it.
+        let player_key = b"mdig05".to_vec();
+        seed_deposit_meta(
+            dpos,
+            vec![
+                ("ore_type", "factuanti:ore_iron"),
+                ("ore_purity", "50"),
+                ("ore_max", "3000"),
+                ("ore_remaining", "1"),
+            ],
+        );
+        seed_player_main(&player_key, 32, &[]);
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [manual_dig_op(dpos, &player_key, "factuanti:ore_iron")];
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut player_buf: [FactoryPlayerWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: meta_buf.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+            player_writes: player_buf.as_mut_ptr(),
+            player_write_count: 0,
+            player_writes_cap: 16,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the exhausting dig applies");
+        assert_eq!(prep.manual_dig_decision, 1, "Extract");
+        assert_eq!(prep.manual_dig_exhausted, 1, "the dig exhausts the deposit");
+
+        let batch_id = prep.batch_id;
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, batch_id) },
+            PERSIST_STATUS_OK
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // The commit cleared the drill targeting the exhausted deposit.
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            assert_eq!(
+                sim.get_machine(mpos).unwrap().miner_target_item,
+                0,
+                "the exhausted deposit clears the targeting drill"
+            );
+        }
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
     #[test]
     fn batch_cas_revalidation_detects_native_change() {
         let world = TempWorld::new("cas");
@@ -4773,7 +5890,7 @@ mod ffi_persistence_tests {
             x: pos.x,
             y: pos.y,
             z: pos.z,
-            _pad: 0,
+            ..Default::default()
         }];
         let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
         let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
@@ -4790,6 +5907,11 @@ mod ffi_persistence_tests {
             meta_writes: std::ptr::null_mut(),
             meta_write_count: 0,
             meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
         };
         let st = unsafe {
             factory_batch_prepare_locked(

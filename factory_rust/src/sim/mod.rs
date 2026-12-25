@@ -765,6 +765,27 @@ impl FactorySim {
         self.discovered_ores.insert(ore_item_id);
     }
 
+    /// F07 manual-dig exhaustion (`factory_clear_miners_targeting_locked`):
+    /// clear the target of every drill standing over `deposit_pos` (a drill at
+    /// `deposit_pos + Y` targets the deposit below it). An exhausted deposit
+    /// (initialized zero counter) stops all attached drills: their derived
+    /// mirror target is cleared so they neither extract nor keep cycling on a
+    /// dead deposit. Derived state only — the native counter stays the storage
+    /// of record, so conservation holds regardless of this cleanup.
+    pub fn clear_miners_targeting_deposit(&mut self, deposit_pos: BlockPos) {
+        let miner_pos = BlockPos {
+            x: deposit_pos.x,
+            y: deposit_pos.y + 1,
+            z: deposit_pos.z,
+        };
+        if let Some(machine) = self.machines.get_mut(&miner_pos) {
+            if machine.machine_type == MachineType::Miner {
+                machine.miner_target_item = 0;
+                machine.miner_ore_remaining = 0;
+            }
+        }
+    }
+
     /// BuildMachine milestone: a factory node was placed.
     pub fn note_node_built(&mut self, node_name: &str) {
         self.built_machines.insert(node_name.to_owned());
@@ -1646,6 +1667,163 @@ impl FactorySim {
         }
     }
 
+    /// F07: dry-run one manual dig against the NATIVE deposit state and the
+    /// player's COMPLETE inventory. Pure rule: it mutates neither the native
+    /// stores nor the simulation nor the player inventory — the drained batch
+    /// applies the returned poststate under `SimWriteTransaction` and commits
+    /// only the actual durable result.
+    ///
+    /// `ore_name` is the dug deposit node name (the C++ reads it from the node
+    /// being dug); `native` carries the four deposit metadata fields (each
+    /// `None` = absent); `inventory` is the digger's complete player inventory
+    /// snapshot; `world_seed` is `None` until the adapter supplies it (an
+    /// Uninitialized deposit then fails closed rather than deriving a candidate
+    /// from a wrong seed).
+    ///
+    /// Decision rules (guide 11a F07 step 9):
+    /// - classify the deposit through the single `deposit_amount_from_metadata`
+    ///   authority (Initialized / Uninitialized / corrupt);
+    /// - an Uninitialized deposit derives its attempt-local
+    ///   `DepositInitCandidate` (first-use init, `remaining = max`); a corrupt
+    ///   one is refused (never completed/clamped);
+    /// - only an initialized ZERO counter is `RefusedEmpty` (Uninitialized is
+    ///   not empty);
+    /// - the fixed 1-base-unit yield (`MANUAL_DIG_UNITS`, the drill
+    ///   `OreYield`) is preflighted against the COMPLETE inventory with the F03
+    ///   stack limits: a leftover refuses the whole dig
+    ///   (`RefusedInventoryFull`) before any mutation.
+    pub fn dry_run_manual_dig(
+        &self,
+        deposit_pos: BlockPos,
+        ore_name: &str,
+        native: &NativeDepositState,
+        inventory: &persistence::native_store::PlayerStore,
+        world_seed: Option<u64>,
+    ) -> ManualDigDryRun {
+        use crate::content::ores::{
+            deposit_amount_from_metadata, deposit_init_candidate, parse_ore_identity,
+            plan_manual_dig, raw_item_name, DepositAmount, OreDigDecision, MANUAL_DIG_UNITS,
+        };
+        use crate::sim::persistence::operation_results::{
+            OP_STATUS_APPLIED, OP_STATUS_INVALID, OP_STATUS_REFUSED_NO_INPUT,
+            OP_STATUS_REFUSED_OUTPUT_FULL,
+        };
+
+        // F07 manual-dig decisions (the out-pod `manual_dig_decision` field):
+        // 0 = none/corrupt, 1 = Extract, 2 = RefusedInventoryFull,
+        // 3 = RefusedEmpty.
+        let refuse = |status: u32, decision: u32| ManualDigDryRun {
+            status,
+            decision,
+            poststate: None,
+        };
+
+        // The dug node must resolve to a known deposit identity (fail closed).
+        let Some(identity) = parse_ore_identity(ore_name) else {
+            return refuse(OP_STATUS_INVALID, 0);
+        };
+        let deposit_ore = identity.canonical_base_node;
+
+        // Classify the native counter through the single authority.
+        let amount = deposit_amount_from_metadata(
+            native.ore_type.as_deref(),
+            native.ore_purity.as_deref(),
+            native.ore_max.as_deref(),
+            native.ore_remaining.as_deref(),
+        );
+        let (purity, max, remaining, first_use) = match amount {
+            DepositAmount::Initialized {
+                purity,
+                max,
+                remaining,
+            } => {
+                // Revalidate identity: the native `ore_type` must be THIS
+                // deposit (a mismatch is corrupt, never silently repaired).
+                if native.ore_type.as_deref() != Some(deposit_ore) {
+                    return refuse(OP_STATUS_INVALID, 0);
+                }
+                if remaining == 0 {
+                    // Initialized zero: exhausted, refuse without mutation.
+                    return refuse(OP_STATUS_REFUSED_NO_INPUT, 3);
+                }
+                (purity, max, remaining, false)
+            }
+            DepositAmount::Uninitialized => {
+                // First-use init: derive the attempt-local candidate. Fail
+                // closed when the seed is not yet supplied.
+                let Some(seed) = world_seed else {
+                    return refuse(OP_STATUS_INVALID, 0);
+                };
+                let Some(candidate) = deposit_init_candidate(
+                    seed,
+                    deposit_pos.x,
+                    deposit_pos.y,
+                    deposit_pos.z,
+                    deposit_ore,
+                ) else {
+                    return refuse(OP_STATUS_INVALID, 0);
+                };
+                (candidate.purity, candidate.max, candidate.max, true)
+            }
+            // Corrupt/partial metadata: quarantine path; never completed,
+            // clamped or treated as empty/uninitialized.
+            DepositAmount::Invalid => return refuse(OP_STATUS_INVALID, 0),
+        };
+
+        // Resolve the raw grade drop item. Every canonical deposit has a raw
+        // mapping (validated by `parse_ore_identity`), so this is defensive;
+        // a gap is a content bug and fails closed.
+        let Some(drop_name) = raw_item_name(deposit_ore, purity) else {
+            return refuse(OP_STATUS_INVALID, 0);
+        };
+        let drop_item = content::item_registry().name_to_id(&drop_name);
+        if drop_item == 0 {
+            return refuse(OP_STATUS_INVALID, 0);
+        }
+
+        // Preflight the FULL 1-unit yield against the COMPLETE inventory (the
+        // pure conservation rule): a leftover refuses the whole dig before any
+        // mutation — never drop a leftover, never decrement first.
+        let units = MANUAL_DIG_UNITS.unsigned_abs();
+        let inventory_fits = simulate_manual_dig_yield(inventory, drop_item, units);
+
+        // The decision, the new counter and the exhaustion flag come from the
+        // SINGLE manual-dig plan authority (`plan_manual_dig`), keeping the dig
+        // decision consistent with the conservative extraction rule: an
+        // initialized-zero counter is the only empty, and the full yield must
+        // fit or the dig is refused before any mutation.
+        let plan = plan_manual_dig(remaining as i32, purity, deposit_ore, inventory_fits);
+        match plan.decision {
+            OreDigDecision::Extract => {
+                // The yield fits: compute the postimage slot writes (the same
+                // conservation rule, now returning the placement).
+                let player_writes = match manual_dig_yield_writes(inventory, drop_item, units) {
+                    Some(w) => w,
+                    None => return refuse(OP_STATUS_REFUSED_OUTPUT_FULL, 2),
+                };
+                ManualDigDryRun {
+                    status: OP_STATUS_APPLIED,
+                    decision: 1,
+                    poststate: Some(ManualDigPoststate {
+                        player_writes,
+                        deposit_ore_type: deposit_ore.to_string(),
+                        deposit_purity: purity,
+                        deposit_max: max,
+                        deposit_remaining: plan.new_remaining.max(0) as u32,
+                        first_use,
+                        exhausts: plan.exhausts,
+                        discover_base_item: identity.base_resource_item,
+                    }),
+                }
+            }
+            OreDigDecision::RefuseInventoryFull => refuse(OP_STATUS_REFUSED_OUTPUT_FULL, 2),
+            OreDigDecision::RefusedEmpty => refuse(OP_STATUS_REFUSED_NO_INPUT, 3),
+            // NotAnOre is unreachable (ore_name validated by parse_ore_identity
+            // above); fail closed regardless.
+            OreDigDecision::NotAnOre => refuse(OP_STATUS_INVALID, 0),
+        }
+    }
+
     /// Rebuild the chunk indexes from the live maps (restore may insert
     /// entries the incremental index paths never saw; duplicates would
     /// corrupt tick iteration).
@@ -2023,6 +2201,133 @@ pub struct MinerExtractPoststate {
 pub struct MinerExtractDryRun {
     pub status: u32,
     pub poststate: Option<MinerExtractPoststate>,
+}
+
+/// The validated poststate of one manual dig (F07 §4.6 operation result
+/// payload). `player_writes` carries the full postimage slot values for the
+/// player "main" list (the yield placement); the deposit fields carry the
+/// native counter poststate for the metadata write. The batch applies this
+/// under `SimWriteTransaction` and commits only the actual durable result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualDigPoststate {
+    /// `(slot_index, item_id, count)` full-slot postimage values for the
+    /// player "main" list — the 1-unit yield placement (mirrors the engine
+    /// `InventoryList::addItem` placement under the F03 stack limits).
+    pub player_writes: Vec<(u32, u16, u32)>,
+    /// The canonical base ore node (the metadata `ore_type` value).
+    pub deposit_ore_type: String,
+    /// The deposit purity (25/50/75/100).
+    pub deposit_purity: u8,
+    /// The deposit capacity.
+    pub deposit_max: u32,
+    /// The native `ore_remaining` after the dig (`max - 1` on first use, else
+    /// `remaining - 1`).
+    pub deposit_remaining: u32,
+    /// True when this dig is the deposit's first extraction (first-use init:
+    /// the postimage writes all four metadata fields).
+    pub first_use: bool,
+    /// True when the dig reaches an initialized zero counter (exhausted).
+    pub exhausts: bool,
+    /// The DiscoverOre canonical BASE resource item id.
+    pub discover_base_item: u16,
+}
+
+/// The result of one manual-dig dry run: the status (`OP_STATUS_*`), the F07
+/// manual-dig decision (0 = none/corrupt, 1 = Extract, 2 =
+/// RefusedInventoryFull, 3 = RefusedEmpty) and the poststate when applied.
+#[derive(Debug, Clone)]
+pub struct ManualDigDryRun {
+    pub status: u32,
+    pub decision: u32,
+    pub poststate: Option<ManualDigPoststate>,
+}
+
+/// F07 manual dig: does the player's COMPLETE inventory accept the whole
+/// `units` yield of `drop_item`? Pure conservation rule — it mutates nothing
+/// and returns `true` only when every unit fits (never split/truncate/drop a
+/// leftover). Delegates to [`manual_dig_yield_writes`].
+pub fn simulate_manual_dig_yield(
+    inventory: &persistence::native_store::PlayerStore,
+    drop_item: u16,
+    units: u32,
+) -> bool {
+    manual_dig_yield_writes(inventory, drop_item, units).is_some()
+}
+
+/// F07 manual dig: the postimage slot writes that adding `units` of
+/// `drop_item` to the player's "main" list produces (full slot values), or
+/// `None` when the whole yield does not fit. Mirrors the engine
+/// `InventoryList::addItem` placement — first merge into existing stacks of
+/// the same item that have room (F03 registry stack limits), then empty slots
+/// — so the batch postimage matches what the engine would store. A `units`
+/// of 0 yields no writes (`Some(empty)`); an unknown item fails closed
+/// (`None`).
+pub fn manual_dig_yield_writes(
+    inventory: &persistence::native_store::PlayerStore,
+    drop_item: u16,
+    units: u32,
+) -> Option<Vec<(u32, u16, u32)>> {
+    if units == 0 {
+        return Some(Vec::new());
+    }
+    let limit = stack_limit(drop_item);
+    if limit == 0 {
+        // Unknown item: fail closed (never fabricate a ceiling).
+        return None;
+    }
+    let limit = u64::from(limit);
+    let main = inventory.touched_lists.iter().find(|l| l.name == b"main")?;
+    // Work on a copy of the main list's slots as (slot_index, item_id, count).
+    let mut slots: Vec<(u32, u16, u64)> = main
+        .touched_slots
+        .iter()
+        .map(|s| (s.slot_index, s.item_id as u16, u64::from(s.count)))
+        .collect();
+    let mut remaining = u64::from(units);
+    // Pass 1: merge into existing stacks of the same item that have room.
+    for slot in slots.iter_mut() {
+        if remaining == 0 {
+            break;
+        }
+        let (_, item, count) = *slot;
+        if item == drop_item && count > 0 && count < limit {
+            let free = limit - count;
+            if free >= remaining {
+                slot.2 = count + remaining;
+                remaining = 0;
+            } else {
+                slot.2 = limit;
+                remaining -= free;
+            }
+        }
+    }
+    // Pass 2: empty slots.
+    if remaining > 0 {
+        for slot in slots.iter_mut() {
+            if remaining == 0 {
+                break;
+            }
+            let (idx, item, count) = *slot;
+            if item == 0 || count == 0 {
+                let can = limit.min(remaining);
+                *slot = (idx, drop_item, can);
+                remaining -= can;
+            }
+        }
+    }
+    if remaining > 0 {
+        // The whole yield does not fit: RefusedInventoryFull.
+        return None;
+    }
+    // Emit the changed slots as (slot_index, item_id, count) writes.
+    let mut writes = Vec::new();
+    for (orig, post) in main.touched_slots.iter().zip(slots.iter()) {
+        let (_pi, pid, pc) = *post;
+        if orig.item_id as u16 != pid || u64::from(orig.count) != pc {
+            writes.push((orig.slot_index, pid, pc as u32));
+        }
+    }
+    Some(writes)
 }
 
 /// What a restore applied (bounded counters; the adapter logs them).

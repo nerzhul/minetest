@@ -524,6 +524,215 @@ fn miner_extract_output_full_holds_the_deposit() {
     );
 }
 
+// === F07: manual-dig rule — Rust owns the dig DECISION (full-inventory
+// preflight, first-use init, depletion, discovery); the engine keeps inventory
+// STORAGE. The yield simulation is a pure conservation rule: the whole 1-unit
+// yield must fit the COMPLETE inventory or the dig is refused before mutation.
+
+use super::persistence::native_store::{InventorySlot, ItemMetadata, PlayerList, PlayerStore};
+
+/// A player inventory with a single "main" list of `size` slots; `filled`
+/// carries the `(slot_index, item_id, count)` of the occupied slots (every
+/// other slot is empty).
+fn player_inventory(size: u32, filled: &[(u32, u16, u32)]) -> PlayerStore {
+    let slots: Vec<InventorySlot> = (0..size)
+        .map(|i| {
+            let mut slot = InventorySlot {
+                slot_index: i,
+                item_id: 0,
+                count: 0,
+                item_metadata: ItemMetadata::default(),
+            };
+            for &(si, iid, cnt) in filled {
+                if si == i {
+                    slot.item_id = iid as u32;
+                    slot.count = cnt;
+                }
+            }
+            slot
+        })
+        .collect();
+    PlayerStore {
+        version: 1,
+        touched_lists: vec![PlayerList {
+            name: b"main".to_vec(),
+            list_size: size,
+            touched_slots: slots,
+        }],
+    }
+}
+
+fn raw_iron_normal_id() -> u16 {
+    crate::content::item_registry().name_to_id("factuanti:raw_iron_ore_normal")
+}
+
+#[test]
+fn manual_dig_yield_preflight_fits_and_refuses() {
+    let drop = ITEM_RAW_COAL_IMPURE; // stack_limit 999
+                                     // An empty inventory accepts the yield (an empty slot).
+    let inv = player_inventory(32, &[]);
+    assert!(super::simulate_manual_dig_yield(&inv, drop, 1));
+    // A stack with room accepts it (merge).
+    let inv = player_inventory(32, &[(0, drop, 5)]);
+    assert!(super::simulate_manual_dig_yield(&inv, drop, 1));
+    // Every slot at the registry limit: the yield does not fit -> refused.
+    let limit = stack_limit(drop);
+    let full: Vec<(u32, u16, u32)> = (0..32).map(|i| (i, drop, limit)).collect();
+    let inv = player_inventory(32, &full);
+    assert!(!super::simulate_manual_dig_yield(&inv, drop, 1));
+    // A multi-unit yield with only partial room and NO empty slot to absorb
+    // the leftover refuses the WHOLE yield (conservation: never split off or
+    // drop a leftover). 31 slots at the limit + 1 slot with 2 free = 2 free
+    // total, less than the 3-unit yield.
+    let mut partial: Vec<(u32, u16, u32)> = (0..31).map(|i| (i, drop, limit)).collect();
+    partial.push((31, drop, limit - 2));
+    let inv = player_inventory(32, &partial);
+    assert!(!super::simulate_manual_dig_yield(&inv, drop, 3));
+}
+
+#[test]
+fn manual_dig_yield_writes_merge_then_use_empty_slot() {
+    let drop = ITEM_RAW_COAL_IMPURE;
+    // Merge into the existing stack with room.
+    let inv = player_inventory(32, &[(0, drop, 5)]);
+    let writes = super::manual_dig_yield_writes(&inv, drop, 1).expect("fits");
+    assert_eq!(writes, vec![(0, drop, 6)], "merges into the existing stack");
+    // No room in existing stacks -> the first empty slot takes the yield.
+    let limit = stack_limit(drop);
+    let inv = player_inventory(32, &[(0, drop, limit)]);
+    let writes = super::manual_dig_yield_writes(&inv, drop, 1).expect("fits");
+    assert_eq!(writes, vec![(1, drop, 1)], "uses the next empty slot");
+    // Zero units -> no writes.
+    let inv = player_inventory(32, &[]);
+    assert_eq!(
+        super::manual_dig_yield_writes(&inv, drop, 0).unwrap().len(),
+        0
+    );
+    // An unknown item fails closed (no fabricated ceiling).
+    let inv = player_inventory(32, &[]);
+    assert!(super::manual_dig_yield_writes(&inv, 65535, 1).is_none());
+}
+
+#[test]
+fn manual_dig_initialized_decrements_and_places_yield() {
+    let sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    let inv = player_inventory(32, &[]);
+    let run = sim.dry_run_manual_dig(
+        pos,
+        "factuanti:ore_iron",
+        &iron_deposit_native("100"),
+        &inv,
+        Some(12345),
+    );
+    assert_eq!(run.status, OP_STATUS_APPLIED);
+    assert_eq!(run.decision, 1, "Extract");
+    let post = run.poststate.expect("applied dig carries a poststate");
+    assert_eq!(post.deposit_remaining, 99, "decrements by the 1-unit yield");
+    assert!(!post.first_use);
+    assert!(!post.exhausts);
+    assert_eq!(post.deposit_ore_type, "factuanti:ore_iron");
+    // The yield is the iron normal-grade raw item in an empty slot.
+    assert_eq!(post.player_writes, vec![(0, raw_iron_normal_id(), 1)]);
+    // Discovery carries the canonical BASE resource id (never a raw grade).
+    assert_eq!(post.discover_base_item, 10, "iron base resource item");
+}
+
+#[test]
+fn manual_dig_first_use_initializes_atomically() {
+    let sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    // Uninitialized (every field absent): the first dig derives the candidate
+    // and commits it together with the decrement (remaining = max - 1).
+    let inv = player_inventory(32, &[]);
+    let run = sim.dry_run_manual_dig(
+        pos,
+        "factuanti:ore_iron",
+        &NativeDepositState::default(),
+        &inv,
+        Some(12345),
+    );
+    assert_eq!(run.status, OP_STATUS_APPLIED);
+    let post = run.poststate.expect("first-use dig applies");
+    assert!(post.first_use, "uninitialized -> first-use init");
+    assert_eq!(post.deposit_ore_type, "factuanti:ore_iron");
+    assert_eq!(post.deposit_max, 3000, "iron initial_amount");
+    assert_eq!(post.deposit_remaining, post.deposit_max - 1);
+    assert!(!post.exhausts);
+}
+
+#[test]
+fn manual_dig_refusals_are_typed_and_mutation_free() {
+    let sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    let inv = player_inventory(32, &[]);
+    // Initialized zero -> RefusedEmpty (only an initialized zero is empty).
+    let run = sim.dry_run_manual_dig(
+        pos,
+        "factuanti:ore_iron",
+        &iron_deposit_native("0"),
+        &inv,
+        Some(12345),
+    );
+    assert_eq!(run.status, OP_STATUS_REFUSED_NO_INPUT);
+    assert_eq!(run.decision, 3);
+    assert!(run.poststate.is_none());
+    // Uninitialized WITHOUT a seed -> fail closed (never a wrong-seed init).
+    let run = sim.dry_run_manual_dig(
+        pos,
+        "factuanti:ore_iron",
+        &NativeDepositState::default(),
+        &inv,
+        None,
+    );
+    assert_eq!(run.status, OP_STATUS_INVALID);
+    assert_eq!(run.decision, 0);
+    // Corrupt (partial metadata) -> INVALID, never completed/clamped/empty.
+    let corrupt = NativeDepositState {
+        ore_type: Some("factuanti:ore_iron".to_string()),
+        ore_purity: Some("50".to_string()),
+        ore_max: Some("1000".to_string()),
+        ore_remaining: None,
+    };
+    let run = sim.dry_run_manual_dig(pos, "factuanti:ore_iron", &corrupt, &inv, Some(12345));
+    assert_eq!(run.status, OP_STATUS_INVALID);
+    assert_eq!(run.decision, 0);
+    // Full inventory -> RefusedInventoryFull (refuse before any mutation).
+    let drop = raw_iron_normal_id();
+    let limit = stack_limit(drop);
+    let full: Vec<(u32, u16, u32)> = (0..32).map(|i| (i, drop, limit)).collect();
+    let full_inv = player_inventory(32, &full);
+    let run = sim.dry_run_manual_dig(
+        pos,
+        "factuanti:ore_iron",
+        &iron_deposit_native("100"),
+        &full_inv,
+        Some(12345),
+    );
+    assert_eq!(run.status, OP_STATUS_REFUSED_OUTPUT_FULL);
+    assert_eq!(run.decision, 2);
+    assert!(run.poststate.is_none());
+}
+
+#[test]
+fn manual_dig_exhaustion_flags_the_last_unit() {
+    let sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    let inv = player_inventory(32, &[]);
+    // The last unit: remaining 1 -> 0, exhausts.
+    let run = sim.dry_run_manual_dig(
+        pos,
+        "factuanti:ore_iron",
+        &iron_deposit_native("1"),
+        &inv,
+        Some(12345),
+    );
+    assert_eq!(run.status, OP_STATUS_APPLIED);
+    let post = run.poststate.unwrap();
+    assert_eq!(post.deposit_remaining, 0);
+    assert!(post.exhausts, "the last unit exhausts the deposit");
+}
+
 #[test]
 fn furnace_no_input_state_delta() {
     let mut sim = sim_with_threads();

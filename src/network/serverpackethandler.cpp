@@ -1206,13 +1206,23 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 			// Factuanti: engine-side default dig for factory nodes. These
 			// are registered from Rust and have no Lua on_dig callback, so
 			// without this the miner would remove nothing. Ore deposits
-			// follow the conservative F07 rule (one unit, node kept until
-			// exhausted); the refusal below leaves everything unchanged.
-			if (!dig_handled && m_factory_bridge && m_env) {
+			// route through the locked drained batch (F07): Rust owns the dig
+			// decision and the engine applies the player yield + deposit
+			// counter postimages atomically; the refusal below leaves
+			// everything unchanged.
+			if (!dig_handled && m_factory_bridge && m_env && m_persistence) {
 				const factuanti::FactuantiDigResult dig_result =
 						factuanti::digFactuantiNode(m_env, playersao,
-								p_under, m_factory_bridge.get());
+								p_under, m_factory_bridge.get(),
+								m_persistence.get());
 				if (dig_result ==
+						factuanti::FactuantiDigResult::OreExtracted) {
+					// The batch applied the player yield atomically; resync
+					// the client inventory so the mined item is visible. The
+					// ore node is kept, so the prediction fixup below reverts
+					// the client's (wrong) removal prediction honestly.
+					SendInventory(player, true);
+				} else if (dig_result ==
 						factuanti::FactuantiDigResult::RefusedInventoryFull) {
 					// The full yield does not fit: nothing was mutated, so
 					// tell the player and resync the inventory. The ore node
@@ -1223,6 +1233,9 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 							L"Inventory full — ore deposit left unchanged."));
 					SendInventory(player, true);
 				}
+				// RefusedEmpty / corrupt / non-committed: fail closed, no
+				// mutation, node kept — the fixup below reverts the predicted
+				// removal (no chat: not an inventory refusal).
 			}
 #endif
 		}

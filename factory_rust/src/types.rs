@@ -350,8 +350,12 @@ pub type FactoryStoreApplierFn = unsafe extern "C" fn(
 ) -> u8;
 
 /// One drained-batch hint (F04/F08 §0.3), collected OUTSIDE the locks.
-/// `kind` 1 = RecipeCycleOperation (a machine cycle completed). Positions are
-/// machine block positions.
+/// `kind` 1 = RecipeCycleOperation (a machine cycle completed), 2 =
+/// ManualDigOperation (F07: a player manual dig), 3 = MinerExtractOperation
+/// (F07: a drill extraction). Positions are the machine/deposit block
+/// positions. The `player_key`/`ore_name` fields carry the ManualDig
+/// operation's digger identity and dug deposit node name (zero for every
+/// other kind).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FactoryBatchOpPod {
@@ -360,6 +364,56 @@ pub struct FactoryBatchOpPod {
     pub y: i16,
     pub z: i16,
     pub _pad: u16,
+    /// F07 manual dig: the canonical player store key length (the player
+    /// name, UTF-8); 0 for every other kind. A key of 0 (or longer than the
+    /// buffer) fails the dig closed.
+    pub player_key_len: u32,
+    /// F07 manual dig: the canonical player store key (the player name).
+    pub player_key: [u8; 64],
+    /// F07 manual dig: the dug ore deposit node name length; 0 for every
+    /// other kind.
+    pub ore_name_len: u32,
+    /// F07 manual dig: the dug ore deposit node name (e.g.
+    /// "factuanti:ore_iron"). Rust validates it through the single
+    /// `OreIdentity` authority (fail closed on an unknown/truncated name).
+    pub ore_name: [u8; 32],
+}
+
+impl Default for FactoryBatchOpPod {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            _pad: 0,
+            player_key_len: 0,
+            player_key: [0u8; 64],
+            ore_name_len: 0,
+            ore_name: [0u8; 32],
+        }
+    }
+}
+
+/// One native PLAYER inventory write of the approved poststate (F07 manual
+/// dig): the full slot value for (list, slot) of the player identified by
+/// `player_key`. `list_name` is NUL-terminated ("main"); the C++ sets the
+/// player stack to exactly this value (the native-wins apply pattern shared
+/// with `FactoryInvWritePod`). `player_key` is the canonical player store key
+/// (the player name, UTF-8).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryPlayerWritePod {
+    /// The canonical player store key length (the player name).
+    pub player_key_len: u32,
+    /// The canonical player store key (the player name, UTF-8).
+    pub player_key: [u8; 64],
+    /// NUL-terminated destination list name ("main").
+    pub list_name: [u8; 16],
+    pub slot_index: u32,
+    pub item_id: u32,
+    pub count: u32,
+    pub _pad: u32,
 }
 
 /// One native inventory write of the approved poststate: the full slot value
@@ -402,12 +456,14 @@ pub struct FactoryMetaWritePod {
 /// One touched native store of a prepared batch (readback verification):
 /// the store identity plus the domain-separated postimage hash (§4.4) to
 /// verify after apply + grouped durable save. Map block keys are 12 bytes
-/// (3 × i32 LE block coordinates); player keys are the canonical player id.
+/// (3 × i32 LE block coordinates); player keys are the canonical player id
+/// (the player name, up to 64 bytes — the buffer must hold a full player name
+/// so the readback verification can re-capture the player store).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FactoryStoreRefPod {
     pub store_class: u32,
-    pub key: [u8; 24],
+    pub key: [u8; 64],
     pub key_len: u32,
     pub postimage_hash: [u8; 32],
 }
@@ -438,6 +494,20 @@ pub struct FactoryBatchPrepareOutPod {
     pub meta_writes: *mut FactoryMetaWritePod,
     pub meta_write_count: u32,
     pub meta_writes_cap: u32,
+    /// F07 manual dig: native PLAYER inventory writes of the approved
+    /// poststate (the 1-unit yield placed in the digger's "main" list).
+    /// Caller-owned `player_writes` buffer of `player_writes_cap` entries;
+    /// Rust fills at most the capacity.
+    pub player_writes: *mut FactoryPlayerWritePod,
+    pub player_write_count: u32,
+    pub player_writes_cap: u32,
+    /// F07 manual dig: the decision of the batch's `OP_KIND_MANUAL_DIG` op.
+    /// 0 = no manual dig / not applicable (or a corrupt deposit), 1 = Extract,
+    /// 2 = RefusedInventoryFull, 3 = RefusedEmpty. The C++ dig handler uses
+    /// this for the refusal chat + prediction fixup.
+    pub manual_dig_decision: u32,
+    /// 1 when the manual dig exhausted the deposit (initialized zero counter).
+    pub manual_dig_exhausted: u32,
 }
 
 /// The recovery result (F08 §6.1): scalars only — the Loaded path is applied
@@ -511,15 +581,17 @@ mod persistence_pod_layout_tests {
 
     #[test]
     fn batch_pod_layout() {
-        assert_eq!(std::mem::size_of::<FactoryBatchOpPod>(), 12);
+        assert_eq!(std::mem::size_of::<FactoryBatchOpPod>(), 116);
         assert_eq!(std::mem::align_of::<FactoryBatchOpPod>(), 4);
         assert_eq!(std::mem::size_of::<FactoryInvWritePod>(), 36);
         assert_eq!(std::mem::align_of::<FactoryInvWritePod>(), 4);
         assert_eq!(std::mem::size_of::<FactoryMetaWritePod>(), 64);
         assert_eq!(std::mem::align_of::<FactoryMetaWritePod>(), 4);
-        assert_eq!(std::mem::size_of::<FactoryStoreRefPod>(), 64);
+        assert_eq!(std::mem::size_of::<FactoryPlayerWritePod>(), 100);
+        assert_eq!(std::mem::align_of::<FactoryPlayerWritePod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryStoreRefPod>(), 104);
         assert_eq!(std::mem::align_of::<FactoryStoreRefPod>(), 4);
-        assert_eq!(std::mem::size_of::<FactoryBatchPrepareOutPod>(), 104);
+        assert_eq!(std::mem::size_of::<FactoryBatchPrepareOutPod>(), 128);
         assert_eq!(std::mem::align_of::<FactoryBatchPrepareOutPod>(), 8);
     }
 

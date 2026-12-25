@@ -15,6 +15,7 @@
 #include "factuanti/factory_bridge.h"
 #include "factuanti/factory_persistence.h"
 
+#include "exceptions.h"
 #include "gamedef.h"
 #include "inventory.h"
 #include "itemdef.h"
@@ -24,6 +25,8 @@
 #include "mapnode.h"
 #include "modifiedstate.h"
 #include "nodemetadata.h"
+#include "remoteplayer.h"
+#include "server/player_sao.h"
 #include "serverenvironment.h"
 #include "servermap.h"
 
@@ -116,9 +119,17 @@ uint8_t NativePersistenceAdapter::providerThunk(uint32_t store_class,
 	if (!self) {
 		return 0;
 	}
+	if (store_class == 1) {
+		// F07 manual dig: serve the digger's COMPLETE player inventory store
+		// (key = the canonical player id, the player name).
+		FactoryRawPlayerPod pod;
+		if (self->capturePlayer(key, key_len, pod) == 0) {
+			return 0;
+		}
+		*out_player = pod;
+		return 1;
+	}
 	if (store_class != 0) {
-		// Player stores: untouched in the WP1 batch path (machine cycles
-		// never touch player inventories). Fail closed.
 		return 0;
 	}
 	FactoryRawMapBlockPod pod;
@@ -265,6 +276,80 @@ uint8_t NativePersistenceAdapter::captureMapBlock(const uint8_t *key,
 	return 1;
 }
 
+// === Provider: capture the player's COMPLETE inventory (F07 manual dig) ======
+
+uint8_t NativePersistenceAdapter::capturePlayer(const uint8_t *key,
+		uint32_t key_len, FactoryRawPlayerPod &out)
+{
+	if (!m_env || !key || key_len == 0 || key_len > 64) {
+		return 0;
+	}
+	const std::string name(reinterpret_cast<const char *>(key), key_len);
+	RemotePlayer *player = m_env->getPlayer(name);
+	if (!player) {
+		return 0;
+	}
+	PlayerSAO *sao = player->getPlayerSAO();
+	if (!sao) {
+		return 0;
+	}
+	Inventory *inv = sao->getInventory();
+	if (!inv) {
+		return 0;
+	}
+	// Capture EVERY list and EVERY slot (the preflight needs the COMPLETE
+	// inventory, not the touched-only `PlayerStore`). Plain list names
+	// ("main"/"hand"); the scratch vectors keep the POD pointers stable.
+	m_list_names.clear();
+	m_slots.clear();
+	struct ListRange
+	{
+		uint32_t name_index;
+		uint32_t slot_start;
+		uint32_t slot_count;
+		uint32_t list_size;
+	};
+	std::vector<ListRange> list_ranges;
+	for (InventoryList *list : inv->getLists()) {
+		const std::string &list_name = list->getName();
+		m_list_names.emplace_back(list_name.begin(), list_name.end());
+		ListRange range;
+		range.name_index = m_list_names.size() - 1;
+		range.slot_start = m_slots.size();
+		range.list_size = list->getSize();
+		for (u32 i = 0; i < list->getSize(); ++i) {
+			const ItemStack &stack = list->getItem(i);
+			uint32_t item_id = 0;
+			if (!stack.empty() && !stack.name.empty()) {
+				item_id = factory_item_id_from_name(stack.name.c_str());
+			}
+			FactoryRawSlotPod slot;
+			slot.slot_index = i;
+			slot.item_id = item_id;
+			slot.count = stack.count;
+			slot._pad = 0;
+			m_slots.push_back(slot);
+		}
+		range.slot_count = m_slots.size() - range.slot_start;
+		list_ranges.push_back(range);
+	}
+	// Build the PODs now that every scratch vector is final (the pass-1 slots
+	// referenced storage that push_back may have reallocated).
+	m_lists.clear();
+	for (const auto &range : list_ranges) {
+		FactoryRawListPod pod;
+		pod.name = m_list_names[range.name_index].data();
+		pod.name_len = m_list_names[range.name_index].size();
+		pod.list_size = range.list_size;
+		pod.slot_count = range.slot_count;
+		pod.slots = m_slots.data() + range.slot_start;
+		m_lists.push_back(pod);
+	}
+	out.lists = m_lists.data();
+	out.list_count = m_lists.size();
+	return 1;
+}
+
 // === Applier: apply an approved postimage ====================================
 
 uint8_t NativePersistenceAdapter::applierThunk(uint32_t store_class,
@@ -275,6 +360,72 @@ uint8_t NativePersistenceAdapter::applierThunk(uint32_t store_class,
 	auto *ctx = static_cast<ApplyContext *>(user_data);
 	if (!ctx || !ctx->env) {
 		return 0;
+	}
+	if (store_class == 1) {
+		// F07 manual dig recovery: apply the player's COMPLETE inventory
+		// postimage (plain list names, e.g. "main") to the digger's Inventory
+		// and collect the player key for the grouped player-database save.
+		// Field-scoped: only differing slot values are written.
+		if (!player || key_len == 0 || key_len > 64) {
+			return 0;
+		}
+		const std::string name(reinterpret_cast<const char *>(key), key_len);
+		RemotePlayer *rp = ctx->env->getPlayer(name);
+		if (!rp) {
+			return 0;
+		}
+		PlayerSAO *sao = rp->getPlayerSAO();
+		if (!sao) {
+			return 0;
+		}
+		Inventory *inv = sao->getInventory();
+		if (!inv) {
+			return 0;
+		}
+		const IItemDefManager *itemdef =
+				ctx->env->getGameDef()->getItemDefManager();
+		for (uint32_t i = 0; i < player->list_count; ++i) {
+			const FactoryRawListPod &list_pod = player->lists[i];
+			const std::string list_name(
+					reinterpret_cast<const char *>(list_pod.name),
+					list_pod.name_len);
+			InventoryList *list = inv->getList(list_name);
+			if (!list && list_pod.slot_count > 0) {
+				list = inv->addList(list_name, list_pod.list_size);
+			}
+			if (!list) {
+				continue;
+			}
+			for (uint32_t j = 0; j < list_pod.slot_count; ++j) {
+				const FactoryRawSlotPod &slot_pod = list_pod.slots[j];
+				if (slot_pod.slot_index >= list->getSize()) {
+					continue;
+				}
+				ItemStack desired;
+				if (slot_pod.item_id != 0 && slot_pod.count != 0) {
+					const char *item_name =
+							factory_item_name(slot_pod.item_id);
+					if (!item_name) {
+						warningstream << "Factuanti: persistence: unknown item id "
+								<< slot_pod.item_id << std::endl;
+						continue;
+					}
+					desired = ItemStack(item_name, slot_pod.count, 0, itemdef);
+				}
+				const ItemStack &live = list->getItem(slot_pod.slot_index);
+				if (live.name != desired.name || live.count != desired.count) {
+					list->changeItem(slot_pod.slot_index, desired);
+				}
+			}
+		}
+		// Collect the player key for the grouped player save (recovery step 2).
+		std::vector<uint8_t> key_vec(key, key + key_len);
+		if (std::find(ctx->touched_player_keys.begin(),
+				ctx->touched_player_keys.end(), key_vec) ==
+				ctx->touched_player_keys.end()) {
+			ctx->touched_player_keys.push_back(std::move(key_vec));
+		}
+		return 1;
 	}
 	if (store_class != 0 || !map_block) {
 		return 0;
@@ -464,12 +615,20 @@ bool NativePersistenceAdapter::completePreparedRecovery()
 		}
 	}
 
-	// 2. The grouped per-database durable save (map database only in the
-	//    WP1 batch path): every touched block is saved as one group. An
-	//    engine save is acknowledged only after its durable write succeeds.
+	// 2. The grouped per-database durable save: every touched block is saved
+	//    as one map-database group, and (F07 manual dig) every touched player
+	//    as one player-database group. An engine save is acknowledged only
+	//    after its durable write succeeds.
 	if (!ctx.touched_blocks.empty()) {
 		if (!saveMapBlocks(ctx.touched_blocks)) {
 			errorstream << "Factuanti: persistence: grouped map save failed"
+					<< std::endl;
+			return false;
+		}
+	}
+	if (!ctx.touched_player_keys.empty()) {
+		if (!savePlayers(ctx.touched_player_keys)) {
+			errorstream << "Factuanti: persistence: grouped player save failed"
 					<< std::endl;
 			return false;
 		}
@@ -536,15 +695,19 @@ bool NativePersistenceAdapter::batchPrepare(
 	static std::vector<FactoryStoreRefPod> stores_storage;
 	static std::vector<FactoryInvWritePod> writes_storage;
 	static std::vector<FactoryMetaWritePod> meta_writes_storage;
+	static std::vector<FactoryPlayerWritePod> player_writes_storage;
 	stores_storage.resize(256);
 	writes_storage.resize(2048);
 	meta_writes_storage.resize(256);
+	player_writes_storage.resize(64);
 	out.stores = stores_storage.data();
 	out.stores_cap = stores_storage.size();
 	out.writes = writes_storage.data();
 	out.writes_cap = writes_storage.size();
 	out.meta_writes = meta_writes_storage.data();
 	out.meta_writes_cap = meta_writes_storage.size();
+	out.player_writes = player_writes_storage.data();
+	out.player_writes_cap = player_writes_storage.size();
 	// F07 first-use init: supply the world seed so the batch derives the
 	// deterministic init candidate for a deposit first extracted while
 	// Uninitialized. Idempotent (the seed is constant per world); setting it
@@ -569,7 +732,8 @@ bool NativePersistenceAdapter::batchCommit(uint64_t batch_id)
 }
 
 bool NativePersistenceAdapter::runDrainedBatch(
-		const std::vector<FactoryBatchOpPod> &hints)
+		const std::vector<FactoryBatchOpPod> &hints,
+		DrainedBatchOutcome *outcome)
 {
 	if (!m_handle || hints.empty()) {
 		return false;
@@ -586,10 +750,24 @@ bool NativePersistenceAdapter::runDrainedBatch(
 
 	// 1. Prepare: Rust dry-runs the hints, captures the native pre/postimages
 	//    and durably writes the prepared record. A refusal or an FFI error
-	//    leaves no durable mutation and nothing to commit.
+	//    leaves no durable mutation and nothing to commit. `batchPrepare` fills
+	//    `out` (status + the F07 manual-dig decision) even on a refusal, so the
+	//    dig handler can surface the decision.
 	FactoryBatchPrepareOutPod out;
 	if (!batchPrepare(hints, out)) {
+		if (outcome) {
+			outcome->committed = false;
+			outcome->prepare_status = out.status;
+			outcome->manual_dig_decision = out.manual_dig_decision;
+			outcome->manual_dig_exhausted = out.manual_dig_exhausted;
+		}
 		return false;
+	}
+	if (outcome) {
+		outcome->committed = false;
+		outcome->prepare_status = out.status;
+		outcome->manual_dig_decision = out.manual_dig_decision;
+		outcome->manual_dig_exhausted = out.manual_dig_exhausted;
 	}
 
 	// 2. Commit-time CAS revalidation: every touched store must still match
@@ -604,13 +782,16 @@ bool NativePersistenceAdapter::runDrainedBatch(
 		return false;
 	}
 
-	// 3. Apply the approved native writes (field-scoped, full slot values),
-	//    then the F07 deposit counter metadata writes.
+	// 3. Apply the approved native writes (field-scoped, full slot values):
+	//    machine inventories, the F07 deposit counter metadata and the F07
+	//    manual-dig PLAYER inventory yield.
 	applyWrites(out.writes, out.write_count);
 	applyMetaWrites(out.meta_writes, out.meta_write_count);
+	applyPlayerWrites(out.player_writes, out.player_write_count);
 
-	// 4. Grouped durable save of the touched map blocks (one database; the
-	//    engine save is acknowledged only after its durable write succeeds).
+	// 4. Grouped durable saves: the touched map blocks (one database) and the
+	//    touched players (the player database). The engine saves are
+	//    acknowledged only after their durable writes succeed.
 	const std::vector<v3s16> blocks = touchedBlocks(out.writes,
 			out.write_count, out.meta_writes, out.meta_write_count);
 	if (!blocks.empty() && !saveMapBlocks(blocks)) {
@@ -618,15 +799,36 @@ bool NativePersistenceAdapter::runDrainedBatch(
 				"batch left prepared, not committed" << std::endl;
 		return false;
 	}
+	// F07 manual dig: collect the distinct diggers from the player writes and
+	// durably save each player inventory (the yield is part of the batch).
+	std::vector<std::vector<uint8_t>> player_keys;
+	for (uint32_t i = 0; i < out.player_write_count; ++i) {
+		const FactoryPlayerWritePod &pw = out.player_writes[i];
+		if (pw.player_key_len == 0 || pw.player_key_len > 64) {
+			continue;
+		}
+		std::vector<uint8_t> key(pw.player_key,
+				pw.player_key + pw.player_key_len);
+		if (std::find(player_keys.begin(), player_keys.end(), key) ==
+				player_keys.end()) {
+			player_keys.push_back(std::move(key));
+		}
+	}
+	if (!player_keys.empty() && !savePlayers(player_keys)) {
+		errorstream << "Factuanti: persistence: grouped player save failed — "
+				"batch left prepared, not committed" << std::endl;
+		return false;
+	}
 
-	// 5. Readback verification: every touched store must hash to its recorded
-	//    postimage before the sole commit append.
+	// 5. Readback verification: every touched store (map block or player
+	//    inventory) must hash to its recorded postimage before the sole commit
+	//    append.
 	for (uint32_t i = 0; i < out.store_count; ++i) {
 		const FactoryStoreRefPod &ref = out.stores[i];
 		const std::vector<uint8_t> key(ref.key, ref.key + ref.key_len);
 		std::array<uint8_t, 32> expected;
 		std::memcpy(expected.data(), ref.postimage_hash, expected.size());
-		if (!verifyStoreHash(key, expected)) {
+		if (!verifyStoreHash(ref.store_class, key, expected)) {
 			errorstream << "Factuanti: persistence: readback verification "
 					"failed for store " << i << " — not committing"
 					<< std::endl;
@@ -636,7 +838,11 @@ bool NativePersistenceAdapter::runDrainedBatch(
 
 	// 6. The sole commit/close: append the committed record and apply the Rust
 	//    delta. The caller performs no second append/close.
-	return batchCommit(out.batch_id);
+	const bool committed = batchCommit(out.batch_id);
+	if (outcome) {
+		outcome->committed = committed;
+	}
+	return committed;
 }
 
 // === Native apply plan + grouped save ========================================
@@ -765,18 +971,131 @@ bool NativePersistenceAdapter::saveMapBlocks(
 	return true;
 }
 
-bool NativePersistenceAdapter::verifyStoreHash(const std::vector<uint8_t> &key,
-		const std::array<uint8_t, 32> &expected_hash)
+bool NativePersistenceAdapter::savePlayers(
+		const std::vector<std::vector<uint8_t>> &player_keys)
 {
-	if (!m_env || key.size() != 12) {
+	if (!m_env) {
 		return false;
 	}
-	FactoryRawMapBlockPod pod;
-	if (captureMapBlock(key.data(), key.size(), pod) == 0) {
+	// F07 manual dig: the grouped player-database save. Each key is a
+	// canonical player id (the player name); the engine save is acknowledged
+	// only after its durable write succeeds (a failure leaves the batch
+	// prepared, never committed).
+	for (const auto &key : player_keys) {
+		if (key.empty() || key.size() > 64) {
+			continue;
+		}
+		const std::string name(key.begin(), key.end());
+		RemotePlayer *player = m_env->getPlayer(name);
+		if (!player) {
+			warningstream << "Factuanti: persistence: player save targets an "
+					"unknown player '" << name << "'" << std::endl;
+			return false;
+		}
+		try {
+			m_env->savePlayer(player);
+		} catch (const DatabaseException &e) {
+			errorstream << "Factuanti: persistence: player save failed for '"
+					<< name << "': " << e.what() << std::endl;
+			return false;
+		}
+	}
+	return true;
+}
+
+uint32_t NativePersistenceAdapter::applyPlayerWrites(
+		const FactoryPlayerWritePod *writes, uint32_t count)
+{
+	if (!m_env || !writes) {
+		return 0;
+	}
+	const IItemDefManager *itemdef =
+			m_env->getGameDef()->getItemDefManager();
+	uint32_t applied = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		const FactoryPlayerWritePod &write = writes[i];
+		if (write.player_key_len == 0 || write.player_key_len > 64) {
+			continue;
+		}
+		const std::string name(
+				reinterpret_cast<const char *>(write.player_key),
+				write.player_key_len);
+		RemotePlayer *player = m_env->getPlayer(name);
+		if (!player) {
+			warningstream << "Factuanti: persistence: player write targets an "
+					"unknown player '" << name << "'" << std::endl;
+			continue;
+		}
+		PlayerSAO *sao = player->getPlayerSAO();
+		if (!sao) {
+			continue;
+		}
+		Inventory *inv = sao->getInventory();
+		if (!inv) {
+			continue;
+		}
+		std::string list_name(
+			reinterpret_cast<const char *>(write.list_name),
+				strnlen(reinterpret_cast<const char *>(write.list_name),
+						sizeof(write.list_name)));
+		if (list_name.empty()) {
+			continue;
+		}
+		InventoryList *list = inv->getList(list_name);
+		if (!list || write.slot_index >= list->getSize()) {
+			warningstream << "Factuanti: persistence: player write targets a "
+					"missing list/slot for '" << name << "'" << std::endl;
+			continue;
+		}
+		ItemStack desired;
+		if (write.item_id != 0 && write.count != 0) {
+			const char *item_name = factory_item_name(write.item_id);
+			if (!item_name) {
+				warningstream << "Factuanti: persistence: unknown item id "
+						<< write.item_id << std::endl;
+				continue;
+			}
+			desired = ItemStack(item_name, write.count, 0, itemdef);
+		}
+		const ItemStack &live = list->getItem(write.slot_index);
+		if (live.name != desired.name || live.count != desired.count) {
+			list->changeItem(write.slot_index, desired);
+			++applied;
+		}
+	}
+	return applied;
+}
+
+bool NativePersistenceAdapter::verifyStoreHash(uint32_t store_class,
+		const std::vector<uint8_t> &key,
+		const std::array<uint8_t, 32> &expected_hash)
+{
+	if (!m_env) {
 		return false;
 	}
 	uint8_t hash[32];
-	if (factory_canonical_store_hash(0, &pod, nullptr, hash) == 0) {
+	if (store_class == 0) {
+		if (key.size() != 12) {
+			return false;
+		}
+		FactoryRawMapBlockPod pod;
+		if (captureMapBlock(key.data(), key.size(), pod) == 0) {
+			return false;
+		}
+		if (factory_canonical_store_hash(0, &pod, nullptr, hash) == 0) {
+			return false;
+		}
+	} else if (store_class == 1) {
+		// F07 manual dig: re-capture the player's COMPLETE inventory store and
+		// hash it (the readback verification of the digger's postimage).
+		FactoryRawPlayerPod pod;
+		if (capturePlayer(key.data(), key.size(), pod) == 0) {
+			return false;
+		}
+		if (factory_canonical_store_hash(1, nullptr, &pod, hash) == 0) {
+			return false;
+		}
+	} else {
 		return false;
 	}
 	return std::memcmp(hash, expected_hash.data(), 32) == 0;

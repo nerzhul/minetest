@@ -352,6 +352,8 @@ struct InventoryAction;
 
 namespace factuanti {
 
+class NativePersistenceAdapter;
+
 /// Détermine le type de machine (MTP_*) à partir du nom du node.
 /// Retourne 255 si le nom ne correspond à aucune machine connue.
 uint8_t machineTypeFromNodeName(const std::string &name);
@@ -604,14 +606,19 @@ enum class FactuantiDigResult {
 /// enregistrés depuis Rust n'ont pas de callback Lua on_dig — sans ceci,
 /// les miner un node ne retirait rien.
 ///
-/// Ore deposits follow the conservative F07/6b.2 rule: one manual dig
-/// withdraws exactly one deposit unit (MANUAL_DIG_UNITS), yields one raw item
-/// of the deposit's purity grade, keeps the node until the native counter
-/// reaches zero (then it becomes stone and attached miners are cleared), and
-/// records discovery with the base resource id. When the player inventory
-/// cannot accept the full yield the dig is refused before any mutation
-/// (RefusedInventoryFull) so the caller can send a chat notice; a leftover is
-/// never dropped and the counter is never decremented first.
+/// Ore deposits route through the locked drained batch (F07): Rust is the
+/// single authority for the dig decision (full-inventory preflight, first-use
+/// init, depletion and discovery) and the engine keeps inventory storage — the
+/// batch applies the player yield + deposit counter postimages atomically under
+/// the batch CAS. One manual dig withdraws exactly one deposit unit
+/// (MANUAL_DIG_UNITS) and yields one raw item of the deposit's purity grade;
+/// the node is KEPT on every outcome (the node→stone transition is a separate
+/// increment), so the caller's prediction fixup reverts a predicted removal.
+/// When the player inventory cannot accept the full yield the dig is refused
+/// before any mutation (RefusedInventoryFull) so the caller can send a chat
+/// notice; a leftover is never dropped and the counter is never decremented
+/// first. `persistence` runs the batch; when null (or the batch fails closed)
+/// the dig is refused without mutation.
 ///
 /// Non-ore Factuanti nodes keep the remove-and-drop behaviour (drop_item_id:
 /// -1 = the node itself, >0 = a simulation item, 0 = nothing).
@@ -619,6 +626,7 @@ enum class FactuantiDigResult {
 /// Retourne NotFactuanti si le node n'est pas un node Factuanti (comportement
 /// inchangé — nada à faire). Doit être appelé avec l'environnement verrouillé.
 FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
-		v3s16 pos, FactoryBridge *bridge);
+		v3s16 pos, FactoryBridge *bridge,
+		NativePersistenceAdapter *persistence);
 
 } // namespace factuanti

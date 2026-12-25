@@ -3,6 +3,7 @@
 #include "environment.h"
 #include "factuanti/node_registration.h"
 #include "factuanti/ore_registration.h"
+#include "factuanti/persistence.h"
 #include "gamedef.h"
 #include "inventory.h"
 #include "inventorymanager.h"
@@ -632,17 +633,9 @@ std::vector<std::string> FactoryBridge::drainMilestoneMessages()
 
 // === Engine-side default digging (phase 6 / F07) ============================
 
-// OreDigPlanPod.decision codes — mirror the Rust OreDigDecision enum
-// (content/ores.rs) returned by factory_plan_manual_dig.
-enum : uint8_t {
-	ORE_DIG_NOT_AN_ORE = 0,
-	ORE_DIG_EXTRACT = 1,
-	ORE_DIG_REFUSE_INVENTORY_FULL = 2,
-	ORE_DIG_REFUSED_EMPTY = 3,
-};
-
 FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
-		v3s16 pos, FactoryBridge *bridge)
+		v3s16 pos, FactoryBridge *bridge,
+		NativePersistenceAdapter *persistence)
 {
 	if (!env || !digger)
 		return FactuantiDigResult::NotFactuanti;
@@ -659,98 +652,67 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 
 	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
 
-	// --- Ore deposits: conservative F07/6b.2 extraction ---------------------
-	// One manual dig withdraws exactly MANUAL_DIG_UNITS deposit units, yields
-	// one raw item of the deposit's purity grade and keeps the node until the
-	// native counter reaches zero. The full yield is preflighted against the
-	// player inventory before any mutation; a refusal never drops a leftover
-	// and never decrements first.
+	// --- Ore deposits: the locked drained batch is the single authority -----
+	// F07: the manual dig routes through `factory_batch_prepare_locked` /
+	// `factory_batch_commit_locked` under `SimWriteTransaction`. Rust owns the
+	// dig DECISION (full-inventory preflight, first-use init, depletion,
+	// discovery); the engine keeps inventory STORAGE and applies the batch's
+	// player yield + deposit counter postimages atomically under the batch CAS.
+	// The node is KEPT on every outcome (the node→stone transition is a
+	// separate increment), so the caller's prediction fixup reverts a predicted
+	// removal. DiscoverOre and the exhausted-deposit miner clear happen inside
+	// the Rust commit.
 	if (isOreNodeName(name)) {
-		// First dig initializes the deposit metadata (deterministic purity,
-		// max and remaining) from the world seed and position.
-		ensureOreMetadata(map, pos, name, itemdef);
-		NodeMetadata *ore_meta = map.getNodeMetadata(pos);
-		if (!ore_meta)
+		if (!persistence) {
+			// No persistence adapter: fail closed (never mutate outside the
+			// batch — the deposit stays untouched).
 			return FactuantiDigResult::RefusedEmpty;
-
-		const s32 remaining = metaGetInt(*ore_meta, "ore_remaining");
-		const u8 purity = ore_meta->contains("ore_purity") ?
-				(u8)metaGetInt(*ore_meta, "ore_purity") : 50;
-		const std::string drop_name = oreNameToRawItemName(name, purity);
-
-		// Preflight the complete yield against the player main inventory.
-		// Non-mutating: roomForItem only checks. The unit count comes from
-		// the Rust content authority.
-		const s32 dig_units = factory_ore_manual_dig_units();
-		bool inventory_fits = false;
-		if (!drop_name.empty() && itemdef->isKnown(drop_name)) {
-			Inventory *inv = digger->getInventory();
-			InventoryList *main = inv ? inv->getList("main") : nullptr;
-			if (main) {
-				const ItemStack yield_stack(drop_name, dig_units, 0, itemdef);
-				inventory_fits = main->roomForItem(yield_stack);
-			}
+		}
+		// The digger's canonical player store key is the player name (the GUID).
+		const std::string player_key = digger->getGUID();
+		if (player_key.empty() || player_key.size() > 64) {
+			warningstream << "Factuanti: manual dig refused — player name "
+					"unusable as a store key" << std::endl;
+			return FactuantiDigResult::RefusedEmpty;
+		}
+		if (name.size() > sizeof(FactoryBatchOpPod().ore_name)) {
+			// Defensive: ore node names are Rust content constants well under
+			// the buffer; an over-long name fails closed (never truncate — a
+			// truncated name would misresolve the deposit identity).
+			warningstream << "Factuanti: manual dig refused — ore node name "
+					"too long for the op buffer" << std::endl;
+			return FactuantiDigResult::RefusedEmpty;
 		}
 
-		// The conservative plan is computed by the Rust authority.
-		const OreDigPlanPod plan = factory_plan_manual_dig(remaining, purity,
-				name.c_str(), inventory_fits);
+		FactoryBatchOpPod op;
+		std::memset(&op, 0, sizeof(op));
+		op.kind = 2; // OP_KIND_MANUAL_DIG
+		op.x = pos.X;
+		op.y = pos.Y;
+		op.z = pos.Z;
+		op.player_key_len = static_cast<uint32_t>(player_key.size());
+		std::memcpy(op.player_key, player_key.data(), player_key.size());
+		op.ore_name_len = static_cast<uint32_t>(name.size());
+		std::memcpy(op.ore_name, name.data(), name.size());
 
-		if (plan.decision == ORE_DIG_REFUSE_INVENTORY_FULL)
+		DrainedBatchOutcome outcome;
+		const bool committed =
+				persistence->runDrainedBatch({op}, &outcome);
+
+		// Map the batch decision to the dig result. A non-committed batch
+		// (refusal, CAS mismatch, save or readback failure) mutates nothing and
+		// keeps the node — fail closed.
+		switch (outcome.manual_dig_decision) {
+		case 1: // Extract
+			if (committed)
+				return FactuantiDigResult::OreExtracted;
+			break; // planned but not committed: fail closed, node kept.
+		case 2: // RefusedInventoryFull
 			return FactuantiDigResult::RefusedInventoryFull;
-		if (plan.decision == ORE_DIG_REFUSED_EMPTY)
-			return FactuantiDigResult::RefusedEmpty;
-		// Otherwise Extract (NotAnOre is impossible inside isOreNodeName).
-
-		// Decrement the authoritative native counter, then give the raw grade
-		// item (the preflight guaranteed it fits, so no leftover is lost).
-		metaSetInt(*ore_meta, "ore_remaining", plan.new_remaining);
-
-		Inventory *inv = digger->getInventory();
-		if (inv) {
-			const ItemStack yield_stack(drop_name, dig_units, 0, itemdef);
-			inv->addItem("main", yield_stack);
+		default: // 3 = RefusedEmpty, 0 = corrupt/none: fail closed.
+			break;
 		}
-
-		// DiscoverOre milestone: the deposit's BASE resource item
-		// (info->drop_item_id), not the raw grade — every purity grade
-		// triggers the same milestone.
-		if (info->drop_item_id > 0 && bridge)
-			bridge->noteOreMined((uint16_t)info->drop_item_id);
-
-		if (plan.exhausts) {
-			// Counter reached zero: the node becomes normal stone and its
-			// metadata is removed (a node placed here later starts fresh).
-			const content_t stone_id = ndef->getId("factuanti:stone");
-			if (stone_id != CONTENT_IGNORE) {
-				map.setNode(pos, MapNode(stone_id));
-				if (MapBlock *block =
-						map.getBlockNoCreateNoEx(getNodeBlockPos(pos)))
-					block->raiseModified(MOD_STATE_WRITE_NEEDED,
-							MOD_REASON_SET_NODE);
-			}
-			map.removeNodeMetadata(pos);
-		} else {
-			// Keep the node; notify persistence and the client of the new
-			// counter so the depletion state stays visible.
-			MapEditEvent event;
-			event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
-			event.setPositionModified(pos);
-			map.dispatchEvent(event);
-		}
-
-		// Re-sync any drill above this deposit so its derived mirror matches
-		// the native counter (or clears when the deposit became stone). This
-		// prevents a drill from over-extracting a deposit the player has been
-		// digging. No-op (and no generation bump) when no miner is above.
-		if (bridge) {
-			const v3s16 above(pos.X, pos.Y + 1, pos.Z);
-			const std::string above_name = ndef->get(map.getNode(above)).name;
-			if (machineTypeFromNodeName(above_name) == MTP_MINER)
-				bridge->updateMinerTarget(env, above);
-		}
-
-		return FactuantiDigResult::OreExtracted;
+		return FactuantiDigResult::RefusedEmpty;
 	}
 
 	// --- Non-ore Factuanti nodes: remove-and-drop dig -----------------------

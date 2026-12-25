@@ -62,6 +62,25 @@ private:
 	bool m_open = false;
 };
 
+/// The result of a drained batch run (F07): whether it committed plus the
+/// F07 manual-dig decision when the batch carried an `OP_KIND_MANUAL_DIG` op.
+/// Filled by `runDrainedBatch` when the caller passes an out pointer (the C++
+/// dig handler reads `manual_dig_decision` for the refusal chat + prediction
+/// fixup).
+struct DrainedBatchOutcome {
+	/// True when the batch committed (the full durable cycle completed).
+	bool committed = false;
+	/// The prepare out-pod status (0 ok, 1 refused, 2 read-only, 3 cap,
+	/// 4 invalid, 5 not initialized, 6 internal). Meaningful when prepare ran.
+	uint32_t prepare_status = 0;
+	/// F07 manual dig: the decision of the batch's OP_KIND_MANUAL_DIG op.
+	/// 0 = none/not applicable (or a corrupt deposit), 1 = Extract,
+	/// 2 = RefusedInventoryFull, 3 = RefusedEmpty.
+	uint32_t manual_dig_decision = 0;
+	/// 1 when the manual dig exhausted the deposit (initialized zero counter).
+	uint32_t manual_dig_exhausted = 0;
+};
+
 class NativePersistenceAdapter {
 public:
 	NativePersistenceAdapter() = default;
@@ -115,14 +134,19 @@ public:
 
 	/// Run one drained batch through the full durable cycle (F04 §0.3 /
 	/// roadmap §6.3): open the `SimWriteTransaction`, prepare, CAS-revalidate
-	/// the touched preimages, apply the native writes, grouped durable save,
-	/// readback verification, then the sole commit. Returns true only when the
-	/// batch committed. The caller MUST hold the engine `EnvAutoLock`.
+	/// the touched preimages, apply the native writes (machine inventories,
+	/// F07 deposit metadata and F07 manual-dig PLAYER inventories), grouped
+	/// durable save (map blocks + touched players), readback verification, then
+	/// the sole commit. Returns true only when the batch committed. The caller
+	/// MUST hold the engine `EnvAutoLock`.
 	///
 	/// On a prepare refusal / CAS mismatch / save or readback failure the batch
 	/// is NOT committed: the prepared record (when it exists) is left for the
 	/// §6.1 recovery decision table (roll-forward or read-only quarantine).
-	bool runDrainedBatch(const std::vector<FactoryBatchOpPod> &hints);
+	/// When `outcome` is non-null it is filled with the commit result and the
+	/// F07 manual-dig decision (even on a refusal).
+	bool runDrainedBatch(const std::vector<FactoryBatchOpPod> &hints,
+			DrainedBatchOutcome *outcome = nullptr);
 
 	/// Apply a prepare result's native apply plan (nodemeta inventory
 	/// writes). Returns the number of writes applied. Must run with the
@@ -137,15 +161,30 @@ public:
 	uint32_t applyMetaWrites(const FactoryMetaWritePod *writes,
 			uint32_t count);
 
+	/// Apply a prepare result's native PLAYER inventory writes (F07 manual
+	/// dig: the 1-unit yield placed in the digger's "main" list). Sets each
+	/// player stack to its exact value (the native-wins apply pattern shared
+	/// with `applyWrites`). Returns the number of writes applied. Must run with
+	/// the environment locked.
+	uint32_t applyPlayerWrites(const FactoryPlayerWritePod *writes,
+			uint32_t count);
+
 	/// Grouped durable save of the touched map blocks (one database; the
 	/// engine save is acknowledged only after its durable write succeeds).
 	/// Returns false when any block failed.
 	bool saveMapBlocks(const std::vector<v3s16> &block_positions);
 
-	/// Readback verification of one touched store: capture the live
-	/// canonical bytes, hash them (§4.4) and compare against the expected
-	/// postimage hash. Returns true when they match.
-	bool verifyStoreHash(const std::vector<uint8_t> &key,
+	/// Grouped durable save of the touched players (the player database; F07
+	/// manual dig). Each key is a canonical player id (the player name). The
+	/// engine save is acknowledged only after its durable write succeeds.
+	/// Returns false when any player failed.
+	bool savePlayers(const std::vector<std::vector<uint8_t>> &player_keys);
+
+	/// Readback verification of one touched store: capture the live canonical
+	/// bytes (map block or player store, by `store_class`), hash them (§4.4)
+	/// and compare against the expected postimage hash. Returns true when they
+	/// match.
+	bool verifyStoreHash(uint32_t store_class, const std::vector<uint8_t> &key,
 			const std::array<uint8_t, 32> &expected_hash);
 
 	/// The distinct map block positions touched by a write plan (inventory
@@ -166,11 +205,23 @@ private:
 	uint8_t captureMapBlock(const uint8_t *key, uint32_t key_len,
 			FactoryRawMapBlockPod &out);
 
+	// Capture the player's COMPLETE inventory (F07 manual dig; key = the
+	// canonical player id, the player name) into the member scratch; returns 1
+	// when the player is online with an inventory. Every list and every slot
+	// is captured (the preflight needs the full inventory, not the touched-only
+	// `PlayerStore`).
+	uint8_t capturePlayer(const uint8_t *key, uint32_t key_len,
+			FactoryRawPlayerPod &out);
+
 	// The applier context: collects the touched block positions while the
 	// postimages are applied.
 	struct ApplyContext {
 		ServerEnvironment *env = nullptr;
 		std::vector<v3s16> touched_blocks;
+		// F07 manual dig: the canonical player store keys (player names) whose
+		// inventory postimages were applied, for the grouped player-database
+		// save during recovery roll-forward.
+		std::vector<std::vector<uint8_t>> touched_player_keys;
 	};
 
 	// The applier thunk: applies a decoded postimage's raw fields to the
