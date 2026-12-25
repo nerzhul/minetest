@@ -41,6 +41,8 @@ do not preserve dead ABI for its own sake.
 | `factory_version_string()` | Return the core version string |
 | `factory_register_nodes(callback)` | Emit every Rust node definition through a C++ callback |
 | `factory_register_items(callback)` | Emit every Rust item definition through a C++ callback |
+| `factory_register_crafts(callback)` | Emit every Rust recipe/craft definition through a C++ callback (the craft registry the C++ `CraftManager` mirrors) |
+| `factory_set_world_seed(handle, seed)` | F07 first-use init: supply the world seed the drained batch feeds to `deposit_init_candidate` when a deposit is first extracted while still Uninitialized. Runtime-only (never persisted); until supplied, an Uninitialized deposit fails closed (refused) |
 | `factory_request_tick(handle, dtime)` | Request an asynchronous simulation tick |
 | `factory_tick_blocking(handle)` | Run a synchronous tick for tests |
 | `factory_poll_deltas(handle, buffer, capacity)` | Drain deltas into caller-owned storage |
@@ -52,10 +54,17 @@ do not preserve dead ABI for its own sake.
 | `factory_add_machine(handle, x, y, z, type)` | Add a machine and its power-grid node |
 | `factory_remove_machine(handle, x, y, z)` | Remove a machine |
 | `factory_set_recipe(handle, x, y, z, recipe_id)` | Select a compatible recipe |
-| `factory_machine_put_input(handle, x, y, z, item_id, count, slot)` | Insert an input stack |
-| `factory_machine_take_output(handle, x, y, z, count)` | Take and return an output stack |
-| `factory_machine_count(handle)` | Return the machine count |
-| `factory_sync_machine_inventories(...)` | Replace Rust inventories from the C++ metadata view |
+| `factory_sync_machine_inventories(...)` | Replace Rust inventories from the C++ metadata view (read-path native→mirror sync) |
+| `factory_sync_machine_inventories_locked(...)` | F04 step 12: the canonical GUARDED mirror reconciliation — same sync inside the batch scope (requires the active write transaction; fails fast otherwise). Never a second game-rules authority, never an independent generation bump |
+
+**F04 step 12 (landed):** the per-machine inventory mutator family
+(`factory_machine_put_input` / `factory_machine_take_output` / `factory_machine_count`)
+is DELETED — direct mirror mutations outside the drained batch were a second
+game-rules path. Machine inventory moves ride the batch (`OP_KIND_TRANSFER`,
+native-wins) and the commit reconciles the mirrors from the actual native
+poststate; an accepted recipe/config submit rides `OP_KIND_FORMSPEC_SUBMIT`
+(see the drained-batch table). Tests seed/observe the mirrors through the
+simulation directly or the batch boundary.
 
 Current `machine_type` values:
 
@@ -133,15 +142,18 @@ the older planned name `factory_notify_ore_discovered` is not the current API.
 | Function | Purpose |
 |---|---|
 | `factory_dispatch_command(handle, command, args, peer_id, user_data, callback)` | Dispatch a `/factuanti_*` command to its registered Rust feature handler; deliver the response — an optional chat line and/or read-only formspec, each null when absent — through `callback`, which copies the strings before returning. Returns false on a null/invalid handle, null command or null callback. |
+| `factory_command_required_priv(command, out, cap)` | F02 step 4 (landed): copy the privilege a command requires into `out` (NUL-terminated) and return its length (0 = an every-player or unknown command — no gate). The C++ transport enforces it with `Server::checkPriv()` BEFORE dispatch, so a priv-gated command rejects a lacking peer before any mutation |
 
 `CommandResponseCallback` is `void (*)(void *user_data, const char *chat, const char *formspec,
 const char *formname)`. The C++ `FactoryBridge::dispatchCommand` wraps it into a `CommandResult`
 through a trampoline; `Server::handleChat` intercepts `/factuanti_tech` (the F10 step 7 read-only
-progression view), dispatches it and shows the returned formspec via the stock
-`TOCLIENT_SHOW_FORMSPEC` path. The transport is generic — feature owners register handlers in
-`factory_rust/src/command.rs` (`COMMAND_HANDLERS`); F02 owns no game rules and there is no F17
-dispatcher. The privilege query (`command_required_priv`) is staged in Rust without an FFI until a
-priv-gated command lands; `/factuanti_tech` is every-player (no gate).
+progression view), enforces its declared privilege (`factory_command_required_priv` → every-player
+for tech, so no gate today), dispatches it, stamps the returned formspec `formspec_version[1]` and
+shows it via the stock `TOCLIENT_SHOW_FORMSPEC` path. The transport is generic — feature owners
+register handlers in `factory_rust/src/command.rs` (`COMMAND_HANDLERS`); F02 owns no game rules and
+there is no F17 dispatcher. A priv-gated command (F17 give/teleport, F23 scan, F24 logistics, F25
+weather — later waves) declares its privilege in the registry and the transport enforces it before
+dispatch.
 
 ## Ore deposits — Rust content authority (F07 steps 1–3 + guide steps 1–2)
 
@@ -206,9 +218,20 @@ classifies by name substring. Do not treat this as completed F01 integration.
 
 | Function | Purpose |
 |---|---|
-| `factory_get_node_formspec(handle, x, y, z, node_name)` | Build a node formspec or return null |
-| `factory_handle_formspec_submit(handle, x, y, z, fields)` | Apply submitted fields |
+| `factory_get_node_formspec(handle, x, y, z, node_name)` | Build a node formspec or return null (generation FFI — kept) |
+| `factory_handle_formspec_submit(handle, x, y, z, fields)` | LEGACY (test-only): apply submitted fields directly. The production submit path routes through the drained batch (`OP_KIND_FORMSPEC_SUBMIT`, F02 step 6); this FFI is slated for deletion with the legacy C++ submit/mirror path (F02 step 7) |
 | `factory_sync_machine_inventories(...)` | Synchronize native inventory edits back to Rust |
+
+**F02 step 6 (landed):** an accepted formspec/config submit routes through the
+canonical drained batch. `Server::handleCommand_InventoryFields` serializes the
+submitted fields and runs them as an `OP_KIND_FORMSPEC_SUBMIT` op through
+`factory_batch_prepare_locked`/`commit_locked`: Rust strictly parses the known
+fields (recipe `CHG:`/`DCL:`, logistics sorter/splitter config) and returns
+either the complete poststate (the machine recipe rides the machine-record delta;
+the logistics config is applied inside the commit's locked scope) or a refusal.
+A refused submit (unknown key / malformed value / incompatible recipe / oversized
+fields) has NO journal record and NO generation bump. Read-only session forms
+(F02 step 3) reject every mutating field at the dispatch.
 
 ## Benchmarks
 
@@ -232,16 +255,26 @@ Current `DeltaType` values are:
 | 1 | `MachineProgress` |
 | 2 | `CycleComplete` |
 | 3 | `NodeChange` |
-| 4 | `InventoryPut` |
-| 5 | `InventoryTake` |
+| 4 | `InventoryPut` (reserved — no longer emitted; F04 step 11) |
+| 5 | `InventoryTake` (reserved — no longer emitted; F04 step 11) |
 | 6 | `BeltVisualUpdate` |
 | 7 | `FluidStateChange` |
 | 8 | `TurbinePowerOutput` |
 | 9 | `MilestoneReached` |
+| 10 | `MinerExtractRequest` (RESERVED — never assigned; F07 drill extraction rides the drained-batch hint channel) |
+| 11 | `TransferIntent` (F04 step 11 — CURRENT: a typed transfer intent, hint-only) |
 
-The roadmap reserves future internal delta values `MinerExtractRequest = 10` (F07) and
-`TransferIntent = 11` (F12/F24), with 12 as the next unassigned value. They become current only
-when both mirrors, the union and compiler-confirmed size assertions are updated.
+**F04 step 11 (landed):** `TransferIntent = 11` is current. A native-crossing
+item move (belt↔chest↔machine, logistics→native) rides a `TransferIntentPayload`
+delta (`intent_id`, six i16 coords, `item_id`, `count`, `from_list`/`to_list`,
+`from_slot`/`to_slot`; slot -1 = first fitting). The delta is HINT-ONLY — the C++
+adapter collects it as an `OP_KIND_TRANSFER` drained-batch op and NEVER applies
+the move natively (the old `applyInventory` C++ game rules + "lost"/"mismatch"
+logs are deleted). `InventoryPut`/`InventoryTake` (4/5) are no longer emitted;
+their values stay reserved for ABI stability. 12 is the next unassigned value.
+`TransferIntentPayload` (32 bytes) fits the 32-byte `DeltaPayload` union;
+`SimDeltaPod` stays 48 bytes (locked by the `static_assert`s in
+`test_factuanti.cpp`).
 
 `CyclePayload` and `CyclePayloadPod` carry four input slots and four output slots (F11
 transitional boundary); unused slots have item ID and count zero. Fluid requirements are not part
@@ -275,12 +308,43 @@ function returns (member scratch, not stack).
 | `factory_canonical_store_hash(class, map_pod, player_pod, out_hash)` | Canonicalize a raw capture + domain-separated §4.4 hash (readback) |
 | `factory_inventory_edit_veto_locked(handle, pod)` | F02 step 5 typed allow/deny for one NODEMETA list (output writes denied) |
 | `factory_item_id_from_name(name)` | Registry id of an item name (0 unknown) — adapter capture path |
+| `factory_transfer_result_locked(handle, out, cap)` | F04 step 11 (roadmap §6.4): drain the ACTUAL per-intent transfer results of the last durable commit inside the commit's locked scope. Returns the count filled; when the true count exceeds `cap` nothing is drained and the true count is returned (never truncated). A pure reporter — never a second generation owner, never a journal record. Returns 0 without a write transaction or an invalid handle |
+| `factory_command_required_priv(command, out, cap)` | F02 step 4: copy the privilege a command requires into `out` (NUL-terminated) and return its length (0 = an every-player or unknown command — no gate). The C++ transport enforces it with `Server::checkPriv()` BEFORE dispatch, so a priv-gated command rejects a lacking peer before any mutation |
 
-Key PODs: `FactoryBatchOpPod`, `FactoryInvWritePod`, `FactoryStoreRefPod`,
-`FactoryBatchPrepareOutPod`, `FactoryRecoverOutPod`, `FactoryPersistenceStatusPod`,
-`FactoryInventoryVetoPod`, the raw-store PODs (`FactoryRawMapBlockPod`, `FactoryRawPlayerPod`,
-`FactoryRawListPod`, `FactoryRawSlotPod`, `FactoryRawMetaPod`, `FactoryRawNodePod`) and the
-`FactoryStoreProviderFn` / `FactoryStoreApplierFn` callbacks.
+**Drained-batch op kinds (`FactoryBatchOpPod.kind`):** 1 = `OP_KIND_CYCLE_COMPLETE`,
+2 = `OP_KIND_MANUAL_DIG`, 3 = `OP_KIND_MINER_EXTRACT`, 4 = `OP_KIND_TRANSFER`
+(F04 step 11 — the transfer fields carry the `TransferIntent` contract; the
+journal entry repeats the exact issued intent id + the ACTUAL `moved`),
+5 = `OP_KIND_FORMSPEC_SUBMIT` (F02 step 6 — `fields`/`fields_len` carry the
+serialized "key=value\n" submit; `x/y/z` the node). Transfer result statuses
+(`OP_KIND_TRANSFER`): 0 applied, 1 source changed, 2 dest limited/full,
+3 metadata skip, 4 invalid, 5 stale generation, 6 duplicate/replay — each carries
+the ACTUAL `moved` (the remainder stays at source).
+
+**Transfer intent ids (roadmap §6.4):** the session allocation high-water
+(in-memory, rebuilt from the durable `next_intent_id` after restart) issues
+monotonic u64 ids under the Rust lock; `intent_id = UINT64_MAX` asks the batch to
+allocate. An explicit id at/above the allocation high-water is invalid (4); below
+the completed high-water or repeated in-batch is a duplicate (6). Issued ids in
+`[completed, allocation)` stay eligible after generation/native revalidation. The
+durable completed/replay high-water (`next_intent_id`) is written in every
+committed batch and never decreases; retiring the highest issued id `h` advances
+it to `max(previous, h+1)`.
+
+Key PODs: `FactoryBatchOpPod` (144→408 bytes: the F04 step 11 transfer fields
+`intent_id`/`from_slot`/`to_slot`/`item_id`/`count`/`from_list`/`to_list`/
+`to_x/y/z` + the F02 step 6 submit fields `fields_len`/`fields[256]`),
+`FactoryInvWritePod`, `FactoryMetaWritePod` (a node-metadata write — the F07
+deposit counter / dig-drop metadata), `FactoryPlayerWritePod` (a player-inventory
+write — the F07 manual-dig yield), `FactoryStoreRefPod`, `FactoryBatchPrepareOutPod`,
+`FactoryRecoverOutPod`, `FactoryPersistenceStatusPod`, `FactoryInventoryVetoPod`,
+`FactoryTransferResultPod` (F04 step 11: `intent_id` u64 + `status` u32 + `moved`
+u32 — the ACTUAL per-intent transfer result), the raw-store PODs
+(`FactoryRawMapBlockPod`, `FactoryRawPlayerPod`,
+`FactoryRawListPod`, `FactoryRawSlotPod`, `FactoryRawMetaPod`, `FactoryRawNodePod`)
+and the `FactoryStoreProviderFn` / `FactoryStoreApplierFn` callbacks. Every POD
+layout is locked by a Rust `static_assert` (types.rs / ffi.rs layout tests) and
+the matching C++ `static_assert` in `src/test/test_factuanti.cpp`.
 
 Store key conventions (adapter-level): map block store key = 12 bytes (3 × i32 LE block
 coords); per-node nodemeta entries inside a block store use
@@ -301,10 +365,34 @@ F10's progression rule engine (tier ceilings, rules U1/U2/U3/M1, the inert M5/M6
 `FactorySim` unlock queries) has landed Rust-internally in `content/progression.rs`; it has no
 FFI/C++ mirror yet. The persistence FFI, the F02 inventory-edit veto, the `SimWriteTransaction`
 discipline, the commit-time CAS revalidation and the drained-batch live path (recipe machines;
-miners keep the eager cycle path until WP4) have landed (tabled above); the remaining enforcement
+F07 miner extractions and F04 step 11 transfers run through `OP_KIND_MINER_EXTRACT` /
+`OP_KIND_TRANSFER` — the eager cycle path is gone; F02 step 6 accepted submits run through
+`OP_KIND_FORMSPEC_SUBMIT`) have landed (tabled above); the remaining enforcement
 FFI (F10 gating vetoes, miner/manual-dig locked codecs, F17 stats) arrives with the WP2/WP4/WP5
 remainders and will be tabled here only when its Rust entry point, C++ mirror, POD assertions and
 tests land together.
+
+## Measurement fields (F04 step 13 / F08 metrics)
+
+The drained-batch + persistence boundary is measured (not assumed) by the F08
+metrics; the acceptance soak/scale targets (ordinary commit p95 < 10 ms,
+checkpoint p95 < 50 ms, ≤ 20 commits/s) are WP10. The fields recorded per batch /
+checkpoint:
+
+- batch op count + the op-byte cap (the `FactoryBatchOpPod` array bound) and the
+  journal prepared/committed record byte sizes;
+- the group window (how many ops drain into ONE adapter transaction — one batch
+  with many machines is ONE transaction, never one per machine);
+- the baseline flush skip rate (ticks whose results were dropped stale on a
+  generation bump);
+- grouped saves per database (the per-database save grouping inside the commit);
+- journal bytes (retention + quarantine high-waters from
+  `factory_persistence_status`);
+- ordinary-commit vs checkpoint latency and the persistence-induced tick time.
+
+These are read from the F08 `factory_persistence_status` high-waters + the
+benchmark/soak harness; the numbers themselves are WP10 acceptance evidence, not
+current-API claims.
 
 Add each new function to the current-API tables only when its Rust entry point, C++ mirror,
 POD assertions and tests land together.

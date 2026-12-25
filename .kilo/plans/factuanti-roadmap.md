@@ -100,18 +100,19 @@ remote Moon, or true separate dimension.
 
 ### 3.2 Test evidence
 
-- **Rust:** `cargo test --manifest-path factory_rust/Cargo.toml` → **326/326 passed** (2026-12-25,
-  post WP4 manual-dig codec landing: manual digging routes through the locked drained batch
-  (`OP_KIND_MANUAL_DIG` + `dry_run_manual_dig`) with the full-inventory preflight, first-use init,
-  depletion and the player-store batch path, proven at the pure-rule and FFI levels; on top of the WP4
-  first-use-init migration and the earlier Point 3 hint-only drill + DiscoverOre re-wire);
+- **Rust:** `cargo test --manifest-path factory_rust/Cargo.toml` → **338/338 passed** (2026-12-25,
+  post WP2 landing: F04 transfer batch (`OP_KIND_TRANSFER` + `TransferIntent` +
+  `factory_transfer_result_locked`), generic chest metadata, F02 accepted-submit batch
+  (`OP_KIND_FORMSPEC_SUBMIT`), read-only session forms, command-transport priv query, per-machine
+  FFI deleted + `_locked` sync, power/fluid generation-owner fix, FFI poison/containment — on top
+  of the WP4 manual-dig codec and the WP1 persistence core);
   `cargo build --all-targets`, `cargo fmt --check`,
   `cargo clippy --all-targets` all clean (zero warnings); release builds with `panic = "unwind"`
   (F04 step 1); the suite also passed under AddressSanitizer (nightly) at the WP1 checkpoint.
-- **C++:** full engine suite **64 cases / 63 passed / 1 skipped** (skip = pre-existing engine
+- **C++:** full engine suite **71 cases / 70 passed / 1 skipped** (skip = pre-existing engine
   `test_serialization.cpp` IEC559 check; assertion totals vary with the randomized engine tests).
-  Factuanti subsets: `[factuanti]` **36 cases / 680 assertions** and `[factuanti_e2e]`
-  **8 cases / 442 assertions** — all passing.
+  The Factuanti subsets `[factuanti]` + `[factuanti_e2e]` are all passing (the chest-metadata,
+  transfer-batch, submit-batch, session-form and structural ABI/guard rows).
 - **Drained-batch live-path evidence (2026-12-24, in-process):** the CAS-mismatch row drives the
   real FFI through prepare → native edit → `factory_batch_verify_preimages_locked` mismatch →
   unresolved prepared record → restart quarantines read-only; the crash row proves a prepared
@@ -231,9 +232,9 @@ Priority: **P0** correctness/security/survival blocker; **P1** approved gameplay
 | ID | Feature | Pri | Deps | Guide | Status | WP |
 |---|---|---|---|---|---|---|
 | F01 | Native node placement and prediction | P0 | — | 11a | Core landed (WIP); real-path proof remains | WP3/6 |
-| F02 | Formspec/command security and version hardening | P0 | F01 | 11a | Steps 1/2/5 landed (v1 stamping at both send sites, node-form revalidation, typed Rust pre-apply veto + prediction repair); session forms + accepted-submit batch integration + legacy-path deletion remain | WP2 |
+| F02 | Formspec/command security and version hardening | P0 | F01 | 11a | Steps 1/2/3/4/5/6 landed (v1 stamping, node-form revalidation, typed Rust pre-apply veto + prediction repair, read-only session forms owner/kind/nonce, generic command-transport priv query, accepted-submit drained-batch integration); legacy-path deletion (step 7) DEFERRED — the batch must reconcile native inventory into the mirrors first | WP2 |
 | F03 | Sparse item ID mapping and unified registry | P0 | — | 11a | Core landed; full-registry id↔name round-trip through the real adapter executed (F09 row) | WP6 |
-| F04 | Stack, container, batch and tick-generation integrity | P0 | F03 | 11a | Steps 1/3/4 landed (release `panic="unwind"`, worker `catch_unwind` + RAII, generation-safe publication, hint-only recipe worker); `SimWriteTransaction` guard, commit-time CAS revalidation and the drained-batch live path landed (miners stay eager until WP4); steps 2/9–13 and the F02 batch integration remain | WP2 |
+| F04 | Stack, container, batch and tick-generation integrity | P0 | F03 | 11a | Steps 1/3/4/9/10/11/12/13 landed (release `panic="unwind"`, worker `catch_unwind` + RAII, generation-safe publication, hint-only recipe worker, `SimWriteTransaction` guard, commit-time CAS, drained-batch live path, generic chest metadata, transfer batch `OP_KIND_TRANSFER`, per-machine FFI deleted + `_locked` sync, mutation/generation audit + power/fluid generation-owner fix, FFI-reference/measurement audit); step 2 (real-bridge capacity proofs) BLOCKED on WP3 F09 Tier-2/3 harness | WP2 |
 | F05 | Boiler dual registration and fueled generator | P0 | F01,F03 | 11a | Rust landed; dual-role registration executed (F09 row); real `MEET_ADDNODE` proof remains | WP6 |
 | F06 | Native crafting and survival acquisition | P0 | F01,F03,F05 | 11a | Full craft set landed (not gated); real veto + `SURVIVAL.md` remain | WP5/6 |
 | F07 | Deposit authority, manual digging, drill discovery | P0 | F03,F04 | 11a | Deposit rules + `OreIdentity` resolver + native state/depletion classifier + the locked batch codecs landed (drill native-wins extraction, atomic first-use init, manual-dig with full-inventory preflight + the player-store batch path, exhaustion miner-clear); remain: node→stone (deferred), two-miner test (blocked — deposit-model decision), F16 stages | WP4 |
@@ -275,7 +276,7 @@ deposit-init semantics inside batches and the player-store batch path landed wit
 codec). **Exit (full):** guide 11a F08 §9.
 **Guide:** 11a F08; §6.2–6.3 below.
 
-### WP2 — F04 batch/CAS/generation + F02 hardening (P0) — PARTIAL (2026-12-24)
+### WP2 — F04 batch/CAS/generation + F02 hardening (P0) — 9/11 INCREMENTS LANDED 2026-12-25
 **Landed (committed + current change):** release `panic = "unwind"` + worker `catch_unwind` +
 RAII `TickGuard` (F04 step 1); generation-safe delta publication + queue purge (step 4); F02
 steps 1/2/5 (v1 stamp, node-form revalidation, typed pre-apply veto); the hint-only recipe
@@ -283,14 +284,21 @@ worker (step 3: `cycle_pending`, no worker mutation, `apply_ready_cycles` refere
 `SimWriteTransaction` owner-thread guard on every `_locked` mutation FFI; commit-time CAS
 revalidation (`factory_batch_verify_preimages_locked`); and the drained-batch live path
 (`runDrainedBatch`: prepare → CAS → apply → grouped save → readback → sole commit, wired from
-`AsyncRunStep`).
-**Remaining:** F04 step 2 (real `FactoryBridge`/stock-client proofs of the WIP capacity work),
-step 9 (mutation/generation audit rows), step 10 (generic chest metadata), step 11 (`applyInventory`
-replacement), step 12 (legacy-path deletion — the miner eager `applyCycleComplete` path was removed by
-WP4; any other legacy paths remain), step 13 (interface/measurement audit); F02 session forms (owner/kind/nonce), accepted-submit
-batch integration and the obsolete-path deletion; poisoned-lock/invalid-handle/deliberate-panic
-FFI tests (partial: fail-closed veto + no-transaction cases).
-**Entry:** satisfied. **Exit:** 11a F04 §9 + F02 §9.
+`AsyncRunStep`). **This session (WP2 increments 1.1–4.4):** F04 step 10 generic chest/container
+metadata (chest 8+8 lists via the ONE generic storage point); step 11 transfer rules → Rust
+batch (`OP_KIND_TRANSFER` + `TransferIntent`, `factory_transfer_result_locked`, C++
+`applyInventory` deleted); step 12 per-machine FFI family deleted + `_locked` sync + fluid/
+milestone delta fold; step 9 mutation/generation audit + power/fluid generation-owner fix;
+step 13 FFI-reference/measurement audit; F02 step 3 read-only session forms; step 4 command
+priv query; step 6 accepted-submit batch (`OP_KIND_FORMSPEC_SUBMIT`); FFI poison/containment
+tests. Record: git history + `factuanti-wp2-f04-f02-hardening.md` + the mutation/generation
+audit appendix.
+**Remaining (2 increments):** F04 step 2 (real `FactoryBridge`/stock-client capacity proofs —
+**BLOCKED on WP3** F09 Tier-2/3 harness + engine `ServerEnvironment`); F02 step 7 legacy
+submit/mirror deletion (**DEFERRED** — the batch does not yet reconcile native inventory into
+the machine mirrors, so the C++ sync is still load-bearing; the legacy submit FFI is now
+test-only). See `factuanti-wp2-f04-f02-hardening.md` §REMAINING.
+**Entry:** satisfied. **Exit:** 11a F04 §9 + F02 §9 (the 2 remaining increments close it).
 
 ### WP3 — F09 Tier-1 e2e harness (P0, proves everything above) — SKELETON + 11 ROWS LANDED 2026-12-24
 **Landed (committed + current change):** `src/test/test_factuanti_e2e.cpp` (registered in
