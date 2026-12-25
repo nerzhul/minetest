@@ -380,9 +380,12 @@ pub struct FactoryInvWritePod {
 
 /// One native node-metadata field write of the approved poststate (F07): set
 /// the nodemeta field `key` at (x, y, z) to the NUL-terminated `value`. Used
-/// for the deposit `ore_remaining` counter (reusable for F21 oil fields).
-/// `key`/`value` are NUL-terminated; `value_len` is the value byte length
-/// (excluding the NUL) so the applier never reads past the intended bytes.
+/// for the deposit `ore_remaining` counter and — since first-use
+/// initialization — the `ore_type` identity string (e.g. "factuanti:ore_iron",
+/// 18 chars), so `value` is sized for the longest deposit field (reusable for
+/// F21 oil fields). `key`/`value` are NUL-terminated; `value_len` is the value
+/// byte length (excluding the NUL) so the applier never reads past the intended
+/// bytes.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FactoryMetaWritePod {
@@ -391,7 +394,7 @@ pub struct FactoryMetaWritePod {
     pub z: i16,
     pub _pad: i16,
     pub key: [u8; 16],
-    pub value: [u8; 16],
+    pub value: [u8; 32],
     pub value_len: u32,
     pub _pad2: u32,
 }
@@ -512,7 +515,7 @@ mod persistence_pod_layout_tests {
         assert_eq!(std::mem::align_of::<FactoryBatchOpPod>(), 4);
         assert_eq!(std::mem::size_of::<FactoryInvWritePod>(), 36);
         assert_eq!(std::mem::align_of::<FactoryInvWritePod>(), 4);
-        assert_eq!(std::mem::size_of::<FactoryMetaWritePod>(), 48);
+        assert_eq!(std::mem::size_of::<FactoryMetaWritePod>(), 64);
         assert_eq!(std::mem::align_of::<FactoryMetaWritePod>(), 4);
         assert_eq!(std::mem::size_of::<FactoryStoreRefPod>(), 64);
         assert_eq!(std::mem::align_of::<FactoryStoreRefPod>(), 4);

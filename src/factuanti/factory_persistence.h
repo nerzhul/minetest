@@ -114,7 +114,7 @@ struct FactoryMetaWritePod {
 	int16_t z;
 	int16_t _pad;
 	uint8_t key[16];    // NUL-terminated field name ("ore_remaining")
-	uint8_t value[16];  // NUL-terminated value (decimal counter)
+	uint8_t value[32];  // NUL-terminated value (decimal counter or ore_type)
 	uint32_t value_len; // value byte length excluding the NUL
 	uint32_t _pad2;
 };

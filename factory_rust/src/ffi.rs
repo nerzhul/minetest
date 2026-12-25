@@ -3259,8 +3259,8 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             let mut key = [0u8; 16];
             key[..13].copy_from_slice(b"ore_remaining"); // NUL stays at [13]
             let value_str = final_remaining.to_string();
-            let mut value = [0u8; 16];
-            let n = value_str.len().min(15);
+            let mut value = [0u8; 32];
+            let n = value_str.len().min(31);
             value[..n].copy_from_slice(&value_str.as_bytes()[..n]);
             meta_writes.push(FactoryMetaWritePod {
                 x: deposit_pos.x,
