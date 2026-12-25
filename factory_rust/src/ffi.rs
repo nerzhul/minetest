@@ -4585,6 +4585,154 @@ mod ffi_persistence_tests {
         }
     }
 
+    /// F07 conservation (guide 11a F07 §6 test 2): two extraction ops resolving
+    /// to ONE deposit cannot duplicate it. The shared poststate overlay folds
+    /// the first extraction's decrement into the second, exactly one
+    /// first-use initialization is committed (a single 4-field metadata write),
+    /// and the counter ends at `max - 2*yield` — so `consumed + remaining ==
+    /// max` (no double-spend, no second independent init).
+    ///
+    /// NOTE on the proxy: `deposit_pos = miner_pos - Y` is injective, so two
+    /// DISTINCT miners can never share a deposit node under the current model;
+    /// the guide's literal two-miners-one-deposit race needs a shared-deposit
+    /// target (a deposit-model decision). This drives the same machinery with
+    /// two ops on one deposit. (A second op on the same MINER position is not a
+    /// live scenario — one drill emits one hint per cycle — so the drill output
+    /// accumulation for that unreachable case is deliberately not asserted.)
+    #[test]
+    fn miner_extract_batch_two_ops_conserve_one_deposit() {
+        let world = TempWorld::new("miner_conserve");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let raw_item_id =
+            crate::content::item_registry().name_to_id("factuanti:raw_iron_ore_normal");
+        assert_ne!(raw_item_id, 0);
+
+        let mpos = BlockPos {
+            x: 41,
+            y: 64,
+            z: 13,
+        };
+        let dpos = BlockPos {
+            x: 41,
+            y: 63,
+            z: 13,
+        };
+        assert!(unsafe { factory_add_machine(handle, mpos.x, mpos.y, mpos.z, 0) });
+        assert!(unsafe {
+            factory_set_miner_target(handle, mpos.x, mpos.y, mpos.z, raw_item_id, 3000, 50)
+        });
+        unsafe { factory_set_world_seed(handle, 0xC0FFEEu64) };
+
+        // Uninitialized but readable deposit (marker field, no ore fields).
+        TEST_META.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(dpos),
+                vec![(
+                    block_store_list_name(dpos, "unrelated_marker"),
+                    b"1".to_vec(),
+                )],
+            );
+        });
+        TEST_STORES.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(mpos),
+                vec![(block_store_list_name(mpos, "output"), vec![])],
+            );
+        });
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        // Two extraction ops resolving to the SAME deposit (same drill position).
+        let ops = [
+            FactoryBatchOpPod {
+                kind: OP_KIND_MINER_EXTRACT,
+                x: mpos.x,
+                y: mpos.y,
+                z: mpos.z,
+                _pad: 0,
+            },
+            FactoryBatchOpPod {
+                kind: OP_KIND_MINER_EXTRACT,
+                x: mpos.x,
+                y: mpos.y,
+                z: mpos.z,
+                _pad: 0,
+            },
+        ];
+        let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
+        let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 64,
+            meta_writes: meta_buf.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                2,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "both extractions apply");
+
+        // Exactly one first-use init: a single set of four metadata fields for
+        // the deposit (deduplicated), with the counter folded across both ops.
+        let meta = &meta_buf[..prep.meta_write_count as usize];
+        assert_eq!(
+            meta.len(),
+            4,
+            "one deposit => one 4-field init write set, got {}",
+            meta.len()
+        );
+        let field = |name: &str| -> Option<String> {
+            meta.iter().find_map(|w| {
+                let end = w.key.iter().position(|&b| b == 0).unwrap_or(16);
+                let k = std::str::from_utf8(&w.key[..end]).ok()?;
+                (k == name).then(|| {
+                    std::str::from_utf8(&w.value[..w.value_len as usize])
+                        .unwrap_or("")
+                        .to_string()
+                })
+            })
+        };
+        assert_eq!(field("ore_type").as_deref(), Some("factuanti:ore_iron"));
+        assert_eq!(field("ore_max").as_deref(), Some("3000"));
+        let remaining: u32 = field("ore_remaining").unwrap().parse().unwrap();
+        // Conservation: two yields consumed, counter folded to max - 2.
+        assert_eq!(remaining, 2998, "max - 2*yield (overlay folded both ops)");
+        assert_eq!(2u32 + remaining, 3000, "consumed + remaining == max");
+
+        let batch_id = prep.batch_id;
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, batch_id) },
+            PERSIST_STATUS_OK
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
     #[test]
     fn batch_cas_revalidation_detects_native_change() {
         let world = TempWorld::new("cas");

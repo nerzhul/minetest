@@ -172,7 +172,12 @@ const ScenarioRow SCENARIO_MATRIX[] = {
 			true}, // executed: the dual-role registration row below
 	// F06 — native crafting / survival acquisition.
 	{"F06", "craft action veto + SURVIVAL.md progression", "3", false},
-	// F07 — deposit authority.
+	// F07 — deposit authority. Mechanism proven at the FFI level by the
+	// same-deposit conservation proxy (miner_extract_batch_two_ops_conserve_one_deposit:
+	// two extraction ops on one deposit -> a single first-use init, the counter
+	// folded to max-2, consumed+remaining==max). The literal two-DISTINCT-miners
+	// one-deposit race stays UNEXECUTED: deposit_pos = miner_pos - Y is
+	// injective, so a shared deposit target needs a deposit-model decision.
 	{"F07", "two miners cannot duplicate a shared deposit", "1", false},
 	// F08 — persistence and journal.
 	{"F08", "fresh world anchors the journal (FreshStart)", "1", true},
