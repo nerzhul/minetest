@@ -502,6 +502,10 @@ private:
 	// unittest classes
 	friend class TestServerShutdownState;
 	friend class TestMoveAction;
+	// F09 Tier-1 e2e harness (guide 11a F09): drives the real packet
+	// handlers / map-event path / drained batch against the Factuanti
+	// adapter in process, with no stock client.
+	friend class FactuantiE2ETestServer;
 
 	struct ShutdownState {
 		friend class TestServerShutdownState;

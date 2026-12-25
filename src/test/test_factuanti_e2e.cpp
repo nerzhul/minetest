@@ -20,7 +20,10 @@
 #include "factuanti/factory_bridge.h"
 #include "factuanti/factory_persistence.h"
 #include "factuanti/formspec_bridge.h"
+#include "factuanti_e2e_fixture.h"
 #include "inventorymanager.h"
+#include "itemdef.h"
+#include "nodedef.h"
 
 #include <cmath>
 #include <cstdio>
@@ -146,7 +149,8 @@ struct E2ESyntheticStore {
 const ScenarioRow SCENARIO_MATRIX[] = {
 	// F01 — native placement and prediction.
 	{"F01", "placement hook classifies via Rust reginfo (map event)", "1",
-			false}, // UNEXECUTED: needs the real Server map-event path
+			true}, // executed: the real-Server fixture row below drives the
+	               // real Server::onMapEditEvent MEET_ADDNODE path
 	{"F01", "client prediction matches server placement", "2", false},
 	// F02 — formspec/command security.
 	{"F02", "node-form submit revalidated (privilege/distance/existence)",
@@ -637,6 +641,53 @@ TEST_CASE("Factuanti: F09 Tier-1 — F02 hostile formspec input rejected "
 	const std::string binary = factuanti::stampFormspecVersion(
 			std::string("a\x01\x02]", 4));
 	CHECK(binary.rfind("formspec_version[1]", 0) == 0);
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — real-Server fixture smoke + F01 placement "
+		"hook classifies via Rust reginfo (map event) (executed row)",
+		"[factuanti_e2e]")
+{
+	// Increment 3.1 smoke row AND the F01 "placement hook classifies via Rust
+	// reginfo (map event)" row: a REAL Server::onMapEditEvent MEET_ADDNODE
+	// dispatches on the Rust NodeRegInfoPod (the single authority) through a
+	// REAL Server + ServerEnvironment + ServerMap + FactoryBridge +
+	// NativePersistenceAdapter — no stock client, no direct-Rust substitution.
+	E2EWorld world("realsmoke");
+	FactuantiE2ETestServer fixture(world.path);
+	REQUIRE(fixture.server() != nullptr);
+	REQUIRE(fixture.bridge() != nullptr);
+	REQUIRE(fixture.bridge()->isInitialized());
+	FactoryHandle *handle = fixture.bridge()->getHandle();
+	REQUIRE(handle != nullptr);
+
+	// The fixture registered the Factuanti content into the real nodedef.
+	REQUIRE(fixture.nodedef()->getId("factuanti:furnace_mk1") != CONTENT_IGNORE);
+	REQUIRE(fixture.nodedef()->getId("factuanti:belt_mk1") != CONTENT_IGNORE);
+
+	// A furnace is not yet a machine in the sim (set_recipe is the existence
+	// probe: it returns false for a missing machine).
+	const v3s16 furnace_pos(11, 70, -17);
+	CHECK(!factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
+			furnace_pos.Z, 0));
+
+	// Fire the real MEET_ADDNODE map event: the Rust reginfo classifies the
+	// node as a furnace machine and the placement hook registers it.
+	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
+
+	// The machine now exists in the Rust sim.
+	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
+			furnace_pos.Z, 0));
+
+	// A belt placed through the same real path registers in the bridge.
+	const uint32_t belts_before = fixture.bridge()->getBeltCount();
+	const v3s16 belt_pos(12, 70, -17);
+	fixture.placeNode(belt_pos, "factuanti:belt_mk1", /* param2= */ 3);
+	CHECK(fixture.bridge()->getBeltCount() == belts_before + 1);
+
+	// Removal through the real MEET_REMOVENODE path deregisters the machine.
+	fixture.removeNode(furnace_pos);
+	CHECK(!factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
+			furnace_pos.Z, 0));
 }
 
 #endif // BUILD_FACTUANTI_RUST

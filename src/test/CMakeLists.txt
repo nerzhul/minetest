@@ -6,11 +6,13 @@ if(BUILD_CLIENT)
 		PARENT_SCOPE)
 endif()
 
-set(test_SRCS
-	${CMAKE_CURRENT_SOURCE_DIR}/test.h
-	${CMAKE_CURRENT_SOURCE_DIR}/test.cpp
-	${CMAKE_CURRENT_SOURCE_DIR}/test_factuanti.cpp
-	${CMAKE_CURRENT_SOURCE_DIR}/test_factuanti_e2e.cpp
+	set(test_SRCS
+		${CMAKE_CURRENT_SOURCE_DIR}/test.h
+		${CMAKE_CURRENT_SOURCE_DIR}/test.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/test_factuanti.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/test_factuanti_e2e.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/factuanti_e2e_fixture.h
+		${CMAKE_CURRENT_SOURCE_DIR}/factuanti_e2e_fixture.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/test_irr_matrix4.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/test_irr_rotation.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/test_k_d_tree.cpp
