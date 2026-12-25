@@ -208,12 +208,17 @@ const ScenarioRow SCENARIO_MATRIX[] = {
 	{"F01", "client prediction matches server placement", "2", false},
 	// F02 — formspec/command security.
 	{"F02", "node-form submit revalidated (privilege/distance/existence)",
-			"1", false}, // UNEXECUTED: needs the real packet handler
+			"1", false}, // UNEXECUTED: the real-Server fixture (3.1) is in
+	                       // place; the row still needs a RemotePlayer +
+	                       // PlayerSAO + a TOSERVER_INVENTORY_FIELDS packet
+	                       // (increment 3.2) on top of it
 	{"F02", "v1 stamp on every emitted form", "1", true},
 	{"F02", "inventory-edit veto denies before a->apply (output writes)",
 			"1", true},
 	{"F02", "veto allow path applies exactly once (actual result)", "1",
-			false}, // UNEXECUTED: needs a real InventoryAction apply
+			false}, // UNEXECUTED: needs a real InventoryAction apply — a
+	               // player + PlayerSAO + inventory manager + action packet
+	               // (increment 3.2) on the 3.1 fixture
 	{"F02", "hostile formspec fields rejected without panic", "1",
 			true}, // executed: the hostile-input row below
 	// F03 — sparse item IDs / unified registry.
@@ -221,6 +226,11 @@ const ScenarioRow SCENARIO_MATRIX[] = {
 			"1", true}, // executed: the full-registry round-trip row below
 	// F04 — batch/generation integrity.
 	{"F04", "drained batch: one adapter transaction per batch", "1", false},
+	// UNEXECUTED: the batch boundary is proven through the real adapter with
+	// the synthetic store (the retention/decision-table rows) and in the Rust
+	// suite; the real-Server-map version needs the furnace nodemeta seeded
+	// (item name -> sim id) + the mirror synced + runDrainedBatch under the
+	// env lock (increment 3.3) on the 3.1 fixture.
 	{"F04", "stale results+deltas dropped together on generation bump",
 			"1", true}, // proven in the Rust suite; C++ handler proof pending
 	{"F04", "CAS mismatch after prepared -> read-only recovery", "1",
