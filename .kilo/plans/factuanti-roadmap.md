@@ -93,19 +93,19 @@ remote Moon, or true separate dimension.
 | 5 — UI and interaction | **DONE** | `ui/formspec.rs`, `formspec_bridge.cpp` |
 | 5b — Advanced logistics | **DONE** | `sim/logistics.rs`: sorters, mergers, splitters |
 | 6 — Game content | **IN PROGRESS** | Native placement, unified registry, fueled generator, full craft set, F10 rule engine landed; enforcement + real-path proofs remain |
-| 6b — Deposits and purification | **IN PROGRESS** | Ore rules, purity, raw drops, purification, gangue, conservative digging, the fail-closed `OreIdentity` resolver, the native deposit state/depletion classifier and native-wins drill extraction through the drained batch (hint-only worker, dual-authority eager path removed, DiscoverOre re-wired onto the batch commit) landed; atomic first-use init, the locked manual-dig codec, the two-miner test, node→stone/clear-all and the UI remain |
+| 6b — Deposits and purification | **IN PROGRESS** | Ore rules, purity, raw drops, purification, gangue, conservative digging, the fail-closed `OreIdentity` resolver, the native deposit state/depletion classifier, native-wins drill extraction through the drained batch (hint-only worker, dual-authority eager path removed, DiscoverOre re-wired onto the batch commit), atomic first-use init and the locked manual-dig codec (full-inventory preflight, the player-store batch path, exhaustion miner-clear) landed; the two-miner test (blocked — deposit-model decision), node→stone/clear-all (deferred), F16 stages and the UI remain |
 | 6c — Multiblocks and rocket | **TO DO** | Rocket items/recipes exist; no multiblock, reactor, launch pad, rocket state machine or victory |
 | 7 — Hardening | **PARTIAL** | FFI `catch_unwind` + benchmarks + TickGuard landed; F08 lifecycle, release unwind, journal writer, `SimWriteTransaction` guard, commit-time CAS and the drained-batch live path landed (WP1/WP2); scale, soak and the crash-point suite remain |
 | Approved F01–F25 pack | **IN PROGRESS** | See §4 feature register; no feature has completed full real-adapter + stock-client acceptance |
 
 ### 3.2 Test evidence
 
-- **Rust:** `cargo test --manifest-path factory_rust/Cargo.toml` → **315/315 passed** (2026-12-25,
-  post WP4 first-use-init migration: the drained batch derives the deterministic init candidate
-  (content + world seed + position), commits it atomically as four metadata fields on first
-  extraction, re-applies the in-batch init for a second op on the same deposit, and
-  `ensureOreMetadata` is retired from the drill path; on top of the earlier Point 3 hint-only drill
-  + DiscoverOre re-wire); `cargo build --all-targets`, `cargo fmt --check`,
+- **Rust:** `cargo test --manifest-path factory_rust/Cargo.toml` → **326/326 passed** (2026-12-25,
+  post WP4 manual-dig codec landing: manual digging routes through the locked drained batch
+  (`OP_KIND_MANUAL_DIG` + `dry_run_manual_dig`) with the full-inventory preflight, first-use init,
+  depletion and the player-store batch path, proven at the pure-rule and FFI levels; on top of the WP4
+  first-use-init migration and the earlier Point 3 hint-only drill + DiscoverOre re-wire);
+  `cargo build --all-targets`, `cargo fmt --check`,
   `cargo clippy --all-targets` all clean (zero warnings); release builds with `panic = "unwind"`
   (F04 step 1); the suite also passed under AddressSanitizer (nightly) at the WP1 checkpoint.
 - **C++:** full engine suite **64 cases / 63 passed / 1 skipped** (skip = pre-existing engine
@@ -140,7 +140,7 @@ the details live in the git history and the §4 register; do not re-implement or
 - **F04 step 3 + live path** hint-only recipe worker: a completed cycle holds progress at the
   cycle length and marks `cycle_pending` — the worker never consumes or produces; the drained
   batch owns the authoritative mutation. `FactoryBridge` collects recipe-machine cycle positions
-  as hints (`drainCyclePositions`; miners keep the eager native path until WP4), and
+  as hints (`drainCyclePositions`; miners kept the eager native path until WP4, now removed), and
   `Server::AsyncRunStep` drains them into `NativePersistenceAdapter::runDrainedBatch` — one
   adapter transaction per drained batch: `SimWriteTransaction` → prepare → CAS revalidation →
   field-scoped apply → grouped map save → readback verification → sole commit.
@@ -163,6 +163,16 @@ the details live in the git history and the §4 register; do not re-implement or
   (partial, unknown, contradictory, zero-max or remaining>max sets are corrupt — never completed,
   clamped or overwritten) and `deposit_depletion` (u64 threshold math; Uninitialized/Invalid have
   no tier); exposed through `factory_deposit_amount_state` / `factory_deposit_depletion`.
+- **F07 batch codecs (WP4, landed 2026-12-25)** the locked drained-batch deposit authority: native-wins
+  drill extraction (`OP_KIND_MINER_EXTRACT` / `dry_run_miner_extract`, hint-only `tick_miner`, the eager
+  dual-authority path removed), atomic first-use init (`deposit_init_candidate` committed as four metadata
+  fields, world seed via `factory_set_world_seed`), DiscoverOre re-hooked onto the commit, and the
+  manual-dig codec (`OP_KIND_MANUAL_DIG` / `dry_run_manual_dig`) — full-inventory preflight
+  (`simulate_manual_dig_yield`), first-use init, depletion, and the **player-store batch path**
+  (`capturePlayer` / `applyPlayerWrites` / `savePlayers` / player-store readback) that applies the 1-unit
+  yield + deposit-counter postimages atomically under the batch CAS; exhaustion clears the attached drills
+  (`clear_miners_targeting_deposit`); the legacy C++ manual-dig + `ensureOreMetadata` path is retired (the
+  node is KEPT on every outcome — the node→stone transition is deferred).
 - **F10** progression rule engine + `unlock_tier` mapping + tech-tree view (staged; enforcement pending).
 - **F08 core** persistence lifecycle: codecs/framing, journal writer/scanner/compaction, snapshot
   codec, §6.1 recovery engine, migration chain, `PersistenceManager` (retention/read-only/
@@ -174,15 +184,16 @@ the details live in the git history and the §4 register; do not re-implement or
   id↔name round-trip through the real adapter; F04 CAS mismatch → read-only recovery +
   prepare/commit crash → roll-forward; F05 boiler dual registration.
 
-**Not landed (remainders):** native deposit initialization semantics inside batches (F07 guide
-steps 3–13: the state/depletion rules landed, but the atomic first-use initialization postimage,
-the locked miner/manual-dig codecs and the shared-counter model remain — WP4), the player-store
-batch path, the legacy-world migration importer (existing worlds without Rust files quarantine
-read-only until it lands), engine-level crash-point tests at every save point beyond the one
-executed prepare/commit roll-forward row (F09 harness — WP3), replacement of the eager miner
-`applyCycleComplete` path (rides WP4), F04 steps 2/9–13 (real bridge proofs, mutation audit,
-generic chest metadata, `applyInventory` replacement, legacy-path deletion, measurement audit)
-and the measured I/O targets (ordinary commit p95 < 10 ms, checkpoint p95 < 50 ms, ≤ 20 commits/s).
+**Not landed (remainders):** the F07 deposit-authority remainders — the literal two-DISTINCT-miners /
+one-deposit conservation test (blocked: `deposit_pos = miner_pos − Y` is injective, so a shared-deposit
+target needs a deposit-model decision), the node→stone transition + clear-all visual on exhaustion
+(deferred — needs engine content ids), and F16 visual-stage nodes as explicit `OreIdentity` entries; the
+legacy-world migration importer (existing worlds without Rust files quarantine read-only until it lands);
+engine-level crash-point tests at every save point beyond the one executed prepare/commit roll-forward row
+(F09 harness — WP3); F04 steps 2/9–13 (real bridge proofs, mutation audit, generic chest metadata,
+`applyInventory` replacement, legacy-path deletion, measurement audit); F02 session forms (owner/kind/nonce)
++ accepted-submit batch integration; and the measured I/O targets (ordinary commit p95 < 10 ms, checkpoint
+p95 < 50 ms, ≤ 20 commits/s).
 
 ### 3.4 Current source layout
 
@@ -225,8 +236,8 @@ Priority: **P0** correctness/security/survival blocker; **P1** approved gameplay
 | F04 | Stack, container, batch and tick-generation integrity | P0 | F03 | 11a | Steps 1/3/4 landed (release `panic="unwind"`, worker `catch_unwind` + RAII, generation-safe publication, hint-only recipe worker); `SimWriteTransaction` guard, commit-time CAS revalidation and the drained-batch live path landed (miners stay eager until WP4); steps 2/9–13 and the F02 batch integration remain | WP2 |
 | F05 | Boiler dual registration and fueled generator | P0 | F01,F03 | 11a | Rust landed; dual-role registration executed (F09 row); real `MEET_ADDNODE` proof remains | WP6 |
 | F06 | Native crafting and survival acquisition | P0 | F01,F03,F05 | 11a | Full craft set landed (not gated); real veto + `SURVIVAL.md` remain | WP5/6 |
-| F07 | Deposit authority, manual digging, drill discovery | P0 | F03,F04 | 11a | Deposit rules + single `OreIdentity` resolver + native deposit state/depletion classifier landed; guide steps 3–13 (shared counter, atomic first-use init in the locked batch, locked miner/manual-dig codecs, two-miner test) remain | WP4 |
-| F08 | Versioned simulation persistence and batch journal | P0 | F03 | 11a | **Core landed (WP1):** journal writer/scanner/compaction, snapshot codec, §6.1 recovery engine, migration chain, manager (retention/read-only/checkpoint), FactorySim serialize/restore, FFI batch surface, C++ adapter + Server wiring; live-server lifecycle proven. Remain: deposit-init semantics in batches, player-store path, legacy importer, engine crash-point tests (one row executed), I/O measurements | WP1 |
+| F07 | Deposit authority, manual digging, drill discovery | P0 | F03,F04 | 11a | Deposit rules + `OreIdentity` resolver + native state/depletion classifier + the locked batch codecs landed (drill native-wins extraction, atomic first-use init, manual-dig with full-inventory preflight + the player-store batch path, exhaustion miner-clear); remain: node→stone (deferred), two-miner test (blocked — deposit-model decision), F16 stages | WP4 |
+| F08 | Versioned simulation persistence and batch journal | P0 | F03 | 11a | **Core landed (WP1):** journal writer/scanner/compaction, snapshot codec, §6.1 recovery engine, migration chain, manager (retention/read-only/checkpoint), FactorySim serialize/restore, FFI batch surface, C++ adapter + Server wiring; live-server lifecycle proven. Deposit-init semantics in batches + the player-store path landed with WP4. Remain: legacy importer, engine crash-point tests (one row executed), I/O measurements | WP1 |
 | F09 | Stock-client end-to-end test harness | P0 | F01 | 11a | Tier-1 skeleton landed; 11 rows executed (F08 lifecycle, F02 stamp/veto/hostile forms, F03 registry round-trip, F04 stale-drop/CAS, F05 boiler); real-handler + fault-injection rows and Tier 2/3 remain | WP3 |
 | F10 | Shared progression, tech tree and enforced unlocks | P1 | F02,F06,F08 | 11b | Rule engine + view landed (staged); **enforcement remains** | WP5 |
 | F11 | Recipe capacity and complete production chains | P1 | F03,F04,F06,F10 | 11b | Not started; wave-1 item recipes + `FluidRequirement` | WP5 |
@@ -257,10 +268,11 @@ only; the linked guide owns exact steps, tests and done criteria.
 (journals, snapshots, §6.1 recovery, migration chain, manager, `FactorySim` capture/restore,
 FFI batch surface, C++ adapter + Server wiring) with the live-server fresh→checkpoint→restart
 proof (§3.2).
-**Remaining (before WP1 can be marked done):** native deposit initialization semantics inside
-batches (F07 guide steps 3–13 — WP4), player-store batch path, legacy-world migration importer,
-engine-level crash-point tests at every save point (rides the WP3 F09 harness; one prepare/commit
-roll-forward row executed), measured I/O targets. **Exit (full):** guide 11a F08 §9.
+**Remaining (before WP1 can be marked done):** legacy-world migration importer (existing worlds without
+Rust files quarantine read-only until it lands), engine-level crash-point tests at every save point (rides
+the WP3 F09 harness; one prepare/commit roll-forward row executed), measured I/O targets. The native
+deposit-init semantics inside batches and the player-store batch path landed with WP4 (the manual-dig
+codec). **Exit (full):** guide 11a F08 §9.
 **Guide:** 11a F08; §6.2–6.3 below.
 
 ### WP2 — F04 batch/CAS/generation + F02 hardening (P0) — PARTIAL (2026-12-24)
@@ -274,8 +286,8 @@ revalidation (`factory_batch_verify_preimages_locked`); and the drained-batch li
 `AsyncRunStep`).
 **Remaining:** F04 step 2 (real `FactoryBridge`/stock-client proofs of the WIP capacity work),
 step 9 (mutation/generation audit rows), step 10 (generic chest metadata), step 11 (`applyInventory`
-replacement), step 12 (legacy-path deletion — miners keep the eager `applyCycleComplete` until
-WP4), step 13 (interface/measurement audit); F02 session forms (owner/kind/nonce), accepted-submit
+replacement), step 12 (legacy-path deletion — the miner eager `applyCycleComplete` path was removed by
+WP4; any other legacy paths remain), step 13 (interface/measurement audit); F02 session forms (owner/kind/nonce), accepted-submit
 batch integration and the obsolete-path deletion; poisoned-lock/invalid-handle/deliberate-panic
 FFI tests (partial: fail-closed veto + no-transaction cases).
 **Entry:** satisfied. **Exit:** 11a F04 §9 + F02 §9.
@@ -294,24 +306,26 @@ before-after commit/checkpoint, retention churn, two-miner duplication); Tier 2
 (`SURVIVAL.md` human run). **Entry:** skeleton done; F04/F08 rows need the WP1/WP2 remainders.
 **Exit:** 11a F09 §9 per tier; never count direct Rust tests as stock-client proof.
 
-### WP4 — F07 full deposit authority (P0) — IN PROGRESS (first-use init landed)
-**Landed:** native-wins extraction rule through the drained batch (`dry_run_miner_extract`,
-`OP_KIND_MINER_EXTRACT`, shared poststate overlay); hint-only `tick_miner` + C++ drill-hint routing +
-removal of the dual-authority eager path; DiscoverOre re-hooked onto the batch commit; sync
-chain/power tests migrated off the drill source. **First-use init landed:** the batch derives the
-deterministic init candidate (`deposit_init_candidate`: grade + capacity from content + world seed +
-position), commits it atomically as four metadata fields on first extraction and re-applies the
-in-batch init for a second op on the same deposit; the world seed is supplied via
-`factory_set_world_seed` (from `batchPrepare`); `ensureOreMetadata` is retired from the drill path
-(`updateMinerTarget` computes purity/capacity from seed + content). Two-op conservation on one
-deposit is proven at the FFI level (single init, counter folded to `max − 2`, `consumed + remaining
-== max`).
-**Remaining:** re-home manual-dig init via the locked manual-dig codec with full-inventory preflight
-(`factory_manual_dig_*`) — manual-dig still uses the C++ lazy initializer; the literal
-two-DISTINCT-miners-one-deposit conservation test — blocked: `deposit_pos = miner_pos − Y` is
-injective, so a shared-deposit target needs a deposit-model decision; the node→stone transition +
-clear-all-on-exhaustion; F16 visual-stage nodes as explicit `OreIdentity` entries.
-**Exit:** 07b §6b.1 criteria (now in §8.2); two miners cannot duplicate a deposit.
+### WP4 — F07 full deposit authority (P0) — CORE LANDED (drill + manual-dig codecs); remainder blocked/deferred
+**Landed (committed — details in git history and §3.3):** native-wins extraction rule through the drained
+batch (`dry_run_miner_extract`, `OP_KIND_MINER_EXTRACT`, shared poststate overlay); hint-only `tick_miner`
++ C++ drill-hint routing + removal of the dual-authority eager path; DiscoverOre re-hooked onto the batch
+commit; first-use init (`deposit_init_candidate` committed atomically as four metadata fields, world seed
+via `factory_set_world_seed`, `ensureOreMetadata` retired from the drill path); two-op conservation on one
+deposit proven at the FFI level. **Manual-dig codec landed (2026-12-25, `7b5524852`):** manual digging now
+routes through the locked drained batch (`OP_KIND_MANUAL_DIG` + `dry_run_manual_dig`) — Rust owns the dig
+decision (full-inventory preflight `simulate_manual_dig_yield`, first-use init, depletion, DiscoverOre) and
+the engine keeps inventory storage; the batch applies the player yield + deposit-counter postimages
+atomically under the CAS (the player-store batch path: `capturePlayer` / `applyPlayerWrites` /
+`savePlayers` / player-store readback); exhaustion clears the attached drills
+(`clear_miners_targeting_deposit`); the legacy C++ manual-dig + `ensureOreMetadata` path is retired; the
+node is KEPT on every outcome (the node→stone transition is deferred).
+**Remaining (blocked / deferred — not P0 substrate):** the literal two-DISTINCT-miners-one-deposit
+conservation test — blocked: `deposit_pos = miner_pos − Y` is injective, so a shared-deposit target needs a
+deposit-model decision; the node→stone transition + clear-all visual on exhaustion — deferred (needs engine
+content ids; a separate increment); F16 visual-stage nodes as explicit `OreIdentity` entries (F16-owned).
+**Exit:** 07b §6b.1 criteria (now in §8.2); two miners cannot duplicate a deposit (the test stays blocked on
+the deposit-model decision — native-wins conservation already holds for the injective model).
 
 ### WP5 — F10 enforcement + F11 wave-1 recipes (P1) — blocked by WP1+WP2
 **F10 remaining:** server-side rejection of locked crafts/placements/recipes **before** mutation;
@@ -358,28 +372,35 @@ matches, stock clients play throughout). **Exit:** §8.2 wave-5 + final pack acc
 
 ```text
 WP0 (stabilize) — DONE
-  ├─► WP1 (F08 persistence) — CORE LANDED; remainder: deposit-init semantics in
-  │     batches, player-store path, legacy importer, crash-point tests, I/O targets ─┐
-  ├─► WP2 (F04 batch/CAS + F02) — steps 1/3/4, guard, CAS and drained-batch live  ─┤ (WP1+WP2
-  │     path LANDED; remainder: steps 2/9–13, session forms, batch integration) ────┤ share the
-  └─► WP3 (F09 Tier-1) — SKELETON + 11 ROWS LANDED; remainder: unexecuted rows, ─────┘ substrate)
-                 │          Tier 2/3
-         WP1+WP2 remainders ─┬─► WP4 (F07 full deposits)
-                 │          ├─► WP5 (F10 enforcement + F11 wave-1)
-                 │          └───────────────┴─► WP6 (survival vertical slice)
-                 │                                     │
-                 │                       WP6 ─► WP7 (wave 2: F15, F20–F23, F25)
-                 │                       WP7 ─► WP8 (wave 3: F12–F14, F16, F17, F24)
-                 │                       WP8 ─► WP9 (wave 4: F18, F19 = phase 6c)
-                 │                       WP9 ─► WP10 (wave 5: scale + soak + release)
+  ├─► WP1 (F08 persistence) — CORE LANDED; remainder: legacy-world importer,
+  │     crash-point tests, I/O targets ──────────────────────────────────┐
+  ├─► WP2 (F04 batch/CAS + F02) — steps 1/3/4 + guard + CAS + drained-  │ (WP1+WP2
+  │     batch live path LANDED; remainder: steps 2/9–13, session forms,  ├ share the
+  │     batch integration) ──────────────────────────────────────────────┤ substrate)
+  └─► WP3 (F09 Tier-1) — SKELETON + 11 ROWS LANDED; remainder:          ─────┘
+        unexecuted rows, Tier 2/3
+                 │
+    WP4 (F07 full deposits) — CORE LANDED (drill + manual-dig codecs,
+    │     player-store batch path); remainder: node→stone (deferred),
+    │     two-miner test (blocked on the deposit-model decision), F16 stages
+    │
+    WP1+WP2 remainders ─┬─► WP5 (F10 enforcement + F11 wave-1)
+                        └─► WP6 (survival vertical slice)
+                                │
+                  WP6  ─► WP7 (wave 2: F15, F20–F23, F25)
+                  WP7  ─► WP8 (wave 3: F12–F14, F16, F17, F24)
+                  WP8  ─► WP9 (wave 4: F18, F19 = phase 6c)
+                  WP9  ─► WP10 (wave 5: scale + soak + release)
 ```
 
-**NEXT IN ORDER:** WP4 (F07 full deposit authority — the landed `OreIdentity` resolver and
-deposit state classifier are its substrate) coordinated with the WP1/WP2 remainders (they share
-the drained-batch `factory_batch_*` substrate and the `SimWriteTransaction` lock discipline) →
-WP5 → WP3 completion (the unexecuted Tier-1 rows need the WP1/WP2/WP4 remainders plus fault
-injection) → WP6 → WP7. WP6/WP7 cannot produce acceptance evidence before the F09 harness runs
-the real paths.
+**NEXT IN ORDER:** WP4's core has landed (the drill + manual-dig codecs both run through the drained
+batch; the player-store batch path landed with the manual-dig codec). The P0 critical path is now the
+**WP1/WP2 remainders** (the legacy-world migration importer, F04 steps 2/9–13 and F02 session forms — they
+share the drained-batch `factory_batch_*` substrate and the `SimWriteTransaction` lock discipline), then
+**WP3 completion** (the unexecuted Tier-1 rows need the WP1/WP2 remainders plus fault injection), then
+**WP5** (F10 enforcement + F11 wave-1 recipes), then **WP6** (the survival vertical slice — the playable
+milestone). WP4's own remainders (node→stone, the two-miner test) are blocked/deferred and off the critical
+path. WP6/WP7 cannot produce acceptance evidence before the F09 harness runs the real paths.
 
 ---
 

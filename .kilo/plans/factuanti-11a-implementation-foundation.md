@@ -807,10 +807,17 @@ Roadmap register: F06 needs F01, F03, and F05; implementation also uses F04/F08 
 > op on the same deposit; the world seed is supplied via `factory_set_world_seed` (from
 > `batchPrepare`); `ensureOreMetadata` is retired from the drill path (`updateMinerTarget` computes
 > purity/capacity from seed + content). Two-op conservation on one deposit is proven at the FFI level.
-> Remaining (WP4 / guide steps 3, 5–13): re-home manual-dig init via the locked manual-dig codec with
-> full-inventory preflight (manual-dig still uses the C++ lazy initializer), the literal
-> two-miners/shared-deposit conservation test (blocked: `deposit_pos = miner_pos − Y` is injective — a
-> deposit-model decision is needed), and the node→stone transition + clear-all on exhaustion.
+> **Manual-dig codec landed (2026-12-25):** manual digging now routes through the locked drained batch
+> (`OP_KIND_MANUAL_DIG` + `dry_run_manual_dig`) — Rust owns the dig decision (full-inventory preflight via
+> `simulate_manual_dig_yield`, first-use `DepositInitCandidate`, depletion, DiscoverOre) and the engine keeps
+> inventory storage; the batch applies the player yield + deposit-counter postimages atomically under the CAS
+> (player-store path: `capturePlayer` / `FactoryPlayerWritePod` / `applyPlayerWrites` / `savePlayers`), and
+> exhaustion clears the attached drills (`clear_miners_targeting_deposit`). The legacy C++ manual-dig +
+> `ensureOreMetadata` path is retired; the node is KEPT on every outcome (the node→stone transition is a
+> separate increment — it needs engine content ids).
+> Remaining (WP4 / guide steps 3, 5–13): the literal two-miners/shared-deposit conservation test (blocked:
+> `deposit_pos = miner_pos − Y` is injective — a deposit-model decision is needed), and the node→stone
+> transition + clear-all visual on exhaustion.
 
 
 ### 1. Objective and non-goals
