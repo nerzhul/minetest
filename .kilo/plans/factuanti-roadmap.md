@@ -100,9 +100,12 @@ remote Moon, or true separate dimension.
 
 ### 3.2 Test evidence
 
-- **Rust:** `cargo test --manifest-path factory_rust/Cargo.toml` → **311/311 passed** (2026-12-24,
-  post WP4 Point 3: hint-only drill + drained-batch native-wins extraction + DiscoverOre re-wired
-  onto the batch commit); `cargo build --all-targets`, `cargo fmt --check`,
+- **Rust:** `cargo test --manifest-path factory_rust/Cargo.toml` → **315/315 passed** (2026-12-25,
+  post WP4 first-use-init migration: the drained batch derives the deterministic init candidate
+  (content + world seed + position), commits it atomically as four metadata fields on first
+  extraction, re-applies the in-batch init for a second op on the same deposit, and
+  `ensureOreMetadata` is retired from the drill path; on top of the earlier Point 3 hint-only drill
+  + DiscoverOre re-wire); `cargo build --all-targets`, `cargo fmt --check`,
   `cargo clippy --all-targets` all clean (zero warnings); release builds with `panic = "unwind"`
   (F04 step 1); the suite also passed under AddressSanitizer (nightly) at the WP1 checkpoint.
 - **C++:** full engine suite **64 cases / 63 passed / 1 skipped** (skip = pre-existing engine
@@ -291,18 +294,24 @@ before-after commit/checkpoint, retention churn, two-miner duplication); Tier 2
 (`SURVIVAL.md` human run). **Entry:** skeleton done; F04/F08 rows need the WP1/WP2 remainders.
 **Exit:** 11a F09 §9 per tier; never count direct Rust tests as stock-client proof.
 
-### WP4 — F07 full deposit authority (P0) — IN PROGRESS (Points 1–3 landed)
+### WP4 — F07 full deposit authority (P0) — IN PROGRESS (first-use init landed)
 **Landed:** native-wins extraction rule through the drained batch (`dry_run_miner_extract`,
-`OP_KIND_MINER_EXTRACT`, shared poststate overlay so two drills never double-spend); hint-only
-`tick_miner` + C++ drill-hint routing + removal of the dual-authority eager path
-(`applyCycleComplete`/`applyMinerOreDepletion`); DiscoverOre re-hooked onto the batch commit (base
-resource id, after durable commit); the sync chain/power tests migrated off the drill source and
-the C++ sync miner test asserting the hint-only contract.
-**Remaining:** atomic first-use initialization inside the locked batch (using the landed state
-classifier); the locked manual-dig codec with full-inventory preflight (`factory_manual_dig_*`);
-the two-miners-on-one-deposit conservation test (`successful_taken + remaining == max`); the
-node→stone transition + clear-all-on-exhaustion; F16 visual-stage nodes as explicit `OreIdentity`
-entries. **Exit:** 07b §6b.1 criteria (now in §8.2); two miners cannot duplicate a deposit.
+`OP_KIND_MINER_EXTRACT`, shared poststate overlay); hint-only `tick_miner` + C++ drill-hint routing +
+removal of the dual-authority eager path; DiscoverOre re-hooked onto the batch commit; sync
+chain/power tests migrated off the drill source. **First-use init landed:** the batch derives the
+deterministic init candidate (`deposit_init_candidate`: grade + capacity from content + world seed +
+position), commits it atomically as four metadata fields on first extraction and re-applies the
+in-batch init for a second op on the same deposit; the world seed is supplied via
+`factory_set_world_seed` (from `batchPrepare`); `ensureOreMetadata` is retired from the drill path
+(`updateMinerTarget` computes purity/capacity from seed + content). Two-op conservation on one
+deposit is proven at the FFI level (single init, counter folded to `max − 2`, `consumed + remaining
+== max`).
+**Remaining:** re-home manual-dig init via the locked manual-dig codec with full-inventory preflight
+(`factory_manual_dig_*`) — manual-dig still uses the C++ lazy initializer; the literal
+two-DISTINCT-miners-one-deposit conservation test — blocked: `deposit_pos = miner_pos − Y` is
+injective, so a shared-deposit target needs a deposit-model decision; the node→stone transition +
+clear-all-on-exhaustion; F16 visual-stage nodes as explicit `OreIdentity` entries.
+**Exit:** 07b §6b.1 criteria (now in §8.2); two miners cannot duplicate a deposit.
 
 ### WP5 — F10 enforcement + F11 wave-1 recipes (P1) — blocked by WP1+WP2
 **F10 remaining:** server-side rejection of locked crafts/placements/recipes **before** mutation;

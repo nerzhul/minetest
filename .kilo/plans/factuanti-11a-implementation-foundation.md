@@ -793,21 +793,24 @@ Roadmap register: F06 needs F01, F03, and F05; implementation also uses F04/F08 
 
 ## F07 — Single-authority ore deposits, conservative digging, and drill discovery
 
-> **Status (2026-12-24):** rule layer landed — the single fail-closed `OreIdentity` resolver
+> **Status (2026-12-25):** rule layer landed — the single fail-closed `OreIdentity` resolver
 > (`parse_ore_identity`/`is_ore_identity`, now carrying `base_resource_item` for DiscoverOre), the
 > native deposit state/depletion classifier (`DepositAmount`, `deposit_amount_from_metadata`,
-> `deposit_depletion`) and the conservative manual-dig planner. Drill extraction is now
-> **native-wins through the drained batch**: `tick_miner` is hint-only (emits a cycle hint, never
-> decrements or produces), the C++ bridge routes drill hints to `OP_KIND_MINER_EXTRACT`, and
-> `runDrainedBatch` reads the native deposit counter through the provider, applies the field-scoped
-> decrement + output and commits only the actual result — the dual-authority eager path
-> (`applyMinerOreDepletion`) is removed. DiscoverOre is re-hooked onto the batch commit (base
-> resource id, fired only after a durable commit). The sync chain/power tests that used the drill as
-> a synchronous production source are migrated (furnace / belt-seeded sources) and the C++ sync
-> miner test now asserts the hint-only contract. Remaining (WP4 / guide steps 3, 5–13): atomic
-> first-use initialization inside the locked batch, the locked manual-dig codec with full-inventory
-> preflight, the two-miner conservation test, and the node→stone transition + clear-all on
-> exhaustion.
+> `deposit_depletion`) and the conservative manual-dig planner. Drill extraction is
+> **native-wins through the drained batch**: `tick_miner` is hint-only, the C++ bridge routes drill
+> hints to `OP_KIND_MINER_EXTRACT`, and `runDrainedBatch` reads the native counter through the
+> provider, applies the field-scoped decrement + output and commits only the actual result — the
+> dual-authority eager path (`applyMinerOreDepletion`) is removed. DiscoverOre is re-hooked onto the
+> batch commit. **First-use init landed:** the batch derives the deterministic candidate
+> (`deposit_init_candidate`: grade + capacity from content + world seed + position), commits it
+> atomically as four metadata fields on first extraction and re-applies the in-batch init for a second
+> op on the same deposit; the world seed is supplied via `factory_set_world_seed` (from
+> `batchPrepare`); `ensureOreMetadata` is retired from the drill path (`updateMinerTarget` computes
+> purity/capacity from seed + content). Two-op conservation on one deposit is proven at the FFI level.
+> Remaining (WP4 / guide steps 3, 5–13): re-home manual-dig init via the locked manual-dig codec with
+> full-inventory preflight (manual-dig still uses the C++ lazy initializer), the literal
+> two-miners/shared-deposit conservation test (blocked: `deposit_pos = miner_pos − Y` is injective — a
+> deposit-model decision is needed), and the node→stone transition + clear-all on exhaustion.
 
 
 ### 1. Objective and non-goals
