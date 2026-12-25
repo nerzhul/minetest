@@ -212,6 +212,46 @@ pub fn compute_ore_purity(seed: u64, x: i16, y: i16, z: i16, ore_name: &str) -> 
     50 // unreachable: weights always sum to more than zero
 }
 
+/// The deterministic first-use initialization candidate of a deposit (guide
+/// 11a F07 step 3): the grade and capacity a freshly generated deposit takes,
+/// derived from content + the world seed + the node position ONLY. The
+/// candidate is attempt-local, non-authoritative and unpersisted — the locked
+/// batch commits it atomically (identity + purity + max + remaining) on the
+/// first approved extraction/inspection, and every refusal discards it.
+// Staged for F07 first-use initialization: the drained-batch init logic (the
+// follow-up increment of this migration) constructs this candidate and commits
+// it atomically; until then it is exercised only by its unit test.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepositInitCandidate {
+    /// The drawn grade (25/50/75/100), from `compute_ore_purity`.
+    pub purity: u8,
+    /// The capacity of a freshly generated deposit (the content
+    /// `initial_amount`); `ore_remaining` starts at this value.
+    pub max: u32,
+}
+
+/// Derive the first-use init candidate for the deposit `ore_name` at
+/// (x, y, z) under `seed`. Deterministic: the same seed/position/ore always
+/// yields the same candidate, so concurrent first users agree on the identity
+/// they would commit. FAILS CLOSED: an unknown ore yields `None` (never a
+/// guessed grade or capacity).
+// Staged for F07 first-use initialization (see DepositInitCandidate above).
+#[allow(dead_code)]
+pub fn deposit_init_candidate(
+    seed: u64,
+    x: i16,
+    y: i16,
+    z: i16,
+    ore_name: &str,
+) -> Option<DepositInitCandidate> {
+    let (_, def) = find_ore_deposit(ore_name)?;
+    Some(DepositInitCandidate {
+        purity: compute_ore_purity(seed, x, y, z, ore_name),
+        max: def.initial_amount,
+    })
+}
+
 /// Deposit units withdrawn by a single manual dig (tunable content constant).
 pub const MANUAL_DIG_UNITS: i32 = 1;
 
@@ -562,6 +602,34 @@ mod tests {
             compute_ore_purity(1, pos.0, pos.1, pos.2, "factuanti:ore_unknown"),
             50
         );
+    }
+
+    #[test]
+    fn deposit_init_candidate_is_deterministic_and_content_bound() {
+        // F07 step 3: the first-use candidate is deterministic (content + seed
+        // + position only), so concurrent first users agree on what to commit.
+        let pos = (100i16, -50i16, 200i16);
+        let c1 = deposit_init_candidate(12345, pos.0, pos.1, pos.2, "factuanti:ore_iron")
+            .expect("iron must resolve");
+        let c2 = deposit_init_candidate(12345, pos.0, pos.1, pos.2, "factuanti:ore_iron")
+            .expect("iron must resolve");
+        assert_eq!(
+            c1, c2,
+            "same seed/position/ore must give the same candidate"
+        );
+
+        // max is the content initial_amount for that ore.
+        assert_eq!(c1.max, 3000, "iron initial_amount is 3000");
+        // purity is a valid grade matching compute_ore_purity.
+        assert_eq!(
+            c1.purity,
+            compute_ore_purity(12345, pos.0, pos.1, pos.2, "factuanti:ore_iron")
+        );
+        assert!(matches!(c1.purity, 25 | 50 | 75 | 100));
+
+        // Different positions may draw different grades (the hash varies).
+        // Fail closed on an unknown ore (never a guessed grade/capacity).
+        assert!(deposit_init_candidate(12345, 0, 0, 0, "factuanti:ore_unknown").is_none());
     }
 
     #[test]
