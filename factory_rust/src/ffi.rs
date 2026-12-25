@@ -39,7 +39,20 @@ pub struct FactoryHandle {
     /// boundary. The token is never the simulation/persistence mutex (which are
     /// acquired per call under the guard); it only records ownership.
     write_tx_owner: AtomicU64,
+    /// F07 first-use init: the world seed the drained batch feeds to
+    /// `deposit_init_candidate` when a deposit is first extracted while still
+    /// Uninitialized. Runtime-only (never persisted — the handle is opaque to
+    /// C++ and the seed is re-supplied each world load via
+    /// `factory_set_world_seed`). `WORLD_SEED_UNSET` means "not supplied yet":
+    /// an Uninitialized deposit then fails closed (refused) rather than deriving
+    /// a candidate from a wrong seed.
+    world_seed: AtomicU64,
 }
+
+/// Sentinel for "world seed not yet supplied" (see `FactoryHandle::world_seed`).
+/// `u64::MAX` is chosen because a real world seed equal to it is astronomically
+/// unlikely, so the sentinel never collides with a genuine seed.
+const WORLD_SEED_UNSET: u64 = u64::MAX;
 
 /// Per-thread owner token for the `SimWriteTransaction` guard. Each thread gets
 /// a stable, unique non-zero u64 (lazily assigned from a global counter). The
@@ -136,6 +149,7 @@ pub extern "C" fn factory_init() -> *mut FactoryHandle {
             sim: Mutex::new(FactorySim::new(num_threads)),
             persistence: Mutex::new(None),
             write_tx_owner: AtomicU64::new(0),
+            world_seed: AtomicU64::new(WORLD_SEED_UNSET),
         });
         Box::into_raw(handle)
     }))
@@ -155,6 +169,28 @@ pub unsafe extern "C" fn factory_destroy(handle: *mut FactoryHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let _ = Box::from_raw(handle);
     }));
+}
+
+/// Supplies the world seed for F07 first-use deposit initialization. The C++
+/// adapter calls this once per world load (from `ServerMap::getSeed()`); the
+/// drained batch then derives the deterministic init candidate
+/// (`deposit_init_candidate`) for a deposit first extracted while still
+/// Uninitialized. Runtime-only (never persisted — the seed is re-supplied each
+/// load). Until it is called, an Uninitialized deposit fails closed (refused)
+/// rather than deriving a candidate from a wrong seed.
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and stay valid.
+#[no_mangle]
+pub unsafe extern "C" fn factory_set_world_seed(handle: *mut FactoryHandle, seed: u64) {
+    if handle.is_null() {
+        return;
+    }
+    let h = &*handle;
+    if h.magic != FACTORY_MAGIC {
+        return;
+    }
+    h.world_seed.store(seed, Ordering::SeqCst);
 }
 
 /// Returns a version string. For FFI round-trip tests.
@@ -3148,6 +3184,15 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         // on that deposit so far (the evolving shared poststate).
         let mut deposit_overlay: std::collections::HashMap<BlockPos, u32> =
             std::collections::HashMap::new();
+        // F07 first-use init: the world seed (the handle is valid — `dual_lock`
+        // above checked the magic) feeds `deposit_init_candidate` for a deposit
+        // first extracted while Uninitialized. `initialized_deposits` records
+        // the deposits this batch initializes in-batch (deposit -> identity,
+        // purity, max) so a SECOND op on the same fresh deposit re-applies the
+        // Initialized state the remaining-only overlay would otherwise lose.
+        let world_seed = (*handle).world_seed.load(Ordering::SeqCst);
+        let mut initialized_deposits: std::collections::HashMap<BlockPos, (String, u8, u32)> =
+            std::collections::HashMap::new();
         for op in op_slice {
             let pos = BlockPos {
                 x: op.x,
@@ -3172,6 +3217,50 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 // Fold in any prior extraction on this deposit within the batch.
                 if let Some(remaining) = deposit_overlay.get(&deposit_pos) {
                     native.ore_remaining = Some(remaining.to_string());
+                }
+                // F07 first-use init. Re-apply an in-batch initialization (a
+                // second op on a deposit this batch already freshened must see
+                // the Initialized identity/purity/max the remaining-only overlay
+                // drops), then derive the candidate for a genuinely
+                // Uninitialized deposit. Attempt-local: only the APPLIED
+                // poststate + the 4-field meta write persist it; every refusal
+                // discards it. Fail closed when the seed is unset or the deposit
+                // identity is not recoverable from the drill's raw target item.
+                if let Some((ore_name, purity, max)) = initialized_deposits.get(&deposit_pos) {
+                    native.ore_type = Some(ore_name.clone());
+                    native.ore_purity = Some(purity.to_string());
+                    native.ore_max = Some(max.to_string());
+                }
+                if content::ores::deposit_amount_from_metadata(
+                    native.ore_type.as_deref(),
+                    native.ore_purity.as_deref(),
+                    native.ore_max.as_deref(),
+                    native.ore_remaining.as_deref(),
+                ) == content::ores::DepositAmount::Uninitialized
+                    && world_seed != WORLD_SEED_UNSET
+                {
+                    let deposit_node = sim
+                        .machines
+                        .get(&pos)
+                        .and_then(|m| content::ores::ore_node_from_raw_item(m.miner_target_item));
+                    if let Some(node) = deposit_node {
+                        if let Some(candidate) = content::ores::deposit_init_candidate(
+                            world_seed,
+                            deposit_pos.x,
+                            deposit_pos.y,
+                            deposit_pos.z,
+                            node,
+                        ) {
+                            native.ore_type = Some(node.to_string());
+                            native.ore_purity = Some(candidate.purity.to_string());
+                            native.ore_max = Some(candidate.max.to_string());
+                            native.ore_remaining = Some(candidate.max.to_string());
+                            initialized_deposits.insert(
+                                deposit_pos,
+                                (node.to_string(), candidate.purity, candidate.max),
+                            );
+                        }
+                    }
                 }
                 let ore_name = native.ore_type.clone().unwrap_or_default();
                 let run = sim.dry_run_miner_extract(pos, &ore_name, &native);
@@ -3240,11 +3329,15 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             }
         }
 
-        // 3b. The deposit counter metadata writes (F07): one `ore_remaining`
-        //     write per distinct deposit carrying the batch-final remaining
-        //     (the overlay already folded every extraction on that deposit), so
-        //     two miners on one deposit decrement the counter exactly once each
-        //     in sequence and never double-spend it.
+        // 3b. The deposit counter metadata writes (F07): one write per distinct
+        //     deposit. A deposit first-used (initialized) by this batch gets all
+        //     four fields (ore_type, ore_purity, ore_max, ore_remaining) written
+        //     atomically with the first extraction — the init candidate is
+        //     committed together with the decrement. An already-initialized
+        //     deposit gets only the `ore_remaining` decrement (the overlay
+        //     already folded every extraction on it), so two miners on one
+        //     deposit decrement the counter exactly once each in sequence and
+        //     never double-spend it.
         let mut meta_writes: Vec<FactoryMetaWritePod> = Vec::new();
         let mut seen_deposits: Vec<BlockPos> = Vec::new();
         for (_miner_pos, deposit_pos, post) in &miner_applied {
@@ -3256,22 +3349,38 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 .get(deposit_pos)
                 .copied()
                 .unwrap_or(post.deposit_remaining);
-            let mut key = [0u8; 16];
-            key[..13].copy_from_slice(b"ore_remaining"); // NUL stays at [13]
-            let value_str = final_remaining.to_string();
-            let mut value = [0u8; 32];
-            let n = value_str.len().min(31);
-            value[..n].copy_from_slice(&value_str.as_bytes()[..n]);
-            meta_writes.push(FactoryMetaWritePod {
-                x: deposit_pos.x,
-                y: deposit_pos.y,
-                z: deposit_pos.z,
-                _pad: 0,
-                key,
-                value,
-                value_len: n as u32,
-                _pad2: 0,
-            });
+            // Build one metadata field write (key/value are NUL-terminated in
+            // the fixed POD buffers; `value_len` is the payload byte count).
+            let mut push_field = |field: &str, value_str: &str| {
+                let mut key = [0u8; 16];
+                let kb = field.as_bytes();
+                key[..kb.len().min(15)].copy_from_slice(&kb[..kb.len().min(15)]);
+                let mut value = [0u8; 32];
+                let vb = value_str.as_bytes();
+                let n = vb.len().min(31);
+                value[..n].copy_from_slice(&vb[..n]);
+                meta_writes.push(FactoryMetaWritePod {
+                    x: deposit_pos.x,
+                    y: deposit_pos.y,
+                    z: deposit_pos.z,
+                    _pad: 0,
+                    key,
+                    value,
+                    value_len: n as u32,
+                    _pad2: 0,
+                });
+            };
+            if let Some((ore_name, purity, max)) = initialized_deposits.get(deposit_pos) {
+                let purity_s = purity.to_string();
+                let max_s = max.to_string();
+                let remaining_s = final_remaining.to_string();
+                push_field("ore_type", ore_name);
+                push_field("ore_purity", &purity_s);
+                push_field("ore_max", &max_s);
+                push_field("ore_remaining", &remaining_s);
+            } else {
+                push_field("ore_remaining", &final_remaining.to_string());
+            }
         }
 
         // 4. Touched map-block stores (distinct block keys, canonical order):
@@ -4319,6 +4428,163 @@ mod ffi_persistence_tests {
         }
     }
 
+    /// F07 first-use init: a drill extracting a deposit still UNINITIALIZED
+    /// (readable store, no ore fields) derives the deterministic candidate
+    /// (purity + capacity from content + world seed + position) and commits it
+    /// atomically — the FOUR metadata fields (ore_type, ore_purity, ore_max,
+    /// ore_remaining) plus the output write in one batch. The counter starts at
+    /// max and decrements by the yield. The deposit identity is recovered from
+    /// the drill's raw target item (the C++ sets it from the node below).
+    #[test]
+    fn miner_extract_batch_first_use_init() {
+        let world = TempWorld::new("miner_init");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        // The drill's raw target: iron normal grade. Resolve its id through the
+        // registry so the test does not hard-code the sparse id scheme.
+        let raw_item_id =
+            crate::content::item_registry().name_to_id("factuanti:raw_iron_ore_normal");
+        assert_ne!(raw_item_id, 0, "raw_iron_ore_normal must be registered");
+
+        // A drill at `mpos` over an uninitialized deposit at `dpos = mpos - Y`.
+        let mpos = BlockPos {
+            x: 31,
+            y: 64,
+            z: 11,
+        };
+        let dpos = BlockPos {
+            x: 31,
+            y: 63,
+            z: 11,
+        };
+        assert!(unsafe { factory_add_machine(handle, mpos.x, mpos.y, mpos.z, 0) });
+        assert!(unsafe {
+            factory_set_miner_target(handle, mpos.x, mpos.y, mpos.z, raw_item_id, 3000, 50)
+        });
+        // Supply the world seed exactly as the C++ adapter does per world load.
+        let seed = 0xC0FFEEu64;
+        unsafe { factory_set_world_seed(handle, seed) };
+
+        // The deposit block is READABLE but carries no ore metadata: an
+        // unrelated marker field makes the store readable (the real provider
+        // captures every loaded block) and the absent ore fields classify it
+        // Uninitialized.
+        TEST_META.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(dpos),
+                vec![(
+                    block_store_list_name(dpos, "unrelated_marker"),
+                    b"1".to_vec(),
+                )],
+            );
+        });
+        // The drill block's (empty) output list gives the output write a home.
+        TEST_STORES.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(mpos),
+                vec![(block_store_list_name(mpos, "output"), vec![])],
+            );
+        });
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [FactoryBatchOpPod {
+            kind: OP_KIND_MINER_EXTRACT,
+            x: mpos.x,
+            y: mpos.y,
+            z: mpos.z,
+            _pad: 0,
+        }];
+        let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
+        let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 64,
+            meta_writes: meta_buf.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the first-use extraction applies");
+
+        // The output write carries the raw target item.
+        let writes = &writes_buf[..prep.write_count as usize];
+        assert!(
+            writes
+                .iter()
+                .any(|w| w.item_id == raw_item_id as u32 && w.count == 1),
+            "the drill output gains the raw item"
+        );
+
+        // The init commits ALL FOUR deposit fields (not just ore_remaining).
+        let meta = &meta_buf[..prep.meta_write_count as usize];
+        let field = |name: &str| -> Option<String> {
+            meta.iter().find_map(|w| {
+                let end = w.key.iter().position(|&b| b == 0).unwrap_or(16);
+                let k = std::str::from_utf8(&w.key[..end]).ok()?;
+                (k == name).then(|| {
+                    std::str::from_utf8(&w.value[..w.value_len as usize])
+                        .unwrap_or("")
+                        .to_string()
+                })
+            })
+        };
+        assert_eq!(
+            field("ore_type").as_deref(),
+            Some("factuanti:ore_iron"),
+            "the identity is recovered from the raw target"
+        );
+        assert_eq!(
+            field("ore_max").as_deref(),
+            Some("3000"),
+            "iron initial_amount"
+        );
+        let purity: u8 = field("ore_purity").unwrap().parse().unwrap();
+        assert!(matches!(purity, 25 | 50 | 75 | 100), "a valid grade");
+        let remaining: u32 = field("ore_remaining").unwrap().parse().unwrap();
+        assert_eq!(
+            remaining, 2999,
+            "the counter starts at max and decrements by the yield (1)"
+        );
+
+        let batch_id = prep.batch_id;
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, batch_id) },
+            PERSIST_STATUS_OK
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        let stack = unsafe { factory_machine_take_output(handle, mpos.x, mpos.y, mpos.z, 10) };
+        assert_eq!(stack.item_id, raw_item_id);
+        assert_eq!(stack.count, 1);
+
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
     #[test]
     fn batch_cas_revalidation_detects_native_change() {
         let world = TempWorld::new("cas");
@@ -4689,6 +4955,7 @@ mod ffi_persistence_tests {
             sim: Mutex::new(FactorySim::new(1)),
             persistence: Mutex::new(None),
             write_tx_owner: AtomicU64::new(0),
+            world_seed: AtomicU64::new(WORLD_SEED_UNSET),
         }));
         assert!(!unsafe { factory_write_transaction_begin(bogus) });
         assert!(!unsafe { factory_write_transaction_end(bogus) });

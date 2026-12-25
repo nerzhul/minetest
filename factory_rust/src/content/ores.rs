@@ -218,10 +218,6 @@ pub fn compute_ore_purity(seed: u64, x: i16, y: i16, z: i16, ore_name: &str) -> 
 /// candidate is attempt-local, non-authoritative and unpersisted — the locked
 /// batch commits it atomically (identity + purity + max + remaining) on the
 /// first approved extraction/inspection, and every refusal discards it.
-// Staged for F07 first-use initialization: the drained-batch init logic (the
-// follow-up increment of this migration) constructs this candidate and commits
-// it atomically; until then it is exercised only by its unit test.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DepositInitCandidate {
     /// The drawn grade (25/50/75/100), from `compute_ore_purity`.
@@ -236,8 +232,6 @@ pub struct DepositInitCandidate {
 /// yields the same candidate, so concurrent first users agree on the identity
 /// they would commit. FAILS CLOSED: an unknown ore yields `None` (never a
 /// guessed grade or capacity).
-// Staged for F07 first-use initialization (see DepositInitCandidate above).
-#[allow(dead_code)]
 pub fn deposit_init_candidate(
     seed: u64,
     x: i16,
@@ -250,6 +244,30 @@ pub fn deposit_init_candidate(
         purity: compute_ore_purity(seed, x, y, z, ore_name),
         max: def.initial_amount,
     })
+}
+
+/// Resolve a raw grade item id back to its ore deposit node name. The drill's
+/// target item is the raw grade variant of the deposit under it (the C++
+/// `updateMinerTarget` sets it from the node below), so the drained batch can
+/// recover the deposit identity from the miner target when the native metadata
+/// is not yet initialized (first-use init, guide 11a F07 step 3). FAILS
+/// CLOSED: an id that is not a registered raw grade item (`{raw_base}_{grade}`)
+/// yields `None` — never a guessed ore.
+pub fn ore_node_from_raw_item(item_id: u16) -> Option<&'static str> {
+    let name = crate::content::item_registry().id_to_name(item_id);
+    if name.is_empty() {
+        return None;
+    }
+    // The raw item name is "{raw_item_base}_{grade}" (grade ∈ impure/normal/
+    // rich/pure); match the ore whose raw_item_base is the exact prefix.
+    for (node, raw_base) in ORE_RAW_ITEMS.iter() {
+        for grade in ["impure", "normal", "rich", "pure"] {
+            if name == format!("{raw_base}_{grade}") {
+                return Some(node);
+            }
+        }
+    }
+    None
 }
 
 /// Deposit units withdrawn by a single manual dig (tunable content constant).
@@ -630,6 +648,29 @@ mod tests {
         // Different positions may draw different grades (the hash varies).
         // Fail closed on an unknown ore (never a guessed grade/capacity).
         assert!(deposit_init_candidate(12345, 0, 0, 0, "factuanti:ore_unknown").is_none());
+    }
+
+    #[test]
+    fn ore_node_from_raw_item_round_trips_every_grade() {
+        // Every raw grade item resolves back to its ore deposit node; a
+        // non-raw id (base resource, gap, unknown) fails closed.
+        for (node, raw_base) in ORE_RAW_ITEMS.iter() {
+            for grade in ["impure", "normal", "rich", "pure"] {
+                let name = format!("{raw_base}_{grade}");
+                let id = crate::content::item_registry().name_to_id(&name);
+                assert_ne!(id, 0, "{name} must be a registered item");
+                assert_eq!(
+                    ore_node_from_raw_item(id),
+                    Some(*node),
+                    "{name} must resolve back to {node:?}"
+                );
+            }
+        }
+        // A base resource id (factuanti:iron_ore = 10) and unknown ids are not
+        // raw grade items -> fail closed.
+        assert_eq!(ore_node_from_raw_item(10), None);
+        assert_eq!(ore_node_from_raw_item(0), None);
+        assert_eq!(ore_node_from_raw_item(65535), None);
     }
 
     #[test]
