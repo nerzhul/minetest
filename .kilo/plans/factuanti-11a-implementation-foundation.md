@@ -793,16 +793,21 @@ Roadmap register: F06 needs F01, F03, and F05; implementation also uses F04/F08 
 
 ## F07 — Single-authority ore deposits, conservative digging, and drill discovery
 
-> **Status (2026-12-24):** roadmap steps 1–3 landed — deposit rules in `content/ores.rs`
-> (8 definitions, deterministic purity hash, raw-item mapping, conservative 1-unit dig planner
-> with full-inventory refusal), drill discovery by base resource id, clear-drill-on-exhaustion.
-> Guide steps 1–2 (rule layer) landed: the single fail-closed `OreIdentity` resolver
-> (`parse_ore_identity`/`is_ore_identity`; the C++ prefix check is retired in `isOreNodeName`,
-> the legacy FFI survives only for the manual-dig guard) and the native deposit state/depletion
-> classifier (`DepositAmount`, `deposit_amount_from_metadata`, `deposit_depletion` + the
-> `factory_deposit_amount_state`/`factory_deposit_depletion` FFI). Remaining: guide steps 3–13 —
-> the shared-counter model, atomic first-use initialization inside the locked batch, the locked
-> miner/manual-dig codecs, miner hint-only migration and the two-miner test (WP4).
+> **Status (2026-12-24):** rule layer landed — the single fail-closed `OreIdentity` resolver
+> (`parse_ore_identity`/`is_ore_identity`, now carrying `base_resource_item` for DiscoverOre), the
+> native deposit state/depletion classifier (`DepositAmount`, `deposit_amount_from_metadata`,
+> `deposit_depletion`) and the conservative manual-dig planner. Drill extraction is now
+> **native-wins through the drained batch**: `tick_miner` is hint-only (emits a cycle hint, never
+> decrements or produces), the C++ bridge routes drill hints to `OP_KIND_MINER_EXTRACT`, and
+> `runDrainedBatch` reads the native deposit counter through the provider, applies the field-scoped
+> decrement + output and commits only the actual result — the dual-authority eager path
+> (`applyMinerOreDepletion`) is removed. DiscoverOre is re-hooked onto the batch commit (base
+> resource id, fired only after a durable commit). The sync chain/power tests that used the drill as
+> a synchronous production source are migrated (furnace / belt-seeded sources) and the C++ sync
+> miner test now asserts the hint-only contract. Remaining (WP4 / guide steps 3, 5–13): atomic
+> first-use initialization inside the locked batch, the locked manual-dig codec with full-inventory
+> preflight, the two-miner conservation test, and the node→stone transition + clear-all on
+> exhaustion.
 
 
 ### 1. Objective and non-goals

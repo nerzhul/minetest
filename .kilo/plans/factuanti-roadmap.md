@@ -93,20 +93,21 @@ remote Moon, or true separate dimension.
 | 5 — UI and interaction | **DONE** | `ui/formspec.rs`, `formspec_bridge.cpp` |
 | 5b — Advanced logistics | **DONE** | `sim/logistics.rs`: sorters, mergers, splitters |
 | 6 — Game content | **IN PROGRESS** | Native placement, unified registry, fueled generator, full craft set, F10 rule engine landed; enforcement + real-path proofs remain |
-| 6b — Deposits and purification | **IN PROGRESS** | Ore rules, purity, raw drops, drills, purification, gangue, conservative digging, the single fail-closed `OreIdentity` resolver and the native deposit state/depletion classifier landed; shared-counter atomic batch init + UI remain |
+| 6b — Deposits and purification | **IN PROGRESS** | Ore rules, purity, raw drops, purification, gangue, conservative digging, the fail-closed `OreIdentity` resolver, the native deposit state/depletion classifier and native-wins drill extraction through the drained batch (hint-only worker, dual-authority eager path removed, DiscoverOre re-wired onto the batch commit) landed; atomic first-use init, the locked manual-dig codec, the two-miner test, node→stone/clear-all and the UI remain |
 | 6c — Multiblocks and rocket | **TO DO** | Rocket items/recipes exist; no multiblock, reactor, launch pad, rocket state machine or victory |
 | 7 — Hardening | **PARTIAL** | FFI `catch_unwind` + benchmarks + TickGuard landed; F08 lifecycle, release unwind, journal writer, `SimWriteTransaction` guard, commit-time CAS and the drained-batch live path landed (WP1/WP2); scale, soak and the crash-point suite remain |
 | Approved F01–F25 pack | **IN PROGRESS** | See §4 feature register; no feature has completed full real-adapter + stock-client acceptance |
 
 ### 3.2 Test evidence
 
-- **Rust:** `cargo test --manifest-path factory_rust/Cargo.toml` → **305/305 passed** (2026-12-24,
-  post drained-batch/write-transaction); `cargo build --all-targets`, `cargo fmt --check`,
+- **Rust:** `cargo test --manifest-path factory_rust/Cargo.toml` → **311/311 passed** (2026-12-24,
+  post WP4 Point 3: hint-only drill + drained-batch native-wins extraction + DiscoverOre re-wired
+  onto the batch commit); `cargo build --all-targets`, `cargo fmt --check`,
   `cargo clippy --all-targets` all clean (zero warnings); release builds with `panic = "unwind"`
   (F04 step 1); the suite also passed under AddressSanitizer (nightly) at the WP1 checkpoint.
 - **C++:** full engine suite **64 cases / 63 passed / 1 skipped** (skip = pre-existing engine
   `test_serialization.cpp` IEC559 check; assertion totals vary with the randomized engine tests).
-  Factuanti subsets: `[factuanti]` **36 cases / 681 assertions** (stable) and `[factuanti_e2e]`
+  Factuanti subsets: `[factuanti]` **36 cases / 680 assertions** and `[factuanti_e2e]`
   **8 cases / 442 assertions** — all passing.
 - **Drained-batch live-path evidence (2026-12-24, in-process):** the CAS-mismatch row drives the
   real FFI through prepare → native edit → `factory_batch_verify_preimages_locked` mismatch →
@@ -290,13 +291,18 @@ before-after commit/checkpoint, retention churn, two-miner duplication); Tier 2
 (`SURVIVAL.md` human run). **Entry:** skeleton done; F04/F08 rows need the WP1/WP2 remainders.
 **Exit:** 11a F09 §9 per tier; never count direct Rust tests as stock-client proof.
 
-### WP4 — F07 full deposit authority (P0) — blocked by WP1+WP2
-**Remaining:** remove the per-miner authoritative decrement (derived cache only) and the eager
-miner `applyCycleComplete` path; register the F16 visual-stage nodes as explicit `OreIdentity`
-entries (base resolver landed); two-miners-on-one-deposit test; manual-dig / drill /
-first-inspection interleaving; atomic first-use initialization inside the locked batch using the
-landed state classifier. **Exit:** 07b §6b.1 criteria (now in §8.2); two miners cannot duplicate
-a deposit.
+### WP4 — F07 full deposit authority (P0) — IN PROGRESS (Points 1–3 landed)
+**Landed:** native-wins extraction rule through the drained batch (`dry_run_miner_extract`,
+`OP_KIND_MINER_EXTRACT`, shared poststate overlay so two drills never double-spend); hint-only
+`tick_miner` + C++ drill-hint routing + removal of the dual-authority eager path
+(`applyCycleComplete`/`applyMinerOreDepletion`); DiscoverOre re-hooked onto the batch commit (base
+resource id, after durable commit); the sync chain/power tests migrated off the drill source and
+the C++ sync miner test asserting the hint-only contract.
+**Remaining:** atomic first-use initialization inside the locked batch (using the landed state
+classifier); the locked manual-dig codec with full-inventory preflight (`factory_manual_dig_*`);
+the two-miners-on-one-deposit conservation test (`successful_taken + remaining == max`); the
+node→stone transition + clear-all-on-exhaustion; F16 visual-stage nodes as explicit `OreIdentity`
+entries. **Exit:** 07b §6b.1 criteria (now in §8.2); two miners cannot duplicate a deposit.
 
 ### WP5 — F10 enforcement + F11 wave-1 recipes (P1) — blocked by WP1+WP2
 **F10 remaining:** server-side rejection of locked crafts/placements/recipes **before** mutation;
