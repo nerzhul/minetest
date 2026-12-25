@@ -87,6 +87,12 @@ struct PendingBatch {
     /// mismatch after `prepared` stops mutation and leaves the record prepared
     /// for read-only recovery.
     store_images: Vec<StoreImage>,
+    /// DiscoverOre base resource item ids of the drill extractions in this
+    /// batch (deduplicated). Fired by `factory_batch_commit_locked` only after
+    /// the commit is durable — discovery is reported after an actual
+    /// extraction, never after a refusal or a read-only view (guide 11a F07
+    /// step 8).
+    discover_ores: Vec<u16>,
 }
 
 /// The recovery-resolved prepared batch awaiting `finish_prepared`.
@@ -3564,6 +3570,23 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             }
         };
 
+        // 9b. DiscoverOre base resource ids of the drill extractions in this
+        //     batch (deduplicated). The commit fires them only after the
+        //     commit is durable (guide 11a F07 step 8): discovery is reported
+        //     after an actual extraction, never after a refusal or a
+        //     read-only view. The base id resolves through the single
+        //     OreIdentity authority from each extraction's deposit node.
+        let mut discover_ores: Vec<u16> = Vec::new();
+        for (_miner_pos, _deposit_pos, post) in &miner_applied {
+            if let Some(identity) = crate::content::ores::parse_ore_identity(&post.deposit_ore_type)
+            {
+                let id = identity.base_resource_item;
+                if !discover_ores.contains(&id) {
+                    discover_ores.push(id);
+                }
+            }
+        }
+
         // 10. Stash the pending batch + fill the out pod.
         slot.pending = Some(PendingBatch {
             batch_id,
@@ -3574,6 +3597,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             rust_delta: delta_bytes,
             poststate_manifest,
             store_images: images.images.clone(),
+            discover_ores,
         });
         out_pod.status = PREP_STATUS_OK;
         out_pod.batch_id = batch_id;
@@ -3684,6 +3708,14 @@ pub unsafe extern "C" fn factory_batch_commit_locked(
                     let _ = sim.restore_persistence_sections(&sections);
                 }
                 sim.note_intents_completed(pending.next_intent_id);
+                // F07 step 8: report DiscoverOre for the drill extractions in
+                // this batch — only now that the commit is durable. A refused
+                // or uncommitted batch never reaches here, so discovery is
+                // reported after an actual extraction only. `note_ore_mined`
+                // is idempotent (a set), so overlapping batches are safe.
+                for ore_id in pending.discover_ores {
+                    sim.note_ore_mined(ore_id);
+                }
                 PERSIST_STATUS_OK
             }
             Err(PersistenceError::ReadOnly) => PERSIST_STATUS_READ_ONLY,
@@ -4168,6 +4200,120 @@ mod ffi_persistence_tests {
         let stack = unsafe { factory_machine_take_output(handle, mpos.x, mpos.y, mpos.z, 10) };
         assert_eq!(stack.item_id, 10);
         assert_eq!(stack.count, 1);
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// F07 step 8: a committed drill extraction reports DiscoverOre. The
+    /// discovery used to be chained inside the eager `applyMinerOreDepletion`
+    /// (now removed); it is re-hooked onto the drained-batch commit, so a
+    /// committed coal extraction records the canonical BASE resource (item 2)
+    /// and the Coal Discovery milestone fires on the next delta poll. The
+    /// milestone is the observable proof the base id — not a raw grade or a
+    /// stage id — was recorded.
+    #[test]
+    fn miner_extract_batch_fires_discovery() {
+        let world = TempWorld::new("miner_discovery");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        // A drill over a COAL deposit (base resource item 2 — the condition
+        // of the Coal Discovery milestone).
+        let mpos = BlockPos { x: 21, y: 64, z: 9 };
+        let dpos = BlockPos { x: 21, y: 63, z: 9 };
+        assert!(unsafe { factory_add_machine(handle, mpos.x, mpos.y, mpos.z, 0) });
+        // Target raw coal, normal grade (purity 50) = item 201.
+        assert!(unsafe { factory_set_miner_target(handle, mpos.x, mpos.y, mpos.z, 201, 100, 50) });
+
+        TEST_META.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(dpos),
+                vec![
+                    (
+                        block_store_list_name(dpos, "ore_type"),
+                        b"factuanti:ore_coal".to_vec(),
+                    ),
+                    (block_store_list_name(dpos, "ore_purity"), b"50".to_vec()),
+                    (block_store_list_name(dpos, "ore_max"), b"1000".to_vec()),
+                    (
+                        block_store_list_name(dpos, "ore_remaining"),
+                        b"100".to_vec(),
+                    ),
+                ],
+            );
+        });
+        TEST_STORES.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(mpos),
+                vec![(block_store_list_name(mpos, "output"), vec![])],
+            );
+        });
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [FactoryBatchOpPod {
+            kind: OP_KIND_MINER_EXTRACT,
+            x: mpos.x,
+            y: mpos.y,
+            z: mpos.z,
+            _pad: 0,
+        }];
+        let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
+        let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 64,
+            meta_writes: meta_buf.as_mut_ptr(),
+            meta_write_count: 0,
+            meta_writes_cap: 16,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the coal extraction applies");
+        let batch_id = prep.batch_id;
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, batch_id) },
+            PERSIST_STATUS_OK
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // Polling deltas runs check_milestones: the committed extraction
+        // recorded the coal base resource, so Coal Discovery (id 0,
+        // DiscoverOre(2)) fires.
+        let mut deltas = vec![SimDelta::dummy(); 16];
+        let n = unsafe { factory_poll_deltas(handle, deltas.as_mut_ptr(), 16) };
+        let fired: Vec<u8> = deltas[..n as usize]
+            .iter()
+            .filter(|d| d.delta_type == crate::sim::delta::DeltaType::MilestoneReached)
+            .map(|d| unsafe { d.payload.milestone }.milestone_id)
+            .collect();
+        assert!(
+            fired.contains(&0),
+            "the committed coal extraction fires Coal Discovery (got {fired:?})"
+        );
+
         unsafe {
             factory_destroy(handle);
         }

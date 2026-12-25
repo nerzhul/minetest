@@ -136,6 +136,22 @@ const ORE_RAW_ITEMS: [(&str, &str); 8] = [
     ("factuanti:ore_uranium", "factuanti:raw_uranium_ore"),
 ];
 
+/// DiscoverOre base resource item id per ore node — the canonical BASE
+/// resource (never a raw grade or a visual stage), exactly the value the C++
+/// node registration carries as `drop_item_id` for manual-dig discovery. The
+/// drill batch records discovery through this same authority (guide 11a F07
+/// step 8). Keyed by the same eight canonical node names as the tables above.
+const ORE_BASE_RESOURCE_ITEMS: [(&str, u16); 8] = [
+    ("factuanti:ore_coal", 2),
+    ("factuanti:ore_iron", 10),
+    ("factuanti:ore_copper", 11),
+    ("factuanti:ore_limestone", 12),
+    ("factuanti:ore_silica", 33),
+    ("factuanti:ore_silver", 50),
+    ("factuanti:ore_gold", 70),
+    ("factuanti:ore_uranium", 80),
+];
+
 /// Find a deposit definition by exact node name, returning its index (the
 /// purity hash mixes the index) and the definition.
 pub fn find_ore_deposit(ore_name: &str) -> Option<(usize, &'static OreDepositDef)> {
@@ -320,7 +336,8 @@ pub enum OreStage {
 }
 
 /// The resolved identity of a deposit node: its canonical base node, the raw
-/// item base the grade suffix is appended to, and the visual stage.
+/// item base the grade suffix is appended to, the DiscoverOre base resource
+/// item, and the visual stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OreIdentity {
     /// Canonical base deposit node, e.g. "factuanti:ore_iron".
@@ -328,6 +345,10 @@ pub struct OreIdentity {
     /// Raw item base, e.g. "factuanti:raw_iron_ore" (the grade suffix is
     /// appended by the caller, exactly as before).
     pub raw_item_base: &'static str,
+    /// The DiscoverOre canonical BASE resource item id (never a raw grade or
+    /// a visual stage) — the value the drill batch and manual dig record
+    /// discovery with (guide 11a F07 step 8).
+    pub base_resource_item: u16,
     /// The visual stage this node represents.
     pub stage: OreStage,
 }
@@ -342,9 +363,15 @@ pub fn parse_ore_identity(node_name: &str) -> Option<OreIdentity> {
     // exact node name, so an unknown or partial name fails closed.
     let (_, def) = find_ore_deposit(node_name)?;
     let (_, raw_item_base) = ORE_RAW_ITEMS.iter().find(|(node, _)| *node == node_name)?;
+    // The DiscoverOre base resource item is part of the same identity; a base
+    // deposit without it would be a content bug, so it fails closed too.
+    let (_, base_resource_item) = ORE_BASE_RESOURCE_ITEMS
+        .iter()
+        .find(|(node, _)| *node == node_name)?;
     Some(OreIdentity {
         canonical_base_node: def.node_name,
         raw_item_base,
+        base_resource_item: *base_resource_item,
         stage: OreStage::Base,
     })
 }
@@ -678,22 +705,26 @@ mod tests {
     #[test]
     fn ore_identity_resolves_every_base_node() {
         // F07 step 1: every canonical base deposit resolves through the single
-        // OreIdentity authority to its own base node, its raw-item base and the
-        // Base stage.
-        let expected: [(&str, &str); 8] = [
-            ("factuanti:ore_coal", "factuanti:raw_coal"),
-            ("factuanti:ore_iron", "factuanti:raw_iron_ore"),
-            ("factuanti:ore_copper", "factuanti:raw_copper_ore"),
-            ("factuanti:ore_limestone", "factuanti:raw_limestone"),
-            ("factuanti:ore_silica", "factuanti:raw_silica"),
-            ("factuanti:ore_silver", "factuanti:raw_silver_ore"),
-            ("factuanti:ore_gold", "factuanti:raw_gold_ore"),
-            ("factuanti:ore_uranium", "factuanti:raw_uranium_ore"),
+        // OreIdentity authority to its own base node, its raw-item base, its
+        // DiscoverOre base resource item and the Base stage.
+        let expected: [(&str, &str, u16); 8] = [
+            ("factuanti:ore_coal", "factuanti:raw_coal", 2),
+            ("factuanti:ore_iron", "factuanti:raw_iron_ore", 10),
+            ("factuanti:ore_copper", "factuanti:raw_copper_ore", 11),
+            ("factuanti:ore_limestone", "factuanti:raw_limestone", 12),
+            ("factuanti:ore_silica", "factuanti:raw_silica", 33),
+            ("factuanti:ore_silver", "factuanti:raw_silver_ore", 50),
+            ("factuanti:ore_gold", "factuanti:raw_gold_ore", 70),
+            ("factuanti:ore_uranium", "factuanti:raw_uranium_ore", 80),
         ];
-        for (node, raw_base) in expected {
+        for (node, raw_base, base_item) in expected {
             let id = parse_ore_identity(node).unwrap_or_else(|| panic!("{} must resolve", node));
             assert_eq!(id.canonical_base_node, node);
             assert_eq!(id.raw_item_base, raw_base);
+            // The DiscoverOre base resource id matches the C++ node
+            // registration `drop_item_id` for the same ore (the manual-dig
+            // discovery authority).
+            assert_eq!(id.base_resource_item, base_item);
             assert_eq!(id.stage, OreStage::Base);
             assert!(is_ore_identity(node));
         }

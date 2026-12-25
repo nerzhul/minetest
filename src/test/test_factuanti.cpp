@@ -474,7 +474,11 @@ TEST_CASE("Factuanti: FFI — miner sur gisement", "[factuanti]")
 	// pureté). Sans cible, la foreuse ne produit rien.
 	CHECK(factory_set_miner_target(handle, x, y, z, 10, 1000, 50));
 
-	// 3 cycles de minage (60 ticks chacun)
+	// Three mining cycles (60 ticks each). The hint-only drill (F07) emits a
+	// cycle-complete hint per cycle but NEVER produces synchronously: the
+	// drained batch owns the authoritative native deposit decrement + output
+	// (those production paths are covered end-to-end by the Rust FFI batch
+	// tests).
 	std::unique_ptr<SimDeltaPod[]> buffer =
 			std::make_unique<SimDeltaPod[]>(512);
 	int cycles = 0;
@@ -494,10 +498,11 @@ TEST_CASE("Factuanti: FFI — miner sur gisement", "[factuanti]")
 	}
 	CHECK(cycles == 3);
 
+	// Hint-only contract: the hints are emitted (above) but the synchronous
+	// output stays empty — authoritative production belongs to the batch.
 	const SimItemStackPod taken =
 			factory_machine_take_output(handle, x, y, z, 10);
-	CHECK(taken.item_id == 10);
-	CHECK(taken.count == 3);
+	CHECK(taken.count == 0);
 
 	factory_destroy(handle);
 }

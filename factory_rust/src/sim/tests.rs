@@ -192,16 +192,19 @@ fn take_output_partial() {
     let taken = sim.machine_take_output(p, 10);
     assert!(taken.is_empty());
 
-    // Produce via a full cycle (see furnace_completes_cycle) — here we
-    // test the take semantics directly via put/cycle: we use the miner to
-    // produce output.
-    sim.remove_machine(p);
-    sim.add_machine(p, MachineType::Miner);
-    power_machine(&mut sim, p);
-    sim.set_miner_target(p, ITEM_IRON_ORE, 100, 50);
-    for _ in 0..MINER_CYCLE_TICKS {
-        sim.tick_blocking();
-    }
+    // Seed one raw item directly and exercise the partial-take semantics.
+    // Production is covered elsewhere: recipe machines by
+    // `furnace_completes_cycle` (the sync reference path) and drills by the
+    // drained-batch FFI tests (the miner is hint-only since F07, so the sync
+    // path no longer produces through a drill).
+    sim.debug_set_output_slot(
+        p,
+        0,
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+        },
+    );
     let taken = sim.machine_take_output(p, 10);
     assert_eq!(taken.item_id, ITEM_IRON_ORE);
     assert_eq!(taken.count, 1);
@@ -1129,12 +1132,22 @@ fn machine_ejects_output_to_adjacent_belt() {
     sim.set_miner_target(bp(0, 0, 0), ITEM_IRON_ORE, 100, 50);
     sim.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
 
-    // 60 ticks : le miner produit 1 minerai → éjecté vers le belt
-    for _ in 0..61 {
+    // The drill is hint-only since F07 (extraction runs through the drained
+    // batch, not the sync tick), so seed its output directly and verify the
+    // ejection moves the raw item to the adjacent belt.
+    sim.debug_set_output_slot(
+        bp(0, 0, 0),
+        0,
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+        },
+    );
+    for _ in 0..5 {
         sim.tick_blocking();
     }
 
-    // Le minerai est sur le belt (ou en transit)
+    // The ore is on the belt (or in transit)
     assert!(
         sim.belt_item_total() >= 1,
         "la sortie du miner doit être éjectée vers le belt voisin"
@@ -1194,17 +1207,15 @@ fn backpressure_item_not_lost_when_target_full() {
 }
 
 #[test]
-fn chain_miner_belt_furnace_belt_chest() {
+fn chain_belt_furnace_belt_chest() {
     // Critère de sortie phase 3 : une ligne
-    //   miner → belts → furnace → belts → chest
-    // transfère des items automatiquement.
+    //   belts → furnace → belts → chest
+    // transfère des items automatiquement. Le forage (tête de chaîne) est
+    // hint-only depuis F07 — son extraction passe par le batch drainé (couvert
+    // par les tests FFI) — donc la chaîne est alimentée en seedant du minerai
+    // sur le premier belt.
     let mut sim = sim_with_threads();
 
-    // Miner en (0,0,0)
-    sim.add_machine(bp(0, 0, 0), MachineType::Miner);
-    power_machine(&mut sim, bp(0, 0, 0));
-    // Phase 6b : gisement cible (minerai brut = iron_ore pour la recette 0)
-    sim.set_miner_target(bp(0, 0, 0), ITEM_IRON_ORE, 1000, 50);
     // Belts (1..3, 0, 0) direction East → furnace en (4,0,0)
     for x in 1..4 {
         sim.add_belt(bp(x, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
@@ -1219,11 +1230,22 @@ fn chain_miner_belt_furnace_belt_chest() {
     }
     // (7,0,0) : pas dans la simulation → "chest" (delta InventoryPut générique)
 
+    // Seed de quelques minerai sur le premier belt (la source de la chaîne).
+    for _ in 0..3 {
+        sim.belt_push_item(
+            bp(1, 0, 0),
+            BeltItem {
+                item_id: ITEM_IRON_ORE,
+                count: 1,
+                progress: 0,
+            },
+        );
+    }
+
     let mut buffer = vec![SimDelta::dummy(); 512];
     let mut chest_puts: Vec<SimDelta> = Vec::new();
 
-    // 400 ticks suffisent : minerai (60) + 3 belts (~96) + fonte (60)
-    // + 2 belts (~64) ≈ 280 ticks.
+    // 400 ticks suffisent : 3 belts (~96) + fonte (60) + 2 belts (~64).
     for _ in 0..400 {
         sim.tick_blocking();
         let n = sim.poll_deltas(&mut buffer);
@@ -1238,8 +1260,8 @@ fn chain_miner_belt_furnace_belt_chest() {
         !chest_puts.is_empty(),
         "le chest doit recevoir des items via la chaîne complète"
     );
-    // Les items reçus doivent être des lingots (item_id 2), produits par
-    // la furnace à partir du minerai du miner.
+    // Les items reçus doivent être des lingots, produits par la furnace à
+    // partir du minerai seedé sur le belt.
     for d in &chest_puts {
         let payload = unsafe { d.payload.inventory };
         assert_eq!(
@@ -1431,8 +1453,19 @@ fn machine_without_power_goes_nopower() {
 #[test]
 fn powered_machine_ticks_normally() {
     let mut sim = sim_with_threads();
-    sim.add_machine(bp(0, 0, 0), MachineType::Miner);
-    sim.set_miner_target(bp(0, 0, 0), ITEM_IRON_ORE, 100, 50);
+    // The drill is hint-only since F07 (its extraction runs through the
+    // drained batch), so this verifies a POWERED recipe machine produces on
+    // the synchronous reference path instead.
+    sim.add_machine(bp(0, 0, 0), MachineType::Furnace);
+    sim.set_machine_recipe(bp(0, 0, 0), 0); // iron_ore → iron_ingot, 60 ticks
+    sim.machine_put_input(
+        bp(0, 0, 0),
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+        },
+        0,
+    );
     // Générateur adjacent → même réseau → alimenté
     sim.add_power_node(
         bp(1, 0, 0),
@@ -1443,11 +1476,14 @@ fn powered_machine_ticks_normally() {
         0,
     );
 
-    for _ in 0..MINER_CYCLE_TICKS {
+    // 61 ticks : un cycle forge (60) achève et la sortie est produite ;
+    // l'entrée unique (1) plafonne la production à un lingot.
+    for _ in 0..61 {
         sim.tick_blocking();
     }
     let taken = sim.machine_take_output(bp(0, 0, 0), 10);
-    assert_eq!(taken.count, 1, "un miner alimenté doit produire");
+    assert_eq!(taken.item_id, ITEM_IRON_INGOT);
+    assert_eq!(taken.count, 1, "une machine alimentée doit produire");
 }
 
 #[test]
@@ -1557,7 +1593,6 @@ fn generator_powers_adjacent_machines() {
     // éjecter mutuellement leur sortie (l'éjection vise les voisins) :
     // (2,1,0), (4,1,0), (6,1,0)
     sim.add_machine(bp(2, 1, 0), MachineType::Miner);
-    sim.set_miner_target(bp(2, 1, 0), ITEM_IRON_ORE, 100, 50);
     sim.add_machine(bp(4, 1, 0), MachineType::Furnace);
     sim.add_machine(bp(6, 1, 0), MachineType::Assembler);
 
@@ -1583,13 +1618,27 @@ fn generator_powers_adjacent_machines() {
         );
     }
 
-    // Le miner produit (alimenté) — sa sortie reste chez lui (aucune
-    // machine/belt adjacent)
-    for _ in 0..MINER_CYCLE_TICKS {
+    // La furnace alimentée produit (le forage est hint-only depuis F07, son
+    // extraction passant par le batch drainé) — sa sortie reste chez elle
+    // (aucune machine/belt adjacent).
+    sim.set_machine_recipe(bp(4, 1, 0), 0); // iron_ore → iron_ingot, 60 ticks
+    sim.machine_put_input(
+        bp(4, 1, 0),
+        ItemStack {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+        },
+        0,
+    );
+    for _ in 0..61 {
         sim.tick_blocking();
     }
-    let taken = sim.machine_take_output(bp(2, 1, 0), 10);
-    assert_eq!(taken.count, 1, "le miner alimenté produit du minerai");
+    let taken = sim.machine_take_output(bp(4, 1, 0), 10);
+    assert_eq!(taken.item_id, ITEM_IRON_INGOT);
+    assert_eq!(
+        taken.count, 1,
+        "la machine alimentée produit du minerai fondu"
+    );
 }
 
 // ============================================================================
@@ -2110,20 +2159,27 @@ fn logistics_backpressure_chain() {
 #[test]
 fn chain_belt_sorter_two_belts_two_furnaces() {
     // Critère de sortie phase 5b : une chaîne
-    //   miner → belt → trieur → 2 belts → 2 fours différents.
+    //   belt → trieur → 2 belts → 2 fours différents.
+    // Le forage (source) est hint-only depuis F07 — son extraction passant par
+    // le batch drainé — donc la chaîne est alimentée en seedant minerai et
+    // plaque directement sur le belt d'entrée.
     let mut sim = sim_with_threads();
-
-    // Miner en (-3,0,0), alimenté, ciblé sur un gisement (produit du
-    // minerai acheminé vers la furnace 1 via le trieur)
-    sim.add_machine(bp(-3, 0, 0), MachineType::Miner);
-    power_machine(&mut sim, bp(-3, 0, 0));
-    sim.set_miner_target(bp(-3, 0, 0), ITEM_IRON_ORE, 1000, 50);
 
     // Belts d'entrée : (-2,0,0) Est → (-1,0,0) Est → trieur (0,0,0)
     sim.add_belt(bp(-2, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
     sim.add_belt(bp(-1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
 
-    // Plaque déposée directement sur le belt d'entrée (test du tri multi-items)
+    // Minerai + plaque déposés directement sur le belt d'entrée (test du tri
+    // multi-items) : le minerai part vers la furnace 1 (Est), la plaque vers
+    // la furnace 2 (Sud).
+    sim.belt_push_item(
+        bp(-2, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+            progress: 0,
+        },
+    );
     sim.belt_push_item(
         bp(-2, 0, 0),
         BeltItem {
