@@ -146,6 +146,60 @@ struct E2ESyntheticStore {
 	}
 };
 
+/// Seed a furnace (recipe 0) + its native→mirror input sync + the synthetic
+/// block store at `pos`, for the F08 recovery/retention rows. Returns false
+/// on any FFI refusal (the caller CHECKs it).
+static bool seedFurnace(FactoryHandle *handle, const v3s16 &pos,
+		E2ESyntheticStore &store)
+{
+	if (!factory_add_machine(handle, pos.X, pos.Y, pos.Z, MTP_FURNACE))
+		return false;
+	if (!factory_set_recipe(handle, pos.X, pos.Y, pos.Z, 0))
+		return false;
+	SimItemStackPod in_buf[1] = {{10, 1}};
+	SimItemStackPod out_buf[1] = {{0, 0}};
+	if (!factory_sync_machine_inventories(handle, pos.X, pos.Y, pos.Z,
+			in_buf, 1, out_buf, 0))
+		return false;
+	store.setup(pos);
+	return true;
+}
+
+/// Prepare + CAS-revalidate + COMMIT one cycle-complete batch through the
+/// real FFI inside one write transaction (the durable commit path the F08
+/// recovery/retention rows build on). Returns the commit FFI status (0 ok).
+static uint32_t commitCycleBatch(FactoryHandle *handle, const v3s16 &pos,
+		E2ESyntheticStore &store)
+{
+	FactoryBatchOpPod op{};
+	op.kind = 1; // OP_KIND_CYCLE_COMPLETE
+	op.x = pos.X;
+	op.y = pos.Y;
+	op.z = pos.Z;
+	std::vector<FactoryStoreRefPod> stores(8);
+	std::vector<FactoryInvWritePod> writes(64);
+	FactoryBatchPrepareOutPod out;
+	std::memset(&out, 0, sizeof(out));
+	out.stores = stores.data();
+	out.stores_cap = 8;
+	out.writes = writes.data();
+	out.writes_cap = 64;
+	if (!factory_write_transaction_begin(handle))
+		return 6;
+	uint32_t status = factory_batch_prepare_locked(handle, &op, 1,
+			E2ESyntheticStore::provide, &store, &out);
+	if (status == 0 && out.status != 0)
+		status = out.status; // batch refused at prepare
+	if (status == 0) {
+		status = factory_batch_verify_preimages_locked(handle,
+				E2ESyntheticStore::provide, &store);
+		if (status == 0)
+			status = factory_batch_commit_locked(handle, out.batch_id);
+	}
+	factory_write_transaction_end(handle);
+	return status; // 0 only when the batch committed
+}
+
 const ScenarioRow SCENARIO_MATRIX[] = {
 	// F01 — native placement and prediction.
 	{"F01", "placement hook classifies via Rust reginfo (map event)", "1",
@@ -201,8 +255,11 @@ const ScenarioRow SCENARIO_MATRIX[] = {
 	{"F08", "restart loads committed state (no duplication)", "1", true},
 	{"F08", "legacy world quarantines read-only", "1", true},
 	{"F08", "crash at every save point -> recovery decision table", "1",
-			false}, // UNEXECUTED: fault injection harness pending
-	{"F08", "retention <= 80 MiB under churn", "1", false},
+			true}, // executed: the decision-table row below walks every
+	               // adapter-visible crash point through the real recovery path
+	{"F08", "retention <= 80 MiB under churn", "1",
+			true}, // executed: the churn-driver row below (committed batches
+	               // + checkpoints, retention_bytes within the 80 MiB cap)
 };
 
 } // namespace
@@ -688,6 +745,261 @@ TEST_CASE("Factuanti: F09 Tier-1 — real-Server fixture smoke + F01 placement "
 	fixture.removeNode(furnace_pos);
 	CHECK(!factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
 			furnace_pos.Z, 0));
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — F08 crash-at-every-save-point recovery "
+		"decision table (executed row)",
+		"[factuanti_e2e]")
+{
+	// §6.1 decision table walked crash-point by crash-point through the REAL
+	// NativePersistenceAdapter recovery path. Each crash point is simulated
+	// in process by leaving the durable journal/snapshot in the state it would
+	// be in after that point, then recovering with a fresh bridge. (Crash
+	// points internal to a single FFI call — mid-save, mid-append — are
+	// covered by the Rust journal fault-injection suite; the decision-table
+	// rows visible from the adapter are proven here.)
+	//
+	// (a) Crash at baseline: fresh world, journal anchored, no batch -> Fresh.
+	{
+		E2EWorld world("tbl_fresh");
+		factuanti::FactoryBridge bridge;
+		REQUIRE(bridge.isInitialized());
+		CHECK(factory_persistence_init(bridge.getHandle(),
+				world.path.c_str()) != 0);
+		FactoryRecoverOutPod rec;
+		std::memset(&rec, 0, sizeof(rec));
+		CHECK(factory_persistence_recover(bridge.getHandle(), 0,
+				nullptr, nullptr, &rec) == 0);
+		CHECK(rec.plan == 0); // Fresh
+	}
+
+	// (b) Crash after the commit append, before any checkpoint: the committed
+	//     record replays from the journal over the zero-bound virtual snapshot
+	//     -> Loaded, the machine is restored exactly once.
+	{
+		E2EWorld world("tbl_committed");
+		factuanti::FactoryBridge bridge;
+		REQUIRE(bridge.isInitialized());
+		FactoryHandle *handle = bridge.getHandle();
+		CHECK(factory_persistence_init(handle, world.path.c_str()) != 0);
+		FactoryRecoverOutPod rec0;
+		std::memset(&rec0, 0, sizeof(rec0));
+		CHECK(factory_persistence_recover(handle, 0, nullptr, nullptr,
+				&rec0) == 0);
+		CHECK(rec0.plan == 0); // anchor the journal (fresh start)
+		const v3s16 pos(21, 70, -21);
+		E2ESyntheticStore store;
+		REQUIRE(seedFurnace(handle, pos, store));
+		CHECK(commitCycleBatch(handle, pos, store) == 0); // durable commit
+		// Restart over the same world WITHOUT a snapshot: journal replay.
+		factuanti::FactoryBridge bridge2;
+		REQUIRE(bridge2.isInitialized());
+		CHECK(factory_persistence_init(bridge2.getHandle(),
+				world.path.c_str()) != 0);
+		FactoryRecoverOutPod rec;
+		std::memset(&rec, 0, sizeof(rec));
+		CHECK(factory_persistence_recover(bridge2.getHandle(), 0,
+				E2ESyntheticStore::provide, &store, &rec) == 0);
+		CHECK(rec.plan == 1); // Loaded
+		CHECK(rec.machines_created == 1);
+	}
+
+	// (c) Crash after prepare (prepared record durable, native store still at
+	//     its preimage) -> Prepared: completion (roll-forward) planned.
+	{
+		E2EWorld world("tbl_prepared");
+		factuanti::FactoryBridge bridge;
+		REQUIRE(bridge.isInitialized());
+		FactoryHandle *handle = bridge.getHandle();
+		CHECK(factory_persistence_init(handle, world.path.c_str()) != 0);
+		FactoryRecoverOutPod rec0;
+		std::memset(&rec0, 0, sizeof(rec0));
+		CHECK(factory_persistence_recover(handle, 0, nullptr, nullptr,
+				&rec0) == 0);
+		const v3s16 pos(23, 70, -23);
+		E2ESyntheticStore store;
+		REQUIRE(seedFurnace(handle, pos, store));
+		// Prepare only — leave the record prepared (the "crash" point).
+		FactoryBatchOpPod op{};
+		op.kind = 1;
+		op.x = pos.X;
+		op.y = pos.Y;
+		op.z = pos.Z;
+		std::vector<FactoryStoreRefPod> stores(8);
+		std::vector<FactoryInvWritePod> writes(64);
+		FactoryBatchPrepareOutPod out;
+		std::memset(&out, 0, sizeof(out));
+		out.stores = stores.data();
+		out.stores_cap = 8;
+		out.writes = writes.data();
+		out.writes_cap = 64;
+		CHECK(factory_write_transaction_begin(handle));
+		CHECK(factory_batch_prepare_locked(handle, &op, 1,
+				E2ESyntheticStore::provide, &store, &out) == 0);
+		CHECK(out.status == 0);
+		CHECK(factory_write_transaction_end(handle)); // no commit
+		factuanti::FactoryBridge bridge2;
+		REQUIRE(bridge2.isInitialized());
+		CHECK(factory_persistence_init(bridge2.getHandle(),
+				world.path.c_str()) != 0);
+		FactoryRecoverOutPod rec;
+		std::memset(&rec, 0, sizeof(rec));
+		CHECK(factory_persistence_recover(bridge2.getHandle(), 0,
+				E2ESyntheticStore::provide, &store, &rec) == 0);
+		CHECK(rec.plan == 2); // Prepared: roll-forward planned
+	}
+
+	// (d) Crash after prepare with a concurrent native edit (CAS mismatch) ->
+	//     Quarantine (read-only), not the legacy reason.
+	{
+		E2EWorld world("tbl_cas");
+		factuanti::FactoryBridge bridge;
+		REQUIRE(bridge.isInitialized());
+		FactoryHandle *handle = bridge.getHandle();
+		CHECK(factory_persistence_init(handle, world.path.c_str()) != 0);
+		FactoryRecoverOutPod rec0;
+		std::memset(&rec0, 0, sizeof(rec0));
+		CHECK(factory_persistence_recover(handle, 0, nullptr, nullptr,
+				&rec0) == 0);
+		const v3s16 pos(25, 70, -25);
+		E2ESyntheticStore store;
+		REQUIRE(seedFurnace(handle, pos, store));
+		FactoryBatchOpPod op{};
+		op.kind = 1;
+		op.x = pos.X;
+		op.y = pos.Y;
+		op.z = pos.Z;
+		std::vector<FactoryStoreRefPod> stores(8);
+		std::vector<FactoryInvWritePod> writes(64);
+		FactoryBatchPrepareOutPod out;
+		std::memset(&out, 0, sizeof(out));
+		out.stores = stores.data();
+		out.stores_cap = 8;
+		out.writes = writes.data();
+		out.writes_cap = 64;
+		CHECK(factory_write_transaction_begin(handle));
+		CHECK(factory_batch_prepare_locked(handle, &op, 1,
+				E2ESyntheticStore::provide, &store, &out) == 0);
+		CHECK(out.status == 0);
+		store.mutateInput(); // concurrent native edit lands before the commit
+		CHECK(factory_write_transaction_end(handle));
+		factuanti::FactoryBridge bridge2;
+		REQUIRE(bridge2.isInitialized());
+		CHECK(factory_persistence_init(bridge2.getHandle(),
+				world.path.c_str()) != 0);
+		FactoryRecoverOutPod rec;
+		std::memset(&rec, 0, sizeof(rec));
+		CHECK(factory_persistence_recover(bridge2.getHandle(), 0,
+				E2ESyntheticStore::provide, &store, &rec) == 0);
+		CHECK(rec.plan == 3); // Quarantined
+		CHECK(rec.quarantine_reason != 8); // not the legacy-world reason
+		// The quarantined world refuses further mutation.
+		uint64_t snap = 0;
+		CHECK(factory_persistence_save_snapshot(bridge2.getHandle(),
+				&snap) == 3);
+	}
+
+	// (e) Crash at a checkpoint (snapshot written, journal compacted) ->
+	//     Loaded from the snapshot.
+	{
+		E2EWorld world("tbl_checkpoint");
+		factuanti::FactoryBridge bridge;
+		REQUIRE(bridge.isInitialized());
+		FactoryHandle *handle = bridge.getHandle();
+		CHECK(factory_persistence_init(handle, world.path.c_str()) != 0);
+		FactoryRecoverOutPod rec0;
+		std::memset(&rec0, 0, sizeof(rec0));
+		CHECK(factory_persistence_recover(handle, 0, nullptr, nullptr,
+				&rec0) == 0);
+		const v3s16 pos(27, 70, -27);
+		E2ESyntheticStore store;
+		REQUIRE(seedFurnace(handle, pos, store));
+		CHECK(commitCycleBatch(handle, pos, store) == 0);
+		uint64_t snap = 0;
+		CHECK(factory_persistence_save_snapshot(handle, &snap) == 0);
+		factuanti::FactoryBridge bridge2;
+		REQUIRE(bridge2.isInitialized());
+		CHECK(factory_persistence_init(bridge2.getHandle(),
+				world.path.c_str()) != 0);
+		FactoryRecoverOutPod rec;
+		std::memset(&rec, 0, sizeof(rec));
+		CHECK(factory_persistence_recover(bridge2.getHandle(), 0,
+				E2ESyntheticStore::provide, &store, &rec) == 0);
+		CHECK(rec.plan == 1); // Loaded
+		CHECK(rec.machines_created == 1);
+	}
+
+	// (f) Legacy world (an existing engine world, no Rust state) -> Quarantine
+	//     with the legacy reason; the world is read-only.
+	{
+		E2EWorld legacy("tbl_legacy");
+		factuanti::FactoryBridge bridge;
+		REQUIRE(bridge.isInitialized());
+		CHECK(factory_persistence_init(bridge.getHandle(),
+				legacy.path.c_str()) != 0);
+		FactoryRecoverOutPod rec;
+		std::memset(&rec, 0, sizeof(rec));
+		// origin=1 (not proven new): an existing world with no Rust state.
+		CHECK(factory_persistence_recover(bridge.getHandle(), 1,
+				nullptr, nullptr, &rec) == 0);
+		CHECK(rec.plan == 3); // Quarantined
+		CHECK(rec.quarantine_reason == 8);
+		uint64_t snap = 0;
+		CHECK(factory_persistence_save_snapshot(bridge.getHandle(),
+				&snap) == 3); // read-only refusal
+	}
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — F08 retention <= 80 MiB under churn "
+		"(executed row)",
+		"[factuanti_e2e]")
+{
+	// A churn driver: many committed batches + periodic checkpoints through the
+	// real persistence adapter, asserting the retention footprint (journal +
+	// snapshot, reported by factory_persistence_status) stays within the F08
+	// 80 MiB cap and the world never trips read-only from retention pressure.
+	E2EWorld world("retention");
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+	FactoryHandle *handle = bridge.getHandle();
+	CHECK(factory_persistence_init(handle, world.path.c_str()) != 0);
+	FactoryRecoverOutPod rec0;
+	std::memset(&rec0, 0, sizeof(rec0));
+	CHECK(factory_persistence_recover(handle, 0, nullptr, nullptr,
+			&rec0) == 0);
+
+	const v3s16 pos(31, 70, -31);
+	E2ESyntheticStore store;
+	REQUIRE(seedFurnace(handle, pos, store));
+
+	constexpr uint32_t kMiB = 1024u * 1024u;
+	const uint64_t retention_cap = 80ull * kMiB;
+	uint32_t committed = 0;
+	for (uint32_t i = 0; i < 40; ++i) {
+		// Re-arm the cycle: restore the mirror input and the synthetic native
+		// store so every batch is a valid, committing cycle.
+		SimItemStackPod in_buf[1] = {{10, 1}};
+		SimItemStackPod out_buf[1] = {{0, 0}};
+		CHECK(factory_sync_machine_inventories(handle, pos.X, pos.Y,
+				pos.Z, in_buf, 1, out_buf, 0));
+		store.input_count = 1;
+		store.rebuild();
+		if (commitCycleBatch(handle, pos, store) == 0)
+			++committed;
+		// Exercise the checkpoint/compaction path periodically.
+		if (i % 5 == 4)
+			factory_persistence_maybe_checkpoint(handle);
+	}
+
+	FactoryPersistenceStatusPod status;
+	std::memset(&status, 0, sizeof(status));
+	CHECK(factory_persistence_status(handle, &status) == 0);
+	CHECK(status.initialized == 1);
+	CHECK(status.read_only == 0); // retention pressure never quarantined
+	CHECK(status.retention_bytes <= retention_cap);
+	// The churn actually appended committed records (the journal grew).
+	CHECK(committed > 0);
+	CHECK(status.committed_through_batch > 0);
 }
 
 #endif // BUILD_FACTUANTI_RUST
