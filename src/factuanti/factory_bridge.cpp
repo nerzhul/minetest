@@ -365,7 +365,6 @@ void FactoryBridge::updateMinerTarget(ServerEnvironment *env, v3s16 pos)
 
 	ServerMap &map = env->getServerMap();
 	const NodeDefManager *nodedef = env->getGameDef()->getNodeDefManager();
-	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
 
 	const v3s16 below(pos.X, pos.Y - 1, pos.Z);
 	const std::string ore_name = nodedef->get(map.getNode(below)).name;
@@ -375,13 +374,23 @@ void FactoryBridge::updateMinerTarget(ServerEnvironment *env, v3s16 pos)
 	uint8_t purity = 50;
 
 	if (isOreNodeName(ore_name)) {
-		ensureOreMetadata(map, below, ore_name, itemdef);
+		// F07: first-use init is the drained batch's job now —
+		// ensureOreMetadata is retired from the drill path. Compute the
+		// deterministic purity and capacity from content + world seed so the
+		// drill is operable before any native init; prefer the actual
+		// initialized counter when the deposit already carries one (e.g. a
+		// prior manual dig).
+		purity = computeOrePurity(map.getSeed(), below, ore_name);
+		remaining = factory_ore_initial_amount(ore_name.c_str());
 		if (NodeMetadata *meta = map.getNodeMetadata(below)) {
-			remaining = (uint32_t)metaGetInt(*meta, "ore_remaining");
-			purity = (uint8_t)metaGetInt(*meta, "ore_purity");
-			ore_item_id = itemNameToId(
-					oreNameToRawItemName(ore_name, purity));
+			if (meta->contains("ore_remaining")) {
+				remaining = (uint32_t)metaGetInt(*meta, "ore_remaining");
+			}
+			if (meta->contains("ore_purity")) {
+				purity = (uint8_t)metaGetInt(*meta, "ore_purity");
+			}
 		}
+		ore_item_id = itemNameToId(oreNameToRawItemName(ore_name, purity));
 	}
 
 	factory_set_miner_target(m_handle, pos.X, pos.Y, pos.Z,

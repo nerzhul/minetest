@@ -545,6 +545,13 @@ bool NativePersistenceAdapter::batchPrepare(
 	out.writes_cap = writes_storage.size();
 	out.meta_writes = meta_writes_storage.data();
 	out.meta_writes_cap = meta_writes_storage.size();
+	// F07 first-use init: supply the world seed so the batch derives the
+	// deterministic init candidate for a deposit first extracted while
+	// Uninitialized. Idempotent (the seed is constant per world); setting it
+	// here guarantees it is fresh before every prepare.
+	if (m_env) {
+		factory_set_world_seed(m_handle, m_env->getServerMap().getSeed());
+	}
 	const uint32_t st = factory_batch_prepare_locked(m_handle,
 			hints.data(), hints.size(), providerThunk, this, &out);
 	if (st != 0) {

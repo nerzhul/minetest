@@ -238,6 +238,14 @@ uint32_t factory_batch_prepare_locked(void *handle,
 		FactoryStoreProviderFn provider, void *provider_user_data,
 		FactoryBatchPrepareOutPod *out);
 
+/// F07 first-use init: supply the world seed so the drained batch derives the
+/// deterministic init candidate (grade + capacity) for a deposit first
+/// extracted while still Uninitialized. Runtime-only (never persisted);
+/// idempotent — the adapter calls it before each prepare. Until it is called,
+/// an Uninitialized deposit fails closed (refused) rather than initializing
+/// from a wrong seed.
+void factory_set_world_seed(void *handle, uint64_t seed);
+
 /// Commit a prepared batch (sole commit/close path). Returns 0 ok,
 /// 1 invalid, 2 internal, 3 read-only, 5 not initialized, 7 no active write
 /// transaction (F04 guard discipline — fail fast).
