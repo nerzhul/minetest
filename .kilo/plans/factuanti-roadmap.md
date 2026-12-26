@@ -96,7 +96,7 @@ remote Moon, or true separate dimension.
 | 6b — Deposits and purification | **IN PROGRESS** | Ore rules, purity, raw drops, purification, gangue, conservative digging, the fail-closed `OreIdentity` resolver, the native deposit state/depletion classifier, native-wins drill extraction through the drained batch (hint-only worker, dual-authority eager path removed, DiscoverOre re-wired onto the batch commit), atomic first-use init and the locked manual-dig codec (full-inventory preflight, the player-store batch path, exhaustion miner-clear) landed; the two-miner test (blocked — deposit-model decision), node→stone/clear-all (deferred), F16 stages and the UI remain |
 | 6c — Multiblocks and rocket | **TO DO** | Rocket items/recipes exist; no multiblock, reactor, launch pad, rocket state machine or victory |
 | 7 — Hardening | **PARTIAL** | FFI `catch_unwind` + benchmarks + TickGuard landed; F08 lifecycle, release unwind, journal writer, `SimWriteTransaction` guard, commit-time CAS and the drained-batch live path landed (WP1/WP2); scale, soak and the crash-point suite remain |
-| Approved F01–F25 pack | **IN PROGRESS** | See §4 feature register; no feature has completed full real-adapter + stock-client acceptance |
+| Approved F01–F25 pack | **IN PROGRESS** | See §4 feature register; the factory-slice production loop (F05 generator fuel-burn → F04 furnace smelt → ingot, conservation) completed stock-client (Tier-2) acceptance via the `cycle` scenario (2026-12-26); other features' full acceptance (real-adapter proofs, Tier-3 human run) remains |
 
 ### 3.2 Test evidence
 
@@ -122,9 +122,12 @@ remote Moon, or true separate dimension.
   world anchored the journal (FreshStart), ran the 60 s checkpoint (snapshot `factuanti_sim.dat` +
   journal compacted to its anchor), and a second run over the same world recovered the committed
   state with **no quarantine warning**.
-- **No stock-client scenario has ever run.** Tier 1 of the F09 harness exists (scenario matrix +
-  the executed F08/F02/F03/F04/F05 rows); Tier 2/3 and the remaining Tier-1 rows are explicit
-  UNEXECUTED placeholders until runs are recorded.
+- **Stock-client scenarios HAVE run (2026-12-26, the factory slice).** The F09 Tier-1 matrix is
+  COMPLETE (every in-process row EXECUTED except the F07 two-miner row — an honest placeholder,
+  the deposit model is injective). Tier-2 (`bin/factuanti_e2e_driver` +
+  `util/test_factuanti_e2e.sh`, an UNMODIFIED stock-protocol client) runs the factory-slice
+  `cycle` scenario end-to-end: generator → furnace → ingot with ore + fuel conservation, the
+  production row EXECUTED. Tier-3 (`SURVIVAL.md` human run) still pending.
 
 ### 3.3 Landed — do not redo
 
@@ -152,7 +155,12 @@ the details live in the git history and the §4 register; do not re-implement or
   every touched store's pre/postimage hashes; before the native apply the adapter re-probes the
   live stores — a mismatch or unreadable store stops all mutation and leaves the record prepared
   for §6.1 read-only recovery.
-- **F05** fueled coal generator. **F06** full 24-craft set (not unlock-gated).
+- **F05** fueled coal generator — the fuel burn is now **persisted through the drained batch**
+  (2026-12-26 factory slice): the `EnergyBurn` delta + `OP_KIND_ENERGY_BURN` op; the batch owns
+  the authoritative native decrement (field-scoped, CAS-revalidated, journaled once, native-wins)
+  and reconciles the Rust mirror at commit — no more infinite fuel. The machine-sync FFI also
+  accepts an empty/null side (the generator owns a 1-slot fuel `input` list, no output list).
+  **F06** full 24-craft set (not unlock-gated).
 - **F07 steps 1–3 (roadmap numbering)** deposit rules, drill discovery, clear-on-exhaustion.
 - **F07 guide step 1** the single fail-closed `OreIdentity` resolver
   (`parse_ore_identity`/`is_ore_identity` in `content/ores.rs` + `factory_is_ore_identity` FFI):
@@ -180,21 +188,30 @@ the details live in the git history and the §4 register; do not re-implement or
   checkpoint), `FactorySim` capture/restore + durable `next_intent_id`, guarded FFI batch
   surface, C++ `NativePersistenceAdapter` + Server wiring; live-server fresh→checkpoint→restart
   proof recorded (§3.2).
-- **F09 Tier-1 executed rows:** F08 fresh start / batch FFI round trip / restart-load / legacy
-  quarantine; F02 v1 stamp + veto decision + hostile-formspec rejection; F03 full-registry
-  id↔name round-trip through the real adapter; F04 CAS mismatch → read-only recovery +
-  prepare/commit crash → roll-forward; F05 boiler dual registration.
+- **F09 Tier-1 matrix COMPLETE + Tier-2 stock client (2026-12-26):** every in-process Tier-1 row
+  is EXECUTED through the real `Server` handlers / map-event path / real `ServerMap` (the F07
+  two-miner row is an honest placeholder — the deposit model is injective). Tier-2
+  (`factuanti_e2e_driver` + `util/test_factuanti_e2e.sh`, an UNMODIFIED stock-protocol client)
+  runs the factory-slice `cycle` scenario end-to-end (generator → furnace → ingot, ore + fuel
+  conservation, production EXECUTED). Earlier executed rows: F08 fresh start / batch FFI round
+  trip / restart-load / legacy quarantine; F02 v1 stamp + veto + hostile-formspec; F03
+  full-registry round-trip; F04 CAS mismatch → read-only recovery + prepare/commit crash →
+  roll-forward; F05 boiler dual registration.
 
 **Not landed (remainders):** the F07 deposit-authority remainders — the literal two-DISTINCT-miners /
 one-deposit conservation test (blocked: `deposit_pos = miner_pos − Y` is injective, so a shared-deposit
 target needs a deposit-model decision), the node→stone transition + clear-all visual on exhaustion
-(deferred — needs engine content ids), and F16 visual-stage nodes as explicit `OreIdentity` entries; the
-legacy-world migration importer (existing worlds without Rust files quarantine read-only until it lands);
-engine-level crash-point tests at every save point beyond the one executed prepare/commit roll-forward row
-(F09 harness — WP3); F04 steps 2/9–13 (real bridge proofs, mutation audit, generic chest metadata,
-`applyInventory` replacement, legacy-path deletion, measurement audit); F02 session forms (owner/kind/nonce)
-+ accepted-submit batch integration; and the measured I/O targets (ordinary commit p95 < 10 ms, checkpoint
-p95 < 50 ms, ≤ 20 commits/s).
+(deferred — needs engine content ids), and F16 visual-stage nodes as explicit `OreIdentity` entries;
+the legacy-world migration importer (existing worlds without Rust files quarantine read-only until it
+lands); the F08 engine-level crash-point tests beyond the landed drop-pattern + the two mid-operation
+fault points (`player-DB save`, `mirror close`) and the real-disk / integration I/O targets (ordinary
+commit p95 < 10 ms, checkpoint p95 < 50 ms, ≤ 20 commits/s at 20 TPS) — WP3-T2; F04 step 2 (real-bridge
+capacity proofs) and F02 step 7 (legacy submit/mirror deletion) — both blocked/deferred, carried by
+WP3-T2 (1.3 / Phase 3 3.2); and **B3 `stack_max` consistency** (node-backed items should take their
+limit from the Rust registry, not the node-path `99` hardcode — deferred by the factory slice, needs a
+content decision on the per-node `stack_max` source). NOTE: F04 steps 9–13 (mutation audit, generic
+chest metadata, transfer batch, per-machine FFI deletion, `_locked` sync, FFI audit) and the F02
+session forms + accepted-submit batch LANDED with WP2 (9/11) — do not redo.
 
 ### 3.4 Current source layout
 
@@ -300,19 +317,20 @@ the machine mirrors, so the C++ sync is still load-bearing; the legacy submit FF
 test-only). See `factuanti-wp2-f04-f02-hardening.md` §REMAINING.
 **Entry:** satisfied. **Exit:** 11a F04 §9 + F02 §9 (the 2 remaining increments close it).
 
-### WP3 — F09 Tier-1 e2e harness (P0, proves everything above) — SKELETON + 11 ROWS LANDED 2026-12-24
-**Landed (committed + current change):** `src/test/test_factuanti_e2e.cpp` (registered in
-`src/test/CMakeLists.txt`): the F01–F08 scenario matrix with honest per-row execution status, the
-executed Tier-1 rows (F08 fresh start / batch FFI round trip / restart-load / legacy quarantine;
-F02 v1 stamp + veto + hostile-formspec rejection; F03 full-registry round-trip; F04 CAS mismatch →
-read-only recovery + prepare/commit crash → roll-forward; F05 boiler dual registration) and
-explicit UNEXECUTED placeholders for the rest.
-**Remaining:** the unexecuted Tier-1 rows (real packet handlers for interact/inventory-action/
-inventory-fields, placement prediction, further fault injection after baseline/each DB save/
-before-after commit/checkpoint, retention churn, two-miner duplication); Tier 2
-(`factuanti_e2e_driver` + `util/test_factuanti_e2e.sh` + unmodified stock client) and Tier 3
-(`SURVIVAL.md` human run). **Entry:** skeleton done; F04/F08 rows need the WP1/WP2 remainders.
-**Exit:** 11a F09 §9 per tier; never count direct Rust tests as stock-client proof.
+### WP3 — F09 Tier-1 e2e harness (P0, proves everything above) — Tier-1 COMPLETE + Tier-2 driver landed 2026-12-26
+**Landed:** `src/test/test_factuanti_e2e.cpp` scenario matrix — every Tier-1 row EXECUTED through
+the real `Server` handlers / map-event path / real `ServerMap` (the F07 two-miner row is an honest
+placeholder — injective deposit model). Tier-2 (`bin/factuanti_e2e_driver` +
+`util/test_factuanti_e2e.sh`, an UNMODIFIED stock-protocol client) landed and runs the
+factory-slice `cycle` scenario end-to-end (generator → furnace → ingot, ore + fuel conservation,
+production EXECUTED). The Tier-3 runner exists (`games/factuanti/SURVIVAL.md`); the human run is
+pending. Detail: the WP3-T2 plan (remaining scope) + §3.2/§3.3.
+**Remaining (WP3-T2):** F04 step-2 capacity proofs (1.3); F08 mid-operation crash points + real-disk
+integration I/O (2.1/2.3); the legacy-world importer (2.2); the F01 restart-at-crash-point variant
+(1.2 second half); the Tier-1 real-path proofs (Phase 3: F05 real `MEET_ADDNODE` fuel flow, F02
+mirror reconciliation); the Tier-3 human run.
+**Entry:** satisfied (Tier-1 complete, Tier-2 driver live). **Exit:** 11a F09 §9 per tier; never
+count direct Rust tests as stock-client proof.
 
 ### WP4 — F07 full deposit authority (P0) — CORE LANDED (drill + manual-dig codecs); remainder blocked/deferred
 **Landed (committed — details in git history and §3.3):** native-wins extraction rule through the drained
