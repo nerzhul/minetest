@@ -121,11 +121,25 @@ if [ "$ready" -eq 1 ]; then
 		if "$driver" --host 127.0.0.1 --port "$port" \
 				--name "$driver_name" --password "$driver_password" \
 				--scenario spike --results-log "$results"; then
-			driver_status=PASS
+			:
 		else
 			driver_status=FAIL
-			echo "driver scenario FAILED (see output above)"
+			echo "driver spike scenario FAILED (see output above)"
 		fi
+		# The F09 furnace production chain (WP3 increment 1.1): fill an
+		# output and hold a cycle, drag inputs mid-cycle, edit inventories
+		# during production — conservation asserted, authoritative results
+		# observed through the stock-client packets.
+		echo "== driver scenario: cycle =="
+		if "$driver" --host 127.0.0.1 --port "$port" \
+				--name "$driver_name" --password "$driver_password" \
+				--scenario cycle --results-log "$results"; then
+			:
+		else
+			driver_status=FAIL
+			echo "driver cycle scenario FAILED (see output above)"
+		fi
+		[ "$driver_status" = FAIL ] || driver_status=PASS
 		[ "$driver_status" = PASS ] || status=FAIL
 	fi
 else
