@@ -244,8 +244,9 @@ u32 registerContentAliases(IWritableItemDefManager *itemdef)
 
 	// Alias consommés par le mapgen Luanti (équivalent upstream de
 	// games/minetest_game/mods/default/mapgen.lua). Le mapgen courant
-	// (flat) n'utilise que stone + water, mais on couvre les alias de
-	// base (Mapgen) et de la rivière pour d'autres mapgens.
+	// (flat) n'utilise que stone + water ; on couvre aussi les alias de
+	// base (Mapgen), de la rivière et des grottes/donjons v6 (lava_source,
+	// cobble) pour les mapgens terrain.
 	static const struct {
 		const char *alias;
 		const char *target;
@@ -256,6 +257,8 @@ u32 registerContentAliases(IWritableItemDefManager *itemdef)
 		{"mapgen_dirt",              "factuanti:dirt"},
 		{"mapgen_dirt_with_grass",   "factuanti:dirt_with_grass"},
 		{"mapgen_sand",              "factuanti:sand"},
+		{"mapgen_lava_source",       "factuanti:lava_source"},
+		{"mapgen_cobble",            "factuanti:cobble"},
 	};
 
 	u32 count = 0;

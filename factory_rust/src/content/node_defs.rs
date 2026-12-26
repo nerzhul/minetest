@@ -270,6 +270,9 @@ impl NodeRegistry {
             terrain("factuanti:sand"),
             terrain("factuanti:water_source"),
             terrain("factuanti:river_water_source"),
+            // v6/terrain mapgen support: dungeon wall + cave liquid.
+            terrain("factuanti:cobble"),
+            terrain("factuanti:lava_source"),
             // Container.
             container("factuanti:chest"),
         ];
