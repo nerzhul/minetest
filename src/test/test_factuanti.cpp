@@ -55,6 +55,11 @@ static_assert(sizeof(MilestonePayloadPod) == 16,
 		"ABI: MilestonePayloadPod (u8 + padding + pointeur, align 8)");
 static_assert(sizeof(DeltaPayloadPod) == 32,
 		"ABI: DeltaPayloadPod (union, align 8 — widened by CyclePayload 4/4)");
+// F05/B1: the energy-burn hint payload (8 bytes — fits the union; the Rust
+// mirror sim::delta::EnergyBurnPayload is #[repr(C)] u16+u16+i16+u16).
+static_assert(sizeof(EnergyBurnPayloadPod) == 8, "ABI: EnergyBurnPayloadPod");
+static_assert(offsetof(EnergyBurnPayloadPod, slot) == 4,
+		"ABI: EnergyBurnPayloadPod::slot offset");
 static_assert(sizeof(BlockPosPod) == 6, "ABI: BlockPosPod");
 static_assert(sizeof(SimDeltaPod) == 48, "ABI: SimDeltaPod");
 static_assert(offsetof(SimDeltaPod, payload) == 16,
@@ -613,14 +618,17 @@ TEST_CASE("Factuanti: registration nodes/items depuis Rust", "[factuanti]")
 	const u32 items = factuanti::registerItemsFromRust(itemdef);
 	const u32 aliases = factuanti::registerContentAliases(itemdef);
 
-	CHECK(nodes == 37); // 8 machines/belts + 6 terrain + 5 fluides + 3 logistiques
+	CHECK(nodes == 39); // 8 machines/belts + 8 terrain + 5 fluides + 3 logistiques
 	// + 7 gisements + 4 machines phase 6 + 3 énergie (solaire/éolienne/batterie)
-	// + 1 purificateur (phase 6b)
+	// + 1 purificateur (phase 6b). Terrain = 6 d'origine + cobble +
+	// lava_source (WP3 terrain mapgen).
 	// Items : 73 du registre (40 phase 6 + 32 bruts par grade + 1 gangue,
 	// phase 6b) − 2 adossés à des nodes (solar_panel, battery —
-	// auto-enregistrés ITEM_NODE par les nodes).
+	// auto-enregistrés ITEM_NODE par les nodes). cobble/lava_source sont
+	// des nodes (ITEM_NODE auto-enregistrés), pas des items du registre.
 	CHECK(items == 71);
-	CHECK(aliases == 6);
+	// 6 mapgen d'origine + mapgen_lava_source + mapgen_cobble (WP3).
+	CHECK(aliases == 8);
 
 	// Les nodes Rust sont identifiables par nom
 	CHECK(nodedef->getId("factuanti:miner_mk1") != CONTENT_IGNORE);

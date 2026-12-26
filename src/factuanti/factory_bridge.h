@@ -91,6 +91,11 @@ enum DeltaTypePod : std::int32_t {
 	// hint-only; the adapter collects it as an OP_KIND_TRANSFER drained-batch
 	// op and never applies the move natively.
 	DTP_TRANSFER_INTENT = 11,
+	// F05/B1 (roadmap §6.7: next unassigned slot 12): a coal-generator fuel
+	// burn — hint-only; the adapter collects it as an OP_KIND_ENERGY_BURN
+	// drained-batch op (the batch owns the authoritative native fuel
+	// decrement). The worker never mutates the native store.
+	DTP_ENERGY_BURN = 12,
 };
 
 /// F04 step 11: the typed transfer intent payload (roadmap §6.4). One
@@ -116,6 +121,31 @@ struct TransferIntentPayloadPod {
 	int16_t from_slot;
 	int16_t to_slot;
 	uint16_t _pad;
+};
+
+// F05/B1: the typed energy-burn hint payload. One logical burn of `count`
+// items of `item_id` from the generator's native "input" `slot` (>= 0).
+// Hint-only: the drained batch validates the native slot against its
+// preimage (native-wins) and owns the authoritative decrement + journal
+// record. Mirror of the Rust `EnergyBurnPayload` (layout locked by the
+// static_asserts in test_factuanti.cpp).
+struct EnergyBurnPayloadPod {
+	uint16_t item_id;
+	uint16_t count;
+	int16_t slot;
+	uint16_t _pad;
+};
+
+// F05/B1: a collected coal-generator energy-burn hint (delta → drained batch).
+// `pos` is the generator; the burn names the native "input" source slot, item
+// and count. The Server drains these into `runDrainedBatch` as
+// OP_KIND_ENERGY_BURN ops. Not a wire POD — an adapter-internal collection
+// record.
+struct EnergyBurnHint {
+	v3s16 pos;
+	int16_t slot;
+	uint16_t item_id;
+	uint16_t count;
 };
 
 struct BlockPosPod {
@@ -206,6 +236,8 @@ union DeltaPayloadPod {
 	MilestonePayloadPod milestone;
 	// F04 step 11: the typed transfer intent (32 bytes — fits the union).
 	TransferIntentPayloadPod transfer;
+	// F05/B1: the typed energy-burn hint (8 bytes — fits the union).
+	EnergyBurnPayloadPod energy_burn;
 };
 
 struct SimDeltaPod {
@@ -276,7 +308,11 @@ const char *factory_get_node_formspec(FactoryHandle *handle, int16_t x,
 bool factory_handle_formspec_submit(FactoryHandle *handle, int16_t x,
 		int16_t y, int16_t z, const char *fields);
 // Synchronise les inventaires d'une machine depuis la vue C++ (buffers
-// SimItemStackPod ; item_id=0 → slot vide).
+// SimItemStackPod ; item_id=0 → slot vide). Un buffer null/zero-length est
+// un slice VIDE (pas un rejet) : une machine sans liste native d'un côté
+// (le générateur charbon n'a que la liste "input" — pas de liste
+// "output") synchronise le côté qu'il possède et vide le miroir du côté
+// absent (native-wins).
 bool factory_sync_machine_inventories(FactoryHandle *handle, int16_t x,
 		int16_t y, int16_t z, const SimItemStackPod *input, uint32_t n_in,
 		const SimItemStackPod *output, uint32_t n_out);
@@ -485,6 +521,15 @@ public:
 	/// NEVER applies an item move natively (the old `applyInventory` game
 	/// rules are gone).
 	std::vector<TransferIntentPayloadPod> drainTransferIntents();
+
+	/// F05/B1 drained-batch live path: the coal-generator energy-burn hints
+	/// collected during the last `pollAndApplyDeltas`. The Server drains these
+	/// into `runDrainedBatch` as `OP_KIND_ENERGY_BURN` ops — the batch owns the
+	/// authoritative native fuel decrement (field-scoped, CAS-revalidated,
+	/// journaled once; native-wins). The C++ adapter NEVER applies the burn
+	/// natively; the hint-only worker projection alone would be rolled back by
+	/// the ~2 Hz native→mirror sync (the infinite-fuel bug).
+	std::vector<EnergyBurnHint> drainEnergyBurns();
 
 	/// Machine posée (hook onMapEditEvent MEET_ADDNODE).
 	void onMachinePlaced(v3s16 pos, uint8_t machine_type);
@@ -698,6 +743,15 @@ private:
 	/// re-hinted by the next tick.
 	static const size_t MAX_PENDING_TRANSFERS = 4096;
 	std::vector<TransferIntentPayloadPod> m_pending_transfers;
+
+	/// F05/B1: coal-generator energy-burn hints collected during
+	/// pollAndApplyDeltas, drained by the Server into runDrainedBatch as
+	/// OP_KIND_ENERGY_BURN ops. Capped like the transfer hints: a generator that
+	/// keeps re-projecting a burn the batch has not committed yet can never
+	/// grow without bound — the oldest hints are dropped and re-projected by
+	/// the next tick (the native store is the authority, never the hint).
+	static const size_t MAX_PENDING_ENERGY_BURNS = 4096;
+	std::vector<EnergyBurnHint> m_pending_energy_burns;
 
 	void buildItemMaps();
 	void applyDelta(const SimDeltaPod &delta, ServerEnvironment *env);

@@ -252,6 +252,18 @@ private:
 						") size=" + std::to_string(pkt.getSize()));
 			}
 			dispatch(pkt);
+			// Re-announce received blocks periodically (a real client confirms
+			// blocks as they arrive): without this, a block received after the
+			// single join-time GOTBLOCKS is never confirmed, and the server's
+			// isBlockSent gate suppresses its TOCLIENT_NODEMETA_CHANGED — the
+			// machine inventories would stay unobservable.
+			if (!m_blocks_received.empty()) {
+				const auto now = std::chrono::steady_clock::now();
+				if (now - m_last_gotblocks >= std::chrono::milliseconds(200)) {
+					sendGotBlocks();
+					m_last_gotblocks = now;
+				}
+			}
 			if (pred())
 				return true;
 		}
@@ -1119,18 +1131,21 @@ private:
 		sendFormspecSubmit(furn_formname,
 				{{"recipe_list", "CHG:1"}});
 
-		// Feed the machines. The engine registers node items with
-		// stack_max=99 (node_registration.cpp), and the generator input is
-		// ONE slot, so the first coal load is 99 (the Rust registry's 999
-		// is not what the native inventory enforces). 4 ore go to the
-		// furnace; the other 4 stay in the player inventory for the
-		// mid-cycle drag below. Source slots resolve by name.
+		// Feed the machines. Coal is a PLAIN item (stack_max 999 from the
+		// Rust registry — the node-path 99 cap does NOT apply), so the load
+		// is a realistic amount, not the old conservative 99 hardcode. The
+		// generator input is ONE slot; 400 coal sustains the furnace well
+		// past a single 60-tick cycle. 4 ore go to the furnace first; the
+		// other 4 join it in the mid-cycle drag below (8 ore total). Source
+		// slots resolve by name.
 		const s16 coal_slot = mainSlotOf("factuanti:coal");
 		if (coal_slot < 0)
 			return fail("coal vanished from the inventory");
+		const u32 coal_load = 400;
 		const u32 coal_before = mainItemCount("factuanti:coal");
 		sendInventoryActionMove(playerLocation(), "main", coal_slot,
-				nodeMetaLocation(gen_pos), "input", -1, 99);
+				nodeMetaLocation(gen_pos), "input", -1,
+				static_cast<s16>(coal_load));
 		if (!waitFor([this, coal_before] {
 				return mainItemCount("factuanti:coal") < coal_before;
 			}, 10000, "coal load"))
@@ -1198,38 +1213,59 @@ private:
 		if (!machine_formspec_seen)
 			return fail("machine formspec state never observed");
 
-		// --- Production/output sub-row: PLACEHOLDER (cited) -------------
-		// The full smelt cycle (fill an output and hold it, 8 ore -> 8
-		// ingots) does NOT complete over the stock protocol on the current
-		// core, for two concrete reasons found by this harness:
-		//   1. factory_rust/src/sim/mod.rs update_coal_generators() consumes
-		//      generator fuel from the Rust mirror via consume_fuel() WITHOUT
-		//      emitting an InventoryTake delta, so the burn never reaches the
-		//      native nodemeta; the ~2 Hz native->Rust sync
-		//      (sync_machine_inventories) then rolls the mirror back — the
-		//      generator never establishes a trusted power output (the furnace
-		//      formspec reads "State: No Power!").
-		//   2. Machine nodemeta inventory edits are not broadcast as
-		//      TOCLIENT_NODEMETA_CHANGED on inventory-action apply, so the
-		//      client cannot authoritatively observe a machine input/output
-		//      list (this run: gen_in=0, furn_in_ore=0 despite the moves).
-		// Both are F04/F05 core issues (delta-applied fuel + machine-inventory
-		// client sync), outside this WP3 harness scope; the production row
-		// stays an honest placeholder until they land.
-		const std::string production_placeholder =
-				"production=PLACEHOLDER(fuel-not-delta-applied; "
-				"machine-inventory-not-client-synced)";
+		// --- PRODUCTION: the furnace smelts ore into ingots, observed
+		// authoritatively through the client-side nodemeta mirror. The chain
+		// is now end-to-end (F05/B1): the generator burns coal through the
+		// drained batch (the native fuel decrements + is journaled — no
+		// infinite fuel), powers the furnace, which completes 60-tick cycles
+		// (1 iron_ore -> 1 iron_ingot). Wait for the FIRST ingot in the
+		// furnace output list (the client-observed snapshot).
+		const u32 ore_total = 8;
+		const bool produced = waitFor([this, furn_pos, ore_total] {
+				const MachineInvSnapshot &inv = machineInv(furn_pos);
+				return snapshotTotal(inv.output) >= 1 &&
+						snapshotTotal(inv.input) + snapshotTotal(inv.output) <=
+								ore_total;
+			}, 40000, "first ingot produced");
+		if (!produced)
+			return fail("the furnace never produced an ingot (production "
+					"chain incomplete)");
+
+		const MachineInvSnapshot &gen_final = machineInv(gen_pos);
+		const MachineInvSnapshot &furn_final = machineInv(furn_pos);
+		const u32 gen_coal_final = snapshotTotal(gen_final.input);
+		const u32 ingots = snapshotTotal(furn_final.output);
+		const u32 ore_remaining = snapshotTotal(furn_final.input);
+
+		// Fuel conservation (B1): the generator's NATIVE coal decreased — the
+		// burn reached the authoritative store (client-observed), it was not
+		// an invisible mirror-only projection rolled back by the sync.
+		if (gen_coal_final >= coal_moved)
+			return fail("generator fuel not consumed: coal stayed at " +
+					std::to_string(gen_coal_final) + " (infinite-fuel bug)");
+		// Recipe conservation (1 iron_ore -> 1 iron_ingot): every ore is
+		// either still in the input or has become an ingot — nothing vanished
+		// or duplicated across the smelt cycle.
+		if (ingots + ore_remaining != ore_total)
+			return fail("ore conservation broken: ingots=" +
+					std::to_string(ingots) + " + ore=" +
+					std::to_string(ore_remaining) + " != " +
+					std::to_string(ore_total));
+		if (ingots < 1)
+			return fail("no ingot produced");
 
 		const u64 duration_ms = elapsedMsSince(t_start);
 		const std::string detail =
 				"coal_moved=" + std::to_string(coal_moved) +
 				" formspecs=" + std::to_string(m_formspec_open_count) +
-				" " + production_placeholder;
-		// The observable stock-client contract (placement confirmations,
-		// player-side conservation of every move, live machine-formspec
-		// stream) is what this run asserts; the production/output sub-row is
-		// the cited placeholder above.
-		const bool contract_ok = coal_moved == 99 && machine_formspec_seen;
+				" ingots=" + std::to_string(ingots) +
+				" ore_remaining=" + std::to_string(ore_remaining) +
+				" gen_coal_left=" + std::to_string(gen_coal_final) +
+				" production=EXECUTED";
+		const bool contract_ok = coal_moved == coal_load &&
+				machine_formspec_seen && ingots >= 1 &&
+				gen_coal_final < coal_moved &&
+				ingots + ore_remaining == ore_total;
 		record(contract_ok, duration_ms, "cycle", detail);
 
 		if (m_srp_user)
@@ -1571,6 +1607,13 @@ private:
 	u32 m_formspec_count = 0;
 	bool m_got_blockdata = false;
 	std::vector<v3s16> m_blocks_received;
+	// Throttle for the periodic GOTBLOCKS re-announce: a real client confirms
+	// blocks as they arrive; the driver historically sent GOTBLOCKS once at
+	// join, so any block received later (notably the machine blocks) was never
+	// confirmed and its TOCLIENT_NODEMETA_CHANGED was suppressed by the
+	// server's isBlockSent gate. Re-announcing periodically keeps machine
+	// inventories observable.
+	std::chrono::steady_clock::time_point m_last_gotblocks = {};
 
 	std::string m_failure;
 

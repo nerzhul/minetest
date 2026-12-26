@@ -51,6 +51,14 @@ pub const OP_KIND_TRANSFER: u32 = 4;
 /// bump (the batch refuses — native state, Rust state and generation stay
 /// equal).
 pub const OP_KIND_FORMSPEC_SUBMIT: u32 = 5;
+/// F05/B1: a coal-generator energy burn. The op carries the generator position
+/// (`x/y/z`), the burned stack (`item_id`/`count`) and the native "input"
+/// source slot (`from_slot`). The prepared record carries the ACTUAL per-op
+/// outcome (status + burned): the native source slot is validated against
+/// its preimage (native-wins) and the approved decrement is applied
+/// field-scoped inside the batch, journaled once. The mirror projection the
+/// worker made is reconciled from the native poststate at commit.
+pub const OP_KIND_ENERGY_BURN: u32 = 6;
 
 /// Result statuses (§4.6/§6.1): the applied outcome or an expected
 /// refusal/held outcome. These are computed poststate results, never native
@@ -88,6 +96,23 @@ pub const TRANSFER_STATUS_STALE_GENERATION: u32 = 5;
 /// Duplicate/replay: an explicit id below the completed high-water or
 /// repeated within the batch.
 pub const TRANSFER_STATUS_DUPLICATE: u32 = 6;
+
+/// F05/B1 energy-burn result statuses — interpreted for `OP_KIND_ENERGY_BURN`
+/// records/results. The numeric space deliberately parallels the transfer
+/// outcomes (the burn is a source-only move): every issued op repeats its
+/// position and carries a status plus the ACTUAL `burned` count (the
+/// remainder stays at the source).
+/// The full requested stack burned (status carries no remainder).
+pub const ENERGY_BURN_STATUS_APPLIED: u32 = 0;
+/// The native source slot no longer holds the hinted stack (native wins;
+/// nothing burns — the generator re-projects next tick against the synced
+/// native count).
+pub const ENERGY_BURN_STATUS_SOURCE_CHANGED: u32 = 1;
+/// The generator metadata/input list is missing (skip, explicit — never a
+/// silent drop).
+pub const ENERGY_BURN_STATUS_METADATA_SKIP: u32 = 3;
+/// Invalid op: zero item/count, an out-of-range slot, or a non-fuel item.
+pub const ENERGY_BURN_STATUS_INVALID: u32 = 4;
 
 /// One operation's expected result inside a prepared record (§4.6).
 #[derive(Debug, Clone, PartialEq, Eq)]

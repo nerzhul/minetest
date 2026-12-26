@@ -165,6 +165,16 @@ std::vector<TransferIntentPayloadPod> FactoryBridge::drainTransferIntents()
 	return intents;
 }
 
+std::vector<EnergyBurnHint> FactoryBridge::drainEnergyBurns()
+{
+	// F05/B1: move the collected energy-burn hints out (the Server runs them
+	// through the durable batch as OP_KIND_ENERGY_BURN ops; the batch owns the
+	// authoritative native fuel decrement + the journal record).
+	std::vector<EnergyBurnHint> burns;
+	burns.swap(m_pending_energy_burns);
+	return burns;
+}
+
 void applyNodeChangeDelta(Map &map, IGameDef *gamedef, v3s16 pos,
 		const std::string &name)
 {
@@ -311,6 +321,28 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 		if (m_pending_transfers.size() >= MAX_PENDING_TRANSFERS)
 			m_pending_transfers.erase(m_pending_transfers.begin());
 		m_pending_transfers.push_back(delta.payload.transfer);
+		break;
+	}
+	case DTP_ENERGY_BURN: {
+		// F05/B1: a coal-generator energy-burn hint — hint-only. The Server
+		// drains these into runDrainedBatch as OP_KIND_ENERGY_BURN ops; the
+		// batch owns the authoritative native fuel decrement (field-scoped,
+		// CAS-revalidated, journaled once; native-wins). The C++ adapter NEVER
+		// applies the burn natively — the worker's mirror projection alone
+		// would be rolled back by the ~2 Hz native→mirror sync (the
+		// infinite-fuel bug). Capped like the transfer hints: a generator that
+		// keeps re-projecting a burn the batch has not committed yet can never
+		// grow without bound (the oldest hints are dropped, re-projected next
+		// tick).
+		if (m_pending_energy_burns.size() >= MAX_PENDING_ENERGY_BURNS)
+			m_pending_energy_burns.erase(m_pending_energy_burns.begin());
+		const EnergyBurnPayloadPod &eb = delta.payload.energy_burn;
+		EnergyBurnHint hint;
+		hint.pos = v3s16(delta.pos.x, delta.pos.y, delta.pos.z);
+		hint.slot = eb.slot;
+		hint.item_id = eb.item_id;
+		hint.count = eb.count;
+		m_pending_energy_burns.push_back(hint);
 		break;
 	}
 	}

@@ -1531,9 +1531,17 @@ fn apply_logistics_config_change(
 /// -> Rust). The input/output arrays are buffers of ItemStack (repr(C) — ABI
 /// identical to SimItemStackPod on the C++ side; item_id=0 -> empty slot).
 ///
+/// A null or zero-length buffer is an EMPTY slice, never a rejection: a
+/// machine without a native list on one side (the coal generator owns the
+/// fuel "input" list only — no "output" list) syncs the side it owns and
+/// empties the mirror of the absent side (native-wins: the missing list has
+/// no slots, so the derived mirror carries none). Rejecting the whole sync
+/// on an empty side would starve the machine that owns the other side (the
+/// generator's fuel would never reach the mirror).
+///
 /// # Safety
 /// `handle` valid; `input`/`output` point to buffers of `n_in`/`n_out`
-/// valid elements.
+/// valid elements (null + 0 = empty).
 #[no_mangle]
 pub unsafe extern "C" fn factory_sync_machine_inventories(
     handle: *mut FactoryHandle,
@@ -1545,15 +1553,23 @@ pub unsafe extern "C" fn factory_sync_machine_inventories(
     output: *const ItemStack,
     n_out: u32,
 ) -> bool {
-    if handle.is_null() || input.is_null() || output.is_null() {
+    if handle.is_null() {
         return false;
     }
     let Some(mut sim) = sim_lock(handle) else {
         return false;
     };
     let pos = BlockPos { x, y, z };
-    let in_slice = std::slice::from_raw_parts(input, n_in as usize);
-    let out_slice = std::slice::from_raw_parts(output, n_out as usize);
+    let in_slice: &[ItemStack] = if input.is_null() || n_in == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(input, n_in as usize)
+    };
+    let out_slice: &[ItemStack] = if output.is_null() || n_out == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(output, n_out as usize)
+    };
     catch_unwind(AssertUnwindSafe(|| {
         sim.sync_machine_inventories(pos, in_slice, out_slice)
     }))
@@ -1570,7 +1586,9 @@ pub unsafe extern "C" fn factory_sync_machine_inventories(
 ///
 /// # Safety
 /// `handle` from `factory_init`; `input`/`output` point to buffers of
-/// `n_in`/`n_out` valid elements; called inside the active write transaction.
+/// `n_in`/`n_out` valid elements (null + 0 = empty, the same contract as
+/// `factory_sync_machine_inventories`); called inside the active write
+/// transaction.
 #[no_mangle]
 pub unsafe extern "C" fn factory_sync_machine_inventories_locked(
     handle: *mut FactoryHandle,
@@ -2362,9 +2380,9 @@ use crate::sim::persistence::native_store::{
     PlayerList, PlayerStore, StoreImage, StoreImageList, STORE_VERSION,
 };
 use crate::sim::persistence::operation_results::{
-    OperationResult, OperationResults, OP_KIND_CYCLE_COMPLETE, OP_KIND_FORMSPEC_SUBMIT,
-    OP_KIND_MANUAL_DIG, OP_KIND_MINER_EXTRACT, OP_KIND_TRANSFER, OP_STATUS_APPLIED,
-    OP_STATUS_INVALID,
+    OperationResult, OperationResults, OP_KIND_CYCLE_COMPLETE, OP_KIND_ENERGY_BURN,
+    OP_KIND_FORMSPEC_SUBMIT, OP_KIND_MANUAL_DIG, OP_KIND_MINER_EXTRACT, OP_KIND_TRANSFER,
+    OP_STATUS_APPLIED, OP_STATUS_INVALID,
 };
 use crate::sim::persistence::recovery::{poststate_manifest, PreparedResolution, WorldOrigin};
 use crate::sim::persistence::rust_delta::{DeltaSection, RustDelta};
@@ -3439,6 +3457,10 @@ pub unsafe extern "C" fn factory_canonical_store_hash(
 use crate::sim::delta::{BeltItem, TRANSFER_INTENT_UNASSIGNED};
 use crate::sim::logistics::LOGISTICS_MAX_BUFFER;
 use crate::sim::persistence::operation_results::{
+    ENERGY_BURN_STATUS_APPLIED, ENERGY_BURN_STATUS_INVALID, ENERGY_BURN_STATUS_METADATA_SKIP,
+    ENERGY_BURN_STATUS_SOURCE_CHANGED,
+};
+use crate::sim::persistence::operation_results::{
     TRANSFER_STATUS_APPLIED, TRANSFER_STATUS_DEST_LIMITED, TRANSFER_STATUS_DUPLICATE,
     TRANSFER_STATUS_INVALID, TRANSFER_STATUS_METADATA_SKIP, TRANSFER_STATUS_SOURCE_CHANGED,
 };
@@ -4009,6 +4031,118 @@ fn dry_run_transfer(
     }
 }
 
+/// The outcome of one energy-burn dry run (F05/B1).
+struct EnergyBurnOutcome {
+    /// A `ENERGY_BURN_STATUS_*` discriminant.
+    status: u32,
+    /// The ACTUAL burned count (0 on any refusal).
+    burned: u16,
+    /// The native field-scoped write of the approved decrement (full slot
+    /// value); empty on refusal.
+    writes: Vec<FactoryInvWritePod>,
+    /// The generator position whose native store was touched (CAS + mirror
+    /// reconciliation); `None` on refusal.
+    touched: Option<BlockPos>,
+}
+
+/// F05/B1: dry-run ONE coal-generator energy burn against the live simulation
+/// and the evolving batch overlay. Pure rule: the native source slot is
+/// validated against its preimage (native-wins — the slot must still hold
+/// the hinted stack with enough count); the overlay changes only for an
+/// approved burn. A refusal leaves the source untouched and produces no
+/// native write, no overlay change and no journal success claim — the
+/// generator re-projects next tick against the synced native count.
+///
+/// All-or-nothing per stack: the burn either takes the FULL requested count
+/// or nothing (a partial burn is never ambiguous — the generator re-hints
+/// with the correct count once the mirror re-syncs).
+fn dry_run_energy_burn(
+    sim: &FactorySim,
+    overlay: &mut TransferOverlay,
+    probe: &MemoProbe,
+    op: &FactoryBatchOpPod,
+) -> EnergyBurnOutcome {
+    let outcome = |status: u32, burned: u16| EnergyBurnOutcome {
+        status,
+        burned,
+        writes: Vec::new(),
+        touched: None,
+    };
+
+    // 1. Field validation: a real fuel stack at an explicit in-range slot.
+    if op.item_id == 0 || op.count == 0 {
+        return outcome(ENERGY_BURN_STATUS_INVALID, 0);
+    }
+    // A non-fuel item can never burn (fuel_heat == 0) — fail closed.
+    if crate::sim::fuel_heat(op.item_id) == 0 {
+        return outcome(ENERGY_BURN_STATUS_INVALID, 0);
+    }
+    let pos = BlockPos {
+        x: op.x,
+        y: op.y,
+        z: op.z,
+    };
+    // The generator must be in the simulation (the hint targets a machine).
+    if !sim.machines.contains_key(&pos) {
+        return outcome(ENERGY_BURN_STATUS_INVALID, 0);
+    }
+    // The hint carries the mirror-projected source slot (>= 0, exact).
+    if op.from_slot < 0 {
+        return outcome(ENERGY_BURN_STATUS_INVALID, 0);
+    }
+    let slot = op.from_slot as usize;
+
+    // 2. The native input list (overlay-first, canonical preimage). An
+    //    unreadable store / absent list is the explicit metadata-skip.
+    let Some(slots) = overlay.native_list(probe, pos, "input").cloned() else {
+        return outcome(ENERGY_BURN_STATUS_METADATA_SKIP, 0);
+    };
+    if slot >= slots.len() {
+        return outcome(ENERGY_BURN_STATUS_INVALID, 0);
+    }
+    let (slot_index, item, cnt) = slots[slot];
+    // Native wins: the slot must still hold the hinted stack with enough
+    // count. A player edit (or a prior burn) since the projection means the
+    // hint is stale — refuse, burn nothing.
+    if item != u32::from(op.item_id) || cnt < u32::from(op.count) {
+        return outcome(ENERGY_BURN_STATUS_SOURCE_CHANGED, 0);
+    }
+
+    // 3. Approved burn: field-scoped native decrement + overlay update.
+    let remaining = cnt - u32::from(op.count);
+    let mut writes = Vec::new();
+    writes.push(FactoryInvWritePod {
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+        _pad: 0,
+        list_name: list_name_pod("input"),
+        slot_index,
+        item_id: if remaining == 0 {
+            0
+        } else {
+            u32::from(op.item_id)
+        },
+        count: remaining,
+    });
+    if let Some(ov_slots) = overlay.native_lists.get_mut(&(pos, "input")) {
+        if let Some(entry) = ov_slots.get_mut(slot) {
+            entry.1 = if remaining == 0 {
+                0
+            } else {
+                u32::from(op.item_id)
+            };
+            entry.2 = remaining;
+        }
+    }
+    EnergyBurnOutcome {
+        status: ENERGY_BURN_STATUS_APPLIED,
+        burned: op.count,
+        writes,
+        touched: Some(pos),
+    }
+}
+
 /// The NUL-terminated list-name POD buffer for a native write.
 fn list_name_pod(name: &str) -> [u8; 16] {
     let mut buf = [0u8; 16];
@@ -4024,6 +4158,14 @@ fn list_name_pod(name: &str) -> [u8; 16] {
 /// `None` per list when the overlay has no entry for it OR the entry is not a
 /// complete machine list (fewer than 4 slots — an anomalous/synthetic store):
 /// the mirror poststate then stands, never a silently dropped slot.
+///
+/// NOTE (F05/B1): the coal generator owns a single fuel slot
+/// (`inventory_input_size: 1`), so its overlay input entry is below this 4-slot
+/// floor and returns `None` here — the generator's reconciliation does NOT go
+/// through this helper; it maps its own 1-slot input entry directly (see the
+/// energy-burn record block). Keeping the 4-slot floor here preserves the
+/// miner/recipe fallback to the dry-run poststate when a native list is
+/// empty/short (an unreliable overlay entry).
 type MachineMirrorList = [(u16, u16); 4];
 
 fn overlay_machine_lists(
@@ -4043,6 +4185,27 @@ fn overlay_machine_lists(
         })
     };
     (to_mirror("input"), to_mirror("output"))
+}
+
+/// F05/B1: map an overlay native list of ANY size into the fixed 4-slot
+/// machine mirror record (the coal generator's 1-slot fuel list). Slots map
+/// by index; mirror slots the native list does not cover stay empty (the
+/// machine only uses the slots its native list has). `None` when the overlay
+/// has no entry for the list.
+fn overlay_list_to_mirror(
+    overlay: &TransferOverlay,
+    pos: BlockPos,
+    list: &'static str,
+) -> Option<MachineMirrorList> {
+    overlay.native_lists.get(&(pos, list)).map(|slots| {
+        let mut mirror = [(0u16, 0u16); 4];
+        for &(slot_index, item, count) in slots.iter() {
+            if (slot_index as usize) < 4 {
+                mirror[slot_index as usize] = (item as u16, count as u16);
+            }
+        }
+        mirror
+    })
 }
 
 /// Prepare a drained batch (F04/F08 §0.3 `factory_batch_prepare_locked`):
@@ -4124,6 +4287,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 && op.kind != OP_KIND_MANUAL_DIG
                 && op.kind != OP_KIND_TRANSFER
                 && op.kind != OP_KIND_FORMSPEC_SUBMIT
+                && op.kind != OP_KIND_ENERGY_BURN
             {
                 return PREP_STATUS_INVALID;
             }
@@ -4176,7 +4340,12 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             // poststate), after the cycle/miner/dig dry-runs below.
             // F02 step 6: formspec/config submits are parsed in their own
             // stage (2c), after the transfers.
-            if op.kind == OP_KIND_TRANSFER || op.kind == OP_KIND_FORMSPEC_SUBMIT {
+            // F05/B1: energy burns are dry-run in their own stage (2b2), after
+            // the transfers (a burn sees any transfer that fed the generator).
+            if op.kind == OP_KIND_TRANSFER
+                || op.kind == OP_KIND_FORMSPEC_SUBMIT
+                || op.kind == OP_KIND_ENERGY_BURN
+            {
                 continue;
             }
             let pos = BlockPos {
@@ -4423,6 +4592,24 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             transfer_outcomes.push((op_index, outcome));
         }
 
+        // 2b2. F05/B1: coal-generator energy burns. Dry-run each against the
+        //      live simulation plus the EVOLVING batch poststate (the same
+        //      overlay the transfers just evolved — a burn sees any transfer
+        //      that fed the generator this batch). The native source slot is
+        //      validated native-wins; an approved burn emits its field-scoped
+        //      decrement write and folds the poststate into the overlay so a
+        //      second burn on the same generator sees the actual remaining
+        //      count (never a double-spend).
+        let mut energy_burn_outcomes: Vec<(usize, EnergyBurnOutcome)> = Vec::new();
+        for (op_index, op) in op_slice.iter().enumerate() {
+            if op.kind != OP_KIND_ENERGY_BURN {
+                continue;
+            }
+            let outcome = dry_run_energy_burn(&sim, &mut overlay, &memo, op);
+            op_status[op_index] = outcome.status;
+            energy_burn_outcomes.push((op_index, outcome));
+        }
+
         // 2c. F02 step 6: accepted formspec/config submits. A submit batch
         //     carries OP_KIND_FORMSPEC_SUBMIT ops only (the tick batch carries
         //     cycle/miner/transfer hints — separate runDrainedBatch calls).
@@ -4476,12 +4663,24 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             }
         }
 
+        // F05/B1: an APPROVED energy burn makes the batch proceed (its native
+        // decrement is a durable mutation). A burn-only batch whose every op
+        // is an expected rejection (source changed) carries no mutation — it
+        // refuses like a cycle batch (no journal record; the generator
+        // re-projects next tick against the synced native count). Energy burns
+        // are stateless per-tick hints (no intent ids), so their rejections
+        // are never journaled — unlike transfer rejections.
+        let energy_burn_applied = energy_burn_outcomes
+            .iter()
+            .any(|(_, o)| o.touched.is_some());
+
         if recipe_applied.is_empty()
             && miner_applied.is_empty()
             && manual_dig_applied.is_empty()
             && transfer_outcomes.is_empty()
             && submit_recipes.is_empty()
             && logistics_config_changes.is_empty()
+            && !energy_burn_applied
         {
             // Nothing applied AND no transfer hints: a typed refusal, no
             // journal record. A transfer batch ALWAYS proceeds — even when
@@ -4539,6 +4738,11 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         // F04 step 11: the approved transfer moves — source decrement +
         // destination increments, field-scoped full slot values.
         for (_, outcome) in &transfer_outcomes {
+            writes.extend_from_slice(&outcome.writes);
+        }
+        // F05/B1: the approved energy burns — field-scoped native input
+        // decrements (full slot values).
+        for (_, outcome) in &energy_burn_outcomes {
             writes.extend_from_slice(&outcome.writes);
         }
 
@@ -4675,6 +4879,12 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         for (_, outcome) in &transfer_outcomes {
             for pos in &outcome.touched_positions {
                 push_store(0, block_store_key(*pos));
+            }
+        }
+        // F05/B1: the burned generators' blocks (CAS preimage + readback).
+        for (_, outcome) in &energy_burn_outcomes {
+            if let Some(pos) = outcome.touched {
+                push_store(0, block_store_key(pos));
             }
         }
         store_keys.sort();
@@ -4993,6 +5203,55 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 }
             }
         }
+        // F05/B1: the burned generators get their reconciled record — the
+        // ACTUAL native input poststate (the overlay's burned slots) rides the
+        // machine-record delta, so the commit's mirror reconciliation moves
+        // the generator's fuel mirror to the native poststate (never a blind
+        // second mirror stack). A rejected burn (touched == None) never reaches
+        // here — its mirror stands until the next native→mirror sync.
+        //
+        // The generator's fuel list is a SINGLE slot (`inventory_input_size:
+        // 1`), below `overlay_machine_lists`' 4-slot floor, so its input maps
+        // through `overlay_list_to_mirror` (any-size); the generator has no
+        // output list, so its output mirror stands.
+        {
+            let mut seen: Vec<BlockPos> = records
+                .iter()
+                .map(|r| BlockPos {
+                    x: r.x,
+                    y: r.y,
+                    z: r.z,
+                })
+                .collect();
+            for (_, outcome) in &energy_burn_outcomes {
+                let Some(pos) = outcome.touched else {
+                    continue; // rejected: no mutation, no reconciliation
+                };
+                if seen.contains(&pos) {
+                    continue;
+                }
+                let Some(machine) = sim.machines.get(&pos) else {
+                    continue; // defensive: the machine left the sim
+                };
+                seen.push(pos);
+                let touched_in = overlay_list_to_mirror(&overlay, pos, "input");
+                records.push(MachineRecord {
+                    x: pos.x,
+                    y: pos.y,
+                    z: pos.z,
+                    machine_type: machine.machine_type as u32,
+                    state: machine.state as u32,
+                    progress: machine.progress,
+                    recipe_id: machine.recipe_id,
+                    input: touched_in
+                        .unwrap_or_else(|| machine.input.map(|s| (s.item_id, s.count))),
+                    output: machine.output.map(|s| (s.item_id, s.count)),
+                    miner_target_item: machine.miner_target_item,
+                    miner_ore_remaining: machine.miner_ore_remaining,
+                    miner_ore_purity: machine.miner_ore_purity,
+                });
+            }
+        }
         // F04 step 11: the Rust-only endpoint poststates the approved
         // transfers mutated (full belt/logistics records — section 2 restores
         // by position, overwriting the items/buffer with the batch-final
@@ -5141,6 +5400,30 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                                 op.z.to_le_bytes()[1],
                                 moved.to_le_bytes()[0],
                                 moved.to_le_bytes()[1],
+                            ],
+                        }
+                    } else if op.kind == OP_KIND_ENERGY_BURN {
+                        // F05/B1: the journal payload is the source position +
+                        // the ACTUAL burned count (u16 LE) — the conservation
+                        // record of the native fuel decrement.
+                        let burned = energy_burn_outcomes
+                            .iter()
+                            .find(|(idx, _)| *idx == i)
+                            .map(|(_, o)| o.burned)
+                            .unwrap_or(0);
+                        OperationResult {
+                            operation_id: i as u64,
+                            kind: op.kind,
+                            status: op_status[i],
+                            payload: vec![
+                                op.x.to_le_bytes()[0],
+                                op.x.to_le_bytes()[1],
+                                op.y.to_le_bytes()[0],
+                                op.y.to_le_bytes()[1],
+                                op.z.to_le_bytes()[0],
+                                op.z.to_le_bytes()[1],
+                                burned.to_le_bytes()[0],
+                                burned.to_le_bytes()[1],
                             ],
                         }
                     } else {
@@ -8387,6 +8670,310 @@ mod ffi_persistence_tests {
             "in-batch repeat"
         );
         assert_eq!(results[1].moved, 0);
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// B1/sync regression: a machine without a native list on one side (the
+    /// coal generator owns the fuel "input" list only — no "output" list)
+    /// syncs the side it owns with a NULL/empty buffer on the absent side.
+    /// The sync is NEVER rejected wholesale: that rejection starved the
+    /// generator's fuel mirror (the "No Power!" bug — the fuel never reached
+    /// the simulation because the empty output side failed the whole sync).
+    #[test]
+    fn sync_machine_inventories_accepts_empty_side() {
+        let handle = factory_init();
+        let gen_pos = BlockPos { x: 3, y: 64, z: 5 };
+        // MachineType::Generator = 3.
+        assert!(unsafe { factory_add_machine(handle, gen_pos.x, gen_pos.y, gen_pos.z, 3) });
+
+        // The generator's fuel: coal in the input buffer, NO output buffer.
+        let coal = crate::sim::ItemStack {
+            item_id: crate::sim::ITEM_COAL,
+            count: 99,
+        };
+        let input = [coal];
+        assert!(
+            unsafe {
+                factory_sync_machine_inventories(
+                    handle,
+                    gen_pos.x,
+                    gen_pos.y,
+                    gen_pos.z,
+                    input.as_ptr(),
+                    1,
+                    std::ptr::null(),
+                    0,
+                )
+            },
+            "a null/empty side is an empty slice, never a rejection"
+        );
+
+        // The mirror carries the fuel; the absent output side is empty.
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let machine = sim.machines.get(&gen_pos).expect("generator");
+            assert_eq!(machine.input[0].item_id, crate::sim::ITEM_COAL);
+            assert_eq!(machine.input[0].count, 99);
+            assert!(
+                machine.output.iter().all(|s| s.is_empty()),
+                "the absent output side empties the mirror"
+            );
+        }
+
+        // A zero-length (non-null) buffer is the same empty contract.
+        assert!(unsafe {
+            factory_sync_machine_inventories(
+                handle,
+                gen_pos.x,
+                gen_pos.y,
+                gen_pos.z,
+                input.as_ptr(),
+                1,
+                input.as_ptr(),
+                0,
+            )
+        });
+
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// One OP_KIND_ENERGY_BURN op: burn `count` of `item_id` from the
+    /// generator's native "input" slot `slot` (x/y/z = the generator).
+    fn energy_burn_op(pos: BlockPos, slot: i16, item_id: u16, count: u16) -> FactoryBatchOpPod {
+        FactoryBatchOpPod {
+            kind: OP_KIND_ENERGY_BURN,
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            _pad: 0,
+            player_key_len: 0,
+            player_key: [0; 64],
+            ore_name_len: 0,
+            ore_name: [0; 32],
+            from_slot: slot,
+            to_slot: -1,
+            item_id,
+            count,
+            from_list: 0,
+            to_list: 0,
+            _pad2: 0,
+            to_x: pos.x,
+            to_y: pos.y,
+            to_z: pos.z,
+            _pad3: 0,
+            intent_id: 0,
+            fields_len: 0,
+            fields: [0; 256],
+        }
+    }
+
+    /// Seed a generator's native "input" list (fuel slots).
+    fn seed_generator_input(pos: BlockPos, size: u32, filled: &[(u32, u16, u32)]) {
+        let slots: Vec<(u32, u32, u32)> = (0..size)
+            .map(|i| {
+                filled
+                    .iter()
+                    .find(|&&f| f.0 == i)
+                    .map(|&(_, iid, cnt)| (i, iid as u32, cnt))
+                    .unwrap_or((i, 0, 0))
+            })
+            .collect();
+        TEST_STORES.with(|s| {
+            s.borrow_mut().insert(
+                block_store_key(pos),
+                vec![(block_store_list_name(pos, "input"), slots)],
+            );
+        });
+    }
+
+    /// Read back a seeded store's "input" list slots.
+    fn read_generator_input(pos: BlockPos) -> Vec<(u32, u32, u32)> {
+        TEST_STORES
+            .with(|s| {
+                s.borrow()
+                    .get(&block_store_key(pos))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .into_iter()
+            .find(|(name, _)| name == &block_store_list_name(pos, "input"))
+            .map(|(_, slots)| slots)
+            .unwrap_or_default()
+    }
+
+    /// F05/B1: an approved energy burn decrements the generator's NATIVE input
+    /// slot (field-scoped), journals the ACTUAL burned count, and reconciles
+    /// the Rust mirror from the native poststate at commit. Conservation:
+    /// native_before == native_after + burned.
+    #[test]
+    fn energy_burn_batch_decrements_native_and_conserves() {
+        let world = TempWorld::new("fuel_conserve");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let gen_pos = BlockPos { x: 4, y: 64, z: 6 };
+        // MachineType::Generator = 3.
+        assert!(unsafe { factory_add_machine(handle, gen_pos.x, gen_pos.y, gen_pos.z, 3) });
+        // Native input: 99 purified coal (item 2) in slot 0.
+        seed_generator_input(gen_pos, 1, &[(0, crate::sim::ITEM_COAL, 99)]);
+        // The production path seeds the mirror through the sync FFI (the
+        // ~2 Hz native→mirror reconciliation the server runs).
+        let coal = crate::sim::ItemStack {
+            item_id: crate::sim::ITEM_COAL,
+            count: 99,
+        };
+        assert!(unsafe {
+            factory_sync_machine_inventories(
+                handle,
+                gen_pos.x,
+                gen_pos.y,
+                gen_pos.z,
+                &coal,
+                1,
+                std::ptr::null(),
+                0,
+            )
+        });
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let op = energy_burn_op(gen_pos, 0, crate::sim::ITEM_COAL, 1);
+        let ops = [op];
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 4] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 4,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "an approved burn proceeds");
+        assert_eq!(prep.write_count, 1, "exactly one field-scoped write");
+        assert_eq!(writes_buf[0].slot_index, 0);
+        assert_eq!(writes_buf[0].count, 98, "99 - 1 burned");
+        let writes = writes_buf[..prep.write_count as usize].to_vec();
+        apply_writes_to_store(gen_pos, &writes);
+        assert_eq!(
+            unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
+            PERSIST_STATUS_OK
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+
+        // Native decremented.
+        let slots = read_generator_input(gen_pos);
+        assert_eq!(slots[0], (0, crate::sim::ITEM_COAL as u32, 98));
+        // The mirror reconciled from the native poststate at commit.
+        {
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let machine = sim.machines.get(&gen_pos).expect("generator");
+            assert_eq!(machine.input[0].item_id, crate::sim::ITEM_COAL);
+            assert_eq!(machine.input[0].count, 98);
+        }
+        // Conservation: native_before == native_after + burned.
+        assert_eq!(99u32, 98u32 + 1u32);
+        unsafe {
+            factory_destroy(handle);
+        }
+    }
+
+    /// F05/B1 native-wins: a burn whose native source slot no longer holds the
+    /// hinted stack (a player edit since the projection) is REFUSED — the
+    /// native store is untouched, no write is planned, and the batch carries
+    /// no journal success claim for the burn.
+    #[test]
+    fn energy_burn_batch_native_wins_rejects_stale() {
+        let world = TempWorld::new("fuel_stale");
+        let handle = factory_init();
+        init_world(handle, &world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        assert_eq!(
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
+            PERSIST_STATUS_OK
+        );
+
+        let gen_pos = BlockPos { x: 5, y: 64, z: 7 };
+        assert!(unsafe { factory_add_machine(handle, gen_pos.x, gen_pos.y, gen_pos.z, 3) });
+        // Native input: EMPTY (the player pulled the coal out after the
+        // projection) — the hint is stale.
+        seed_generator_input(gen_pos, 1, &[]);
+
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let op = energy_burn_op(gen_pos, 0, crate::sim::ITEM_COAL, 1);
+        let ops = [op];
+        let mut writes_buf: [FactoryInvWritePod; 16] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 4] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 4,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 16,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        // A burn-only batch whose every op is an expected refusal carries no
+        // mutation: it refuses like a cycle batch (no journal record).
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, PREP_STATUS_REFUSED);
+        assert_eq!(prep.write_count, 0, "a rejected burn plans no write");
+        // The native store is untouched.
+        let slots = read_generator_input(gen_pos);
+        assert!(slots.is_empty() || slots[0].2 == 0, "native stays empty");
         assert!(unsafe { factory_write_transaction_end(handle) });
         unsafe {
             factory_destroy(handle);

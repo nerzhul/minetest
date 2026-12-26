@@ -39,6 +39,14 @@ pub enum DeltaType {
     /// batch. The delta is hint-only — the C++ adapter collects it as an
     /// `OP_KIND_TRANSFER` batch op; it never applies the move natively.
     TransferIntent = 11,
+    /// F05 (B1): a coal-generator energy burn. The generator consumed fuel from
+    /// its input inventory this tick (mirror projection); the delta is
+    /// hint-only — the C++ adapter collects it as an `OP_KIND_ENERGY_BURN`
+    /// batch op and the drained batch owns the authoritative native fuel
+    /// decrement (field-scoped, CAS-revalidated, journaled once). The worker
+    /// never mutates the native store; the ~2 Hz native→mirror sync alone
+    /// would otherwise roll the burn back (infinite fuel).
+    EnergyBurn = 12,
 }
 
 /// Delta payload. POD union.
@@ -91,6 +99,22 @@ pub struct TransferIntentPayload {
     pub _pad: u16,
 }
 
+/// The typed energy-burn hint payload (F05/B1). One logical burn of `count`
+/// items of `item_id` from the `slot` of the generator's native "input"
+/// list. The drained batch validates the native slot against its preimage
+/// (native-wins) and owns the authoritative decrement + journal record; the
+/// hint itself never mutates the native store. C++ mirror:
+/// `EnergyBurnPayloadPod` (factory_bridge.h).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EnergyBurnPayload {
+    pub item_id: u16,
+    pub count: u16,
+    /// The source slot of the generator's "input" list (>= 0).
+    pub slot: i16,
+    pub _pad: u16,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union DeltaPayload {
@@ -104,6 +128,7 @@ pub union DeltaPayload {
     pub turbine_power: TurbinePowerPayload,
     pub milestone: MilestonePayload,
     pub transfer: TransferIntentPayload,
+    pub energy_burn: EnergyBurnPayload,
 }
 
 #[repr(C)]
@@ -432,6 +457,26 @@ impl SimDelta {
                     to_list,
                     from_slot,
                     to_slot,
+                    _pad: 0,
+                },
+            },
+        }
+    }
+
+    /// F05/B1: a coal-generator energy-burn hint. `pos` is the generator; the
+    /// payload names the native "input" slot, item and count to burn. The
+    /// drained batch owns the authoritative native decrement (native-wins,
+    /// field-scoped, journaled once); this hint never mutates the native
+    /// store itself.
+    pub fn energy_burn(pos: BlockPos, slot: i16, item_id: u16, count: u16) -> Self {
+        Self {
+            delta_type: DeltaType::EnergyBurn,
+            pos,
+            payload: DeltaPayload {
+                energy_burn: EnergyBurnPayload {
+                    item_id,
+                    count,
+                    slot,
                     _pad: 0,
                 },
             },

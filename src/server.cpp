@@ -898,11 +898,21 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 					m_factory_bridge->drainTransferIntents();
 			const size_t transfer_drain =
 					std::min(transfer_intents.size(), (size_t)256);
+			// F05/B1: the coal-generator energy-burn hints of this poll —
+			// drained into the batch as OP_KIND_ENERGY_BURN ops (the batch owns
+			// the authoritative native fuel decrement: field-scoped,
+			// CAS-revalidated, journaled once; native-wins). Capped like the
+			// transfers; a re-projecting burn stays at the native source until
+			// the batch commits (nothing is lost or duplicated).
+			const std::vector<EnergyBurnHint> energy_burns =
+					m_factory_bridge->drainEnergyBurns();
+			const size_t energy_burn_drain =
+					std::min(energy_burns.size(), (size_t)256);
 			if (!cycle_positions.empty() || !miner_positions.empty()
-					|| transfer_drain > 0) {
+					|| transfer_drain > 0 || energy_burn_drain > 0) {
 				std::vector<FactoryBatchOpPod> hints;
 				hints.reserve(cycle_positions.size() + miner_positions.size()
-						+ transfer_drain);
+						+ transfer_drain + energy_burn_drain);
 				for (const v3s16 &p : cycle_positions) {
 					FactoryBatchOpPod op{};
 					op.kind = 1; // OP_KIND_CYCLE_COMPLETE
@@ -945,6 +955,24 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 					op.to_y = t.to_y;
 					op.to_z = t.to_z;
 					op.intent_id = t.intent_id;
+					hints.push_back(op);
+				}
+				// F05/B1: coal-generator energy burns — x/y/z = the generator,
+				// from_slot = the native "input" source slot, item_id/count =
+				// the burned stack. The batch validates the native slot against
+				// its preimage (native-wins) and owns the authoritative
+				// decrement + journal record.
+				for (size_t i = 0; i < energy_burn_drain; ++i) {
+					const EnergyBurnHint &eb = energy_burns[i];
+					FactoryBatchOpPod op{};
+					op.kind = 6; // OP_KIND_ENERGY_BURN
+					op.x = eb.pos.X;
+					op.y = eb.pos.Y;
+					op.z = eb.pos.Z;
+					op.from_slot = eb.slot;
+					op.to_slot = -1;
+					op.item_id = eb.item_id;
+					op.count = eb.count;
 					hints.push_back(op);
 				}
 				m_persistence->runDrainedBatch(hints);
