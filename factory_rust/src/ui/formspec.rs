@@ -564,14 +564,16 @@ mod tests {
         assert!(fs.contains("State: Running"), "state: {}", fs);
         assert!(fs.contains("Progress: 50% (30/60)"), "progress: {}", fs);
         assert!(fs.contains("box[0,1.1;4,0.3;#44ff44]"), "50% bar: {}", fs);
-        // nodemeta lists (native engine drag & drop)
+        // nodemeta lists (native engine drag & drop) — the furnace's
+        // registered 4/4 lists render as 4x1 grids (aligned with the sim's
+        // durable 4×4 machine-inventory model).
         assert!(
-            fs.contains("list[nodemeta:10,5,-20;input;0,1.9;2,1;]"),
+            fs.contains("list[nodemeta:10,5,-20;input;0,1.9;4,1;]"),
             "input: {}",
             fs
         );
         assert!(
-            fs.contains("list[nodemeta:10,5,-20;output;4.5,1.9;2,1;]"),
+            fs.contains("list[nodemeta:10,5,-20;output;4.5,1.9;4,1;]"),
             "output: {}",
             fs
         );

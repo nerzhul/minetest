@@ -77,6 +77,16 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             has_formspec: true,
             drop_item_id: -1,
         },
+        // Recipe-machine inventory sizes are 4/4, matching the sim's durable
+        // machine-inventory model (`Machine.input`/`output` are fixed
+        // [ItemStack; 4], and the snapshot format stores input(4×4) +
+        // output(4×4), sections.rs). The drained-batch cycle writes the full
+        // poststate (all 4 slots per list), so a registered list smaller than
+        // 4 would drop the overflow slots natively and break the readback
+        // hash. The player-facing formspec grid renders these sizes, so the
+        // view matches the actual behaviour. Fuel-slot machines (generator,
+        // boiler), the output-only miner (F07 writes output only) and the
+        // chest (field-scoped transfers) keep their tuned sizes.
         NodeDefPod {
             name: store_string("factuanti:furnace_mk1"),
             description: store_string("Furnace MK1"),
@@ -101,8 +111,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             group_factory_fluid: 0,
             group_factory_logistics: 0,
             has_inventory: true,
-            inventory_input_size: 2,
-            inventory_output_size: 2,
+            inventory_input_size: 4,
+            inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
         },
@@ -131,7 +141,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             group_factory_logistics: 0,
             has_inventory: true,
             inventory_input_size: 4,
-            inventory_output_size: 2,
+            inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
         },
@@ -811,8 +821,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             group_factory_fluid: 0,
             group_factory_logistics: 0,
             has_inventory: true,
-            inventory_input_size: 2,
-            inventory_output_size: 2,
+            inventory_input_size: 4,
+            inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
         },
@@ -834,7 +844,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             group_factory_logistics: 0,
             has_inventory: true,
             inventory_input_size: 4,
-            inventory_output_size: 2,
+            inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
         },
@@ -855,8 +865,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             group_factory_fluid: 0,
             group_factory_logistics: 0,
             has_inventory: true,
-            inventory_input_size: 2,
-            inventory_output_size: 2,
+            inventory_input_size: 4,
+            inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
         },
@@ -877,8 +887,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             group_factory_fluid: 0,
             group_factory_logistics: 0,
             has_inventory: true,
-            inventory_input_size: 2,
-            inventory_output_size: 1,
+            inventory_input_size: 4,
+            inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
         },
@@ -904,7 +914,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             group_factory_fluid: 0,
             group_factory_logistics: 0,
             has_inventory: true,
-            inventory_input_size: 2,
+            inventory_input_size: 4,
             inventory_output_size: 4, // concentrate + gangue (separate slots)
             has_formspec: true,
             drop_item_id: -1,
