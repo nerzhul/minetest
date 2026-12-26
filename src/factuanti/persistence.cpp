@@ -970,9 +970,22 @@ uint32_t NativePersistenceAdapter::applyMetaWrites(const FactoryMetaWritePod *wr
 	return applied;
 }
 
+// Test-only fault seam (WP3 2.1 crash-point suite): process-global flag,
+// always false in production (only the test harness arms it, and resets it).
+bool NativePersistenceAdapter::s_test_fault_map_save_fails = false;
+
+void NativePersistenceAdapter::setTestFaultMapSaveFails(bool value) {
+	s_test_fault_map_save_fails = value;
+}
+
 bool NativePersistenceAdapter::saveMapBlocks(
 		const std::vector<v3s16> &block_positions)
 {
+	if (s_test_fault_map_save_fails) {
+		// WP3 2.1 fault seam: simulate the grouped map-database save failing.
+		// runDrainedBatch then aborts the batch before its sole commit.
+		return false;
+	}
 	if (!m_env) {
 		return false;
 	}

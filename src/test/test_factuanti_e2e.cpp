@@ -854,6 +854,71 @@ TEST_CASE("Factuanti: F09 Tier-1 — F04 drained batch through the real "
 	CHECK(status.committed_through_batch >= 1);
 }
 
+TEST_CASE("Factuanti: F09 Tier-1 — F08 grouped map-save failure aborts the "
+		"batch before commit (executed crash point)",
+		"[factuanti_e2e]")
+{
+	// WP3 increment 2.1 (crash-point suite): the "during map-database save"
+	// engine-level fault point on the C++ NativePersistenceAdapter side. A
+	// faulted grouped map save must abort the drained batch BEFORE its sole
+	// commit — the prepared record is left for the §6.1 recovery decision
+	// table (roll-forward), never a committed batch over an unsaved native
+	// store. The roll-forward recovery itself is proven at the manager level
+	// by failed_commit_append_leaves_no_mutation_and_recovers (Rust).
+	E2EWorld world("mapsavefail");
+	FactuantiE2ETestServer fixture(world.path);
+	REQUIRE(fixture.server() != nullptr);
+	REQUIRE(fixture.bridge() != nullptr);
+	FactoryHandle *handle = fixture.bridge()->getHandle();
+	REQUIRE(handle != nullptr);
+
+	const v3s16 furnace_pos(11, 70, -17);
+	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
+	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
+			furnace_pos.Z, 0));
+
+	NodeMetadata *meta = fixture.env()->getServerMap()
+			.getNodeMetadata(furnace_pos);
+	REQUIRE(meta != nullptr);
+	Inventory *inv = meta->getInventory();
+	REQUIRE(inv != nullptr);
+	InventoryList *input = inv->getList("input");
+	REQUIRE(input != nullptr);
+	// Seed the native input the way the player's inventory edit does, then
+	// sync native -> mirror so the cycle has something to smelt (the batch
+	// then touches the furnace block -> the grouped map save runs).
+	input->changeItem(0,
+			ItemStack("factuanti:iron_ore", 1, 0, fixture.itemdef()));
+	CHECK(factuanti::syncMachineInventories(fixture.bridge(),
+			fixture.env(), furnace_pos));
+
+	// Arm the fault: the grouped map save fails. The guard resets the
+	// process-global seam on every exit so it never leaks into another test.
+	factuanti::NativePersistenceAdapter::setTestFaultMapSaveFails(true);
+	struct FaultGuard {
+		~FaultGuard() {
+			factuanti::NativePersistenceAdapter::
+					setTestFaultMapSaveFails(false);
+		}
+	} guard;
+
+	std::vector<FactoryBatchOpPod> hints;
+	FactoryBatchOpPod op{};
+	op.kind = 1; // OP_KIND_CYCLE_COMPLETE
+	op.x = furnace_pos.X;
+	op.y = furnace_pos.Y;
+	op.z = furnace_pos.Z;
+	hints.push_back(op);
+
+	Server::EnvAutoLock envlock(fixture.server());
+	factuanti::DrainedBatchOutcome outcome;
+	const bool committed =
+			fixture.persistence()->runDrainedBatch(hints, &outcome);
+	// The faulted grouped map save aborts the batch: NOT committed.
+	CHECK(!committed);
+	CHECK(!outcome.committed);
+}
+
 TEST_CASE("Factuanti: F09 Tier-1 — F02 veto allow path applies exactly once "
 		"(actual result) (executed row)",
 		"[factuanti_e2e]")

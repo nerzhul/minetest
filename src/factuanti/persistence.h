@@ -174,6 +174,13 @@ public:
 	/// Returns false when any block failed.
 	bool saveMapBlocks(const std::vector<v3s16> &block_positions);
 
+	/// Test-only fault seam (WP3 2.1 crash-point suite): when set, the
+	/// grouped map save fails and `runDrainedBatch` aborts the batch before
+	/// its sole commit — the prepared record is left for the §6.1 recovery
+	/// decision table. Never set in production; tests MUST reset it after
+	/// use (it is process-global).
+	static void setTestFaultMapSaveFails(bool value);
+
 	/// Grouped durable save of the touched players (the player database; F07
 	/// manual dig). Each key is a canonical player id (the player name). The
 	/// engine save is acknowledged only after its durable write succeeds.
@@ -194,6 +201,9 @@ public:
 			uint32_t meta_write_count) const;
 
 private:
+	/// Test-only fault seam flag (WP3 2.1); always false in production.
+	static bool s_test_fault_map_save_fails;
+
 	// The provider thunk (static → member scratch): serves the live native
 	// store for a (class, key) probe. `user_data` carries the adapter.
 	static uint8_t providerThunk(uint32_t store_class, const uint8_t *key,

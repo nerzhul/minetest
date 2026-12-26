@@ -264,15 +264,20 @@ proven by `recovery/tests.rs` (a partial commit marker after a valid prepared
  forward) and `CheckpointFails`
   (`failed_checkpoint_leaves_no_mutation_and_recovers`: a failed checkpoint
   does not advance the snapshot; recovery still loads the prior baseline). The
-  Rust-owned durability path (journal, snapshot, checkpoint, commit) is now
-  crash-proven at the manager level. The remaining mid-operation points split
-  by layer: *during map/player DB save* and *during mirror/generation close +
-  stock publication* live on the C++ `NativePersistenceAdapter` side
-  (`runDrainedBatch`'s grouped save / readback / close — confirmed C++), so
-  they need a C++-side fault hook and are a C++-side follow-up; the
-  *during-recovery* point is largely redundant — recovery's I/O-failure
-  quarantine is already covered by the `StoreUnreadable` / `JournalDamaged`
-  rows in `recovery/tests.rs`.
+   Rust-owned durability path (journal, snapshot, checkpoint, commit) is now
+   crash-proven at the manager level. The remaining mid-operation points split
+   by layer: *during map-database save* LANDED on the C++
+   `NativePersistenceAdapter` side — a test-only fault seam
+   (`NativePersistenceAdapter::setTestFaultMapSaveFails`, process-global,
+   always false in production) fails the grouped map save and the e2e row
+   `F08 grouped map-save failure aborts the batch before commit` proves
+   `runDrainedBatch` aborts the batch before its sole commit (the prepared
+   record is left for the §6.1 recovery roll-forward). *During player-database
+   save* and *during mirror/generation close + stock publication* remain
+   C++-side follow-ups (same seam pattern, `savePlayers` / batch close); the
+   *during-recovery* point is largely redundant — recovery's I/O-failure
+   quarantine is already covered by the `StoreUnreadable` / `JournalDamaged`
+   rows in `recovery/tests.rs`.
  The 2.3 I/O-target benchmarks measure the append-path lower bound
  on the temp-dir filesystem (real-disk fsync is deployment-dependent):
  `ordinary_commit_p95_measured` records p50=0.021 ms / p95=0.031 ms over 100
