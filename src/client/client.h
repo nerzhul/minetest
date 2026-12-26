@@ -386,12 +386,11 @@ public:
 	inline float getAnimationDelta() const { return m_animation_dtime; }
 
 	ModVFS *getModVFS() { return m_mod_vfs.get(); }
-	ModStorageDatabase *getModStorageDatabase() override { return m_mod_storage_database; }
+	ModStorageDatabase *getModStorageDatabase() override { return nullptr; }
 
 	ItemVisualsManager *getItemVisualsManager() { return m_item_visuals_manager; }
 
 	// Migrates away old files-based mod storage if necessary
-	void migrateModStorage();
 
 	// The following set of functions is used by ClientMediaDownloader
 	// Insert a media file appropriately into the appropriate manager
@@ -618,8 +617,6 @@ private:
 
 	// Client modding
 	ClientScripting *m_script = nullptr;
-	ModStorageDatabase *m_mod_storage_database = nullptr;
-	float m_mod_storage_save_timer = 10.0f;
 	std::vector<ModSpec> m_mods;
 	std::unique_ptr<ModVFS> m_mod_vfs;
 

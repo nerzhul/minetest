@@ -474,7 +474,7 @@ may bypass hooks — CAS revalidation and block-load reconciliation are their sa
 | Machine/chest native inventories | Engine map/metadata save | Rust owns transfer/production rules + derived mirrors, not a second inventory authority; native values win ordinary recovery |
 | Finite ore/oil remaining counters in node metadata | Engine map/metadata save | Rust owns extraction/purity rules + derived caches only; native metadata wins; no second authoritative counter in the Rust snapshot/journal |
 | Chest configuration in nodemeta | Engine map/metadata save | Rust rebuilds its mirror from native config |
-| Machine progress, belts, in-transit sorter/merger/splitter buffers, power/fluid sim, progression, statistics, weather override, reactor/rocket state, `next_intent_id` | Rust `<world>/factuanti_sim.dat` + `<world>/factuanti_journal.log` | Rust restores from the latest valid committed snapshot + committed journal deltas |
+| Machine progress, belts, in-transit sorter/merger/splitter buffers, power/fluid sim, progression, statistics, weather override, reactor/rocket state, `next_intent_id` | Rust `<world>/factuanti.db` (SQLite snapshot home: current + single backup) + `<world>/factuanti_journal.log` | Rust restores from the latest valid committed snapshot + committed journal deltas |
 | Derived connectivity, network IDs, mirror caches, adapter high-water marks | No independent home | Rebuild after load; never authoritative |
 
 Native-wins applies to **all** native-stored inventories and finite counters during ordinary
@@ -483,9 +483,11 @@ enters read-only quarantine.
 
 ### 6.3 Write-ahead batch journal and recovery (full spec: 11a F08 §4–6)
 
-Physical save: `<world>/factuanti_sim.dat` (current snapshot + at most one backup, each hard-capped
-**32 MiB**) and `<world>/factuanti_journal.log` (append-only, hard-capped **16 MiB**). Each prepared
-record + its commit marker ≤ **8 MiB**. Steady-state Factuanti persistence ≤ **80 MiB** excluding
+Physical save: `<world>/factuanti.db` (the SQLite snapshot home: the current snapshot + at most one
+backup, each record hard-capped **32 MiB**, replaced transactionally) and
+`<world>/factuanti_journal.log` (append-only, hard-capped **16 MiB**). Each prepared
+record + its commit marker ≤ **8 MiB**. Steady-state Factuanti persistence ≤ **80 MiB**
+(database + journal file sizes) excluding
 native engine saves. Checkpoint when total journal bytes reach 8 MiB or at the 60-second close,
 synchronously between one commit and the next prepare. Every journal entry stores canonical
 preimage/postimage SHA-256 hashes, a monotonic `batch_id`, the generation, a complete Rust poststate

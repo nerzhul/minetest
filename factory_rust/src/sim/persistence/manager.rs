@@ -1,6 +1,9 @@
-// Persistence manager (F08 §5): the Rust-side owner of the snapshot/journal
-// lifecycle for one world — `<world>/factuanti_sim.dat` (+ `.bak`) and
-// `<world>/factuanti_journal.log`.
+// Persistence manager (F08 §5 / convergence plan 12): the Rust-side owner of
+// the snapshot/journal lifecycle for one world — `<world>/factuanti.db`
+// (the SQLite snapshot home: current + single backup) and
+// `<world>/factuanti_journal.log` (the append-only WAL). The legacy
+// `factuanti_sim.dat`/`.bak` file pair migrates into the database once
+// (recovery), then the files are retired by rename.
 //
 // Responsibilities (guide 11a F08 §5 steps 2–12, Rust side):
 // - startup recovery: read the durable file images, run the §6.1 decision
@@ -22,6 +25,8 @@
 // saves, readback verification) and the stock-packet publication; this manager
 // owns the Rust save format only and never claims a native mutation succeeded.
 
+use rusqlite::Connection;
+
 use super::journal::{CommitPayload, JournalAnchor, PreparedPayload};
 use super::journal_file::{
     build_compacted_journal, scan_journal, write_journal_atomic, JournalWriter,
@@ -32,7 +37,7 @@ use super::recovery::{
     RecoveryPlan, WorldOrigin,
 };
 use super::rust_delta::RustDelta;
-use super::snapshot::write_snapshot_atomic;
+use super::snapshot_db;
 use super::snapshot_file::{build_snapshot_record, SnapshotContext};
 use super::snapshot_payload::{SectionData, SnapshotPayload};
 use super::{sha256, PersistenceError, SHA256_LEN};
@@ -50,9 +55,12 @@ pub const RETENTION_CAP: u64 = 80 * 1024 * 1024;
 /// it; only a durable journal replacement does.
 pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The physical file names inside the world directory (§4.1).
+/// The legacy physical file names inside the world directory (§4.1): the
+/// migration source of the SQLite snapshot home (`snapshot_db::DB_FILE`),
+/// kept for the one-time file → database migration and the `.retired` names.
 pub const SNAPSHOT_FILE: &str = "factuanti_sim.dat";
 pub const BACKUP_FILE: &str = "factuanti_sim.dat.bak";
+/// The append-only journal file (§4.1): the WAL stays a file (plan §3.2).
 pub const JOURNAL_FILE: &str = "factuanti_journal.log";
 
 /// The final recovery outcome handed to the caller (FFI/adapter).
@@ -114,9 +122,16 @@ pub enum FaultPoint {
 
 pub struct PersistenceManager {
     world_dir: PathBuf,
+    /// The SQLite snapshot home (`<world>/factuanti.db`).
+    db_path: PathBuf,
+    /// The legacy snapshot files: the one-time migration source (recovery
+    /// retires them by rename). Not read in the steady state.
     snapshot_path: PathBuf,
     backup_path: PathBuf,
     journal_path: PathBuf,
+    /// The open snapshot database (None until recovery finds it; the first
+    /// snapshot write creates it on a fresh world).
+    db: Option<Connection>,
     read_only: bool,
     quarantine_reason: Option<QuarantineReason>,
     /// The next snapshot ID to allocate (monotonic; the first is 1).
@@ -145,10 +160,12 @@ impl PersistenceManager {
     pub fn new(world_dir: impl Into<PathBuf>) -> Self {
         let world_dir = world_dir.into();
         Self {
+            db_path: snapshot_db::db_path(&world_dir),
             snapshot_path: world_dir.join(SNAPSHOT_FILE),
             backup_path: world_dir.join(BACKUP_FILE),
             journal_path: world_dir.join(JOURNAL_FILE),
             world_dir,
+            db: None,
             read_only: false,
             quarantine_reason: None,
             next_snapshot_id: 0,
@@ -219,10 +236,12 @@ impl PersistenceManager {
         id
     }
 
-    /// Total Factuanti persistence bytes (snapshot + backup + journal),
-    /// excluding native engine saves (§4.1 retention accounting).
+    /// Total Factuanti persistence bytes (snapshot database + journal),
+    /// excluding native engine saves (§4.1 retention accounting). The
+    /// database file holds the current snapshot AND its single backup, so
+    /// the retired legacy files no longer count.
     pub fn retention_bytes(&self) -> u64 {
-        file_len(&self.snapshot_path) + file_len(&self.backup_path) + file_len(&self.journal_path)
+        snapshot_db::db_size(&self.db_path) + file_len(&self.journal_path)
     }
 
     // === Recovery (§5 step 8) =================================================
@@ -237,8 +256,40 @@ impl PersistenceManager {
         world_origin: WorldOrigin,
         probe: super::StoreProbe,
     ) -> Result<RecoveryOutcome, PersistenceError> {
-        let primary = read_optional_file(&self.snapshot_path)?;
-        let backup = read_optional_file(&self.backup_path)?;
+        // Storage convergence (plan 12): the snapshot home is the SQLite
+        // database. The legacy file pair migrates once (records inserted
+        // as-is — the §6.1 ladder owns validity), then the files are retired
+        // by rename. A crash left a schema-only database re-migrates
+        // (idempotent).
+        if !snapshot_db::is_migrated(&self.db_path)?
+            && (self.snapshot_path.exists() || self.backup_path.exists())
+        {
+            if let snapshot_db::MigrationOutcome::Migrated { .. } = snapshot_db::migrate_from_files(
+                &self.db_path,
+                &self.snapshot_path,
+                &self.backup_path,
+            )? {
+                eprintln!(
+                    "Factuanti: persistence: migrated the snapshot files to {} \
+                     (legacy files retired as .retired)",
+                    self.db_path.display()
+                );
+            }
+        }
+        // Recovery reads never CREATE the database: a fresh or quarantined
+        // world leaves no Factuanti file behind until the first snapshot
+        // write (the §6.1 ladder is unchanged: absent images = None).
+        if self.db_path.exists() {
+            self.db = Some(snapshot_db::open(&self.db_path)?);
+        }
+        let primary = match &self.db {
+            Some(conn) => snapshot_db::load_current(conn)?,
+            None => None,
+        };
+        let backup = match &self.db {
+            Some(conn) => snapshot_db::load_backup(conn)?,
+            None => None,
+        };
         let mut journal = read_optional_file(&self.journal_path)?;
 
         // The truncation/resolve loop: Rust-side actions re-run the engine
@@ -463,9 +514,9 @@ impl PersistenceManager {
 
     // === Snapshots (§5 step 2) ===============================================
 
-    /// Write a new snapshot atomically (temp → fsync → validated `.bak`
-    /// rotation → rename → dir fsync) under the 32 MiB cap. Returns the new
-    /// snapshot ID and its record trailer hash (the anchor binding).
+    /// Write a new snapshot transactionally into the database (validated
+    /// current → single-backup slot rotation) under the 32 MiB cap. Returns
+    /// the new snapshot ID and its record trailer hash (the anchor binding).
     pub fn save_snapshot(
         &mut self,
         sections: Vec<SectionData>,
@@ -489,13 +540,29 @@ impl PersistenceManager {
             previous_record_sha256: [0; SHA256_LEN],
         };
         let record = build_snapshot_record(&payload, &ctx)?;
-        // The 32 MiB cap is enforced by the atomic writer before any
-        // replacement; a cap excess stops mutation read-only (§5 step 9).
-        write_snapshot_atomic(&self.snapshot_path, &record)?;
-        self.next_snapshot_id = snapshot_id;
+        // The first snapshot write creates the database (a fresh world leaves
+        // no Factuanti file behind until it first snapshots). The 32 MiB cap
+        // is enforced by the writer before any replacement; a cap excess stops
+        // mutation read-only (§5 step 9).
+        if self.db.is_none() {
+            self.db = Some(snapshot_db::open(&self.db_path)?);
+        }
+        let conn = self.db.as_mut().expect("database opened above");
         let record_sha256 = record[record.len() - SHA256_LEN..]
             .try_into()
             .map_err(|_| PersistenceError::Truncated)?;
+        snapshot_db::write_snapshot(
+            conn,
+            &record,
+            &snapshot_db::SnapshotMeta {
+                snapshot_id,
+                record_sha256,
+                committed_through_batch,
+                next_intent_id,
+                base_snapshot_id: self.next_snapshot_id,
+            },
+        )?;
+        self.next_snapshot_id = snapshot_id;
         self.check_retention()?;
         Ok((snapshot_id, record_sha256))
     }
@@ -845,8 +912,10 @@ mod tests {
         assert_eq!(payload.snapshot_id, 0);
         assert_eq!(payload.committed_through_batch_id, 0);
         assert_eq!(payload.next_intent_id, 0);
-        // Retention accounting starts at the anchor size.
+        // Retention accounting starts at the anchor size: the database is
+        // not created until the first snapshot write.
         assert_eq!(manager.retention_bytes(), bytes.len() as u64);
+        assert!(!snapshot_db::db_path(world.path()).exists());
     }
 
     #[test]
@@ -930,6 +999,7 @@ mod tests {
         // No files were created or modified by the quarantined recovery.
         assert!(!world.path().join(SNAPSHOT_FILE).exists());
         assert!(!world.path().join(JOURNAL_FILE).exists());
+        assert!(!snapshot_db::db_path(world.path()).exists());
     }
 
     #[test]
@@ -973,8 +1043,11 @@ mod tests {
             )
             .unwrap());
 
-        // The snapshot file holds the new snapshot.
-        let snapshot_bytes = fs::read(world.path().join(SNAPSHOT_FILE)).unwrap();
+        // The snapshot database holds the new snapshot (slot 0).
+        let db_conn = snapshot_db::open(&snapshot_db::db_path(world.path())).unwrap();
+        let snapshot_bytes = snapshot_db::load_current(&db_conn)
+            .unwrap()
+            .expect("the checkpointed snapshot is in the database");
         let (header, payload) = parse_snapshot_record(&snapshot_bytes).unwrap();
         assert_eq!(header.batch_id, 1, "committed-through batch");
         assert_eq!(payload.snapshot_id, 1);
@@ -1008,7 +1081,8 @@ mod tests {
         assert!(!manager
             .maybe_checkpoint(Vec::new(), &DurableHashManifest::new(), later)
             .unwrap());
-        assert!(!world.path().join(SNAPSHOT_FILE).exists());
+        // A deferred checkpoint creates no database (no snapshot was written).
+        assert!(!snapshot_db::db_path(world.path()).exists());
     }
 
     #[test]
@@ -1414,25 +1488,71 @@ mod tests {
     }
 
     #[test]
-    fn retention_accounting_covers_all_three_files() {
+    fn retention_accounting_covers_db_and_journal() {
         let world = TempWorld::new("retention");
         let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
         let probe = |c: u32, k: &[u8]| stores.probe(c, k);
         let mut manager = PersistenceManager::new(world.path());
         manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
         let journal_len = fs::metadata(world.path().join(JOURNAL_FILE)).unwrap().len();
+        // The database does not exist yet: the accounting is the journal only.
         assert_eq!(manager.retention_bytes(), journal_len);
-        // A snapshot save adds the snapshot file to the accounting.
+        // A snapshot save creates the database and adds it to the accounting.
         let (id, _) = manager
             .save_snapshot(Vec::new(), &DurableHashManifest::new(), 0, 0)
             .unwrap();
         assert_eq!(id, 1);
-        let snap_len = fs::metadata(world.path().join(SNAPSHOT_FILE))
-            .unwrap()
-            .len();
-        assert_eq!(manager.retention_bytes(), journal_len + snap_len);
+        let db_len = snapshot_db::db_size(&snapshot_db::db_path(world.path()));
+        assert!(db_len > 0);
+        assert_eq!(manager.retention_bytes(), journal_len + db_len);
         // The cap constant matches the §4.1 arithmetic.
         assert_eq!(RETENTION_CAP, 32 * 1024 * 1024 * 2 + 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn legacy_file_world_migrates_on_recover() {
+        // A world written by the previous file-pair home: recovery migrates
+        // the snapshot into the database (records as-is), retires the files
+        // and loads the committed state through the UNCHANGED §6.1 ladder.
+        let world = TempWorld::new("migrate_world");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+
+        // Plant a valid snapshot record as the legacy primary file.
+        let payload = SnapshotPayload {
+            snapshot_id: 1,
+            manifest: DurableHashManifest::new(),
+            sections: Vec::new(),
+        };
+        let ctx = SnapshotContext {
+            committed_through_batch: 0,
+            next_intent_id: 0,
+            base_snapshot_id: 0,
+            previous_record_sha256: [0; SHA256_LEN],
+        };
+        let record = build_snapshot_record(&payload, &ctx).unwrap();
+        fs::write(world.path().join(SNAPSHOT_FILE), &record).unwrap();
+
+        let mut manager = PersistenceManager::new(world.path());
+        let outcome = manager.recover(WorldOrigin::Existing, &probe).unwrap();
+        match outcome.status {
+            RecoveryStatus::Loaded {
+                snapshot, deltas, ..
+            } => {
+                let snap = snapshot.expect("the migrated snapshot is the baseline");
+                assert_eq!(snap.snapshot_id, 1);
+                assert!(deltas.is_empty());
+            }
+            other => panic!("expected Loaded from the migrated snapshot, got {other:?}"),
+        }
+        // The legacy files are retired; the database is the home.
+        assert!(!world.path().join(SNAPSHOT_FILE).exists());
+        assert!(world
+            .path()
+            .join(format!("{SNAPSHOT_FILE}.retired"))
+            .exists());
+        assert!(snapshot_db::db_path(world.path()).exists());
+        assert!(!manager.is_read_only());
     }
 
     #[test]

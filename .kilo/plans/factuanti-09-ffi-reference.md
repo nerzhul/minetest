@@ -298,7 +298,7 @@ function returns (member scratch, not stack).
 | `factory_prepared_apply(handle, store_index, applier, user_data, out_hash)` | Apply one roll-forward store postimage; writes the expected postimage hash for readback |
 | `factory_prepared_verify_store(handle, store_index, provider, user_data, out_match)` | Verify one touched store's live canonical hash against its recorded postimage |
 | `factory_persistence_finish_prepared(handle)` | Truncate the non-durable tail + append the sole committed record + apply the Rust delta |
-| `factory_persistence_save_snapshot(handle, out_id)` | Atomic snapshot write (32 MiB cap, `.bak` rotation) |
+| `factory_persistence_save_snapshot(handle, out_id)` | Transactional snapshot write into `<world>/factuanti.db` (32 MiB cap; validated current → single-backup slot rotation) |
 | `factory_persistence_maybe_checkpoint(handle)` | 60 s / 8 MiB checkpoint: snapshot + compacted journal with a fresh anchor |
 | `factory_persistence_status(handle, out)` | Read-only flag, quarantine reason, retention bytes, high-waters |
 | `factory_batch_prepare_locked(handle, ops, count, provider, user_data, out)` | Drained-batch prepare: dry-run, canonical pre/postimages, prepared record, apply plan; requires the active write transaction (status 7 otherwise) |

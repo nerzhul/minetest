@@ -339,6 +339,7 @@ public:
 	IRollbackManager *getRollbackManager() override { return m_rollback; }
 	EmergeManager *getEmergeManager() { return m_emerge.get(); }
 	ModStorageDatabase *getModStorageDatabase() override { return m_mod_storage_database; }
+	WorldHandle *getWorldStorage() override { return m_world_storage; }
 
 	IWritableItemDefManager* getWritableItemDefManager();
 	NodeDefManager* getWritableNodeDefManager();
@@ -831,6 +832,9 @@ private:
 	s32 nextSoundId();
 
 	ModStorageDatabase *m_mod_storage_database = nullptr;
+	// Unified Rust world storage (plan 13): one `<world>/world.sqlite` shared
+	// by every persistence consumer. Opened at world init, freed in ~Server.
+	WorldHandle *m_world_storage = nullptr;
 	float m_mod_storage_save_timer = 10.0f;
 
 	// CSM restrictions byteflag

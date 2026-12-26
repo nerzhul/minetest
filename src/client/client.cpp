@@ -59,10 +59,10 @@
 #include "network/networkexceptions.h"
 #include "network/networkpacket.h"
 #include "serialization.h"
-
-// Database
-#include "database/database-files.h"
+// Database — client local map cache (m_localdb). Mod storage removed (plan 13);
+// the client map cache is dealt with by the database-* removal phase.
 #include "database/database-sqlite3.h"
+
 
 #include <IAnimatedMesh.h>
 #include <IFileSystem.h>
@@ -163,11 +163,6 @@ Client::Client(
 	// Add local player
 	m_env.setLocalPlayer(new LocalPlayer(this, playername));
 
-	// Make the mod storage database and begin the save for later
-	m_mod_storage_database =
-			new ModStorageDatabaseSQLite3(porting::path_user + DIR_DELIM + "client");
-	m_mod_storage_database->beginSave();
-
 	if (g_settings->getBool("enable_minimap")) {
 		m_minimap = std::make_unique<Minimap>(this);
 	}
@@ -200,33 +195,6 @@ Client::Client(
 	//FIXME: check that *client_builtin* is not overridden
 	// The sscsm_test0 preview mod is loaded from loadSSCSM(),
 	// once itemdefs/nodedefs actually exist to populate core.registered_*.
-}
-
-void Client::migrateModStorage()
-{
-	std::string mod_storage_dir = porting::path_user + DIR_DELIM + "client";
-	std::string old_mod_storage = mod_storage_dir + DIR_DELIM + "mod_storage";
-	if (fs::IsDir(old_mod_storage)) {
-		infostream << "Migrating client mod storage to SQLite3 database" << std::endl;
-		{
-			ModStorageDatabaseFiles files_db(mod_storage_dir);
-			std::vector<std::string> mod_list;
-			files_db.listMods(&mod_list);
-			for (const std::string &modname : mod_list) {
-				infostream << "Migrating client mod storage for mod " << modname << std::endl;
-				StringMap meta;
-				files_db.getModEntries(modname, &meta);
-				for (const auto &pair : meta) {
-					m_mod_storage_database->setModEntry(modname, pair.first, pair.second);
-				}
-			}
-		}
-		if (!fs::Rename(old_mod_storage, old_mod_storage + ".bak")) {
-			// Execution cannot move forward if the migration does not complete.
-			throw BaseException("Could not finish migrating client mod storage");
-		}
-		infostream << "Finished migration of client mod storage" << std::endl;
-	}
 }
 
 void Client::loadMods()
@@ -381,12 +349,6 @@ Client::~Client()
 
 	m_minimap.reset();
 	m_media_downloader.reset();
-
-	// Write the changes and delete
-	if (m_mod_storage_database)
-		m_mod_storage_database->endSave();
-	delete m_mod_storage_database;
-	m_mod_storage_database = nullptr;
 
 	// Free sound ids
 	for (auto &csp : m_sounds_client_to_server)
@@ -772,14 +734,6 @@ void Client::step(float dtime)
 		if (!removed_server_ids.empty()) {
 			sendRemovedSounds(removed_server_ids);
 		}
-	}
-
-	// Write changes to the mod storage
-	m_mod_storage_save_timer -= dtime;
-	if (m_mod_storage_save_timer <= 0.0f) {
-		m_mod_storage_save_timer = g_settings->getFloat("server_map_save_interval");
-		m_mod_storage_database->endSave();
-		m_mod_storage_database->beginSave();
 	}
 
 	// Write server map

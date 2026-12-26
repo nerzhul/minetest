@@ -1478,7 +1478,7 @@ TEST_CASE("Factuanti: FFI — persistence fresh + snapshot round-trip (F08)",
 	uint64_t snapshot_id = 0;
 	CHECK(factory_persistence_save_snapshot(handle, &snapshot_id) == 0);
 	CHECK(snapshot_id == 1);
-	CHECK(std::filesystem::exists(world.path + "/factuanti_sim.dat"));
+	CHECK(std::filesystem::exists(	world.path + "/factuanti.db"));
 
 	factory_destroy(handle);
 
@@ -1522,7 +1522,7 @@ TEST_CASE("Factuanti: FFI — legacy world quarantines read-only (F08)",
 	CHECK(status.read_only == 1);
 
 	// No files were created by the quarantined recovery.
-	CHECK(!std::filesystem::exists(world.path + "/factuanti_sim.dat"));
+	CHECK(!std::filesystem::exists(	world.path + "/factuanti.db"));
 	CHECK(!std::filesystem::exists(world.path +
 			"/factuanti_journal.log"));
 

@@ -1,9 +1,12 @@
 # Factuanti — F08 Persistence Convergence on SQLite (Implementation Plan)
 
-Status: **plan only** — this document changes no code. It specifies the convergence of the two
-Factuanti persistence approaches into a single model: one SQLite-backed Factuanti save
-(Rust-owned snapshot/state) plus the existing Rust append-only journal. Native engine stores
-stay in the engine's own SQLite databases.
+Status: **IMPLEMENTED** (2026-12-26) — `<world>/factuanti.db` (rusqlite against the system
+SQLite3) is the Rust-owned snapshot home; the existing Rust journal stays the WAL; the legacy
+`factuanti_sim.dat`/`.bak` pair migrates once at recovery (records as-is, files retired by
+rename). Decisions D1–D4 took their recommended values. The document below specified the
+convergence of the two Factuanti persistence approaches into a single model: one SQLite-backed
+Factuanti save (Rust-owned snapshot/state) plus the existing Rust append-only journal. Native
+engine stores stay in the engine's own SQLite databases.
 
 Supersedes the physical-save rows of `factuanti-roadmap.md` §6.2/§6.3 (the `factuanti_sim.dat`
 + `.bak` file pair) once approved. The record framing (§4.2), payload (§4.3), journal format,
@@ -219,6 +222,15 @@ Crash safety:
   code is recorded as available but not needed under this recommendation; if a future
   decision moves the journal into SQLite or removes the grouped-save path, that is a separate
   protocol change with its own plan.
+- The engine database layer is **explicitly unchanged and not disconnected**: every backend in
+  `src/database/` (`database-sqlite3.cpp`, `database-postgresql.cpp`, the leveldb/redis/dummy/
+  files backends), `src/database/CMakeLists.txt` and the `find_package(SQLite3 REQUIRED)`
+  wiring stay as they are. `factuanti.db` is an additive, separate database opened by the Rust
+  crate (`rusqlite` → system sqlite3); it does not go through the engine `Database` layer, and
+  the engine's map/player/auth storage keeps using its existing backend. A server configured
+  with a non-SQLite engine backend (e.g. postgresql) keeps its native storage there —
+  `factuanti.db` remains SQLite, the Factuanti save home being fixed by design. Pruning engine
+  database backends would be an upstream-engine decision outside this plan's scope.
 
 ### 5.3 Docs (updated during implementation, not by this document)
 

@@ -1,0 +1,16 @@
+# Link the SAME system SQLite3 the engine links: `find_package(SQLite3
+# REQUIRED)` resolves `/usr/lib/libsqlite3.so` on this workspace, and the
+# Nixpkgs toolchain does not search `/usr/lib` for `-l<name>` (its default
+# library paths are the Nix store), so libsqlite3-sys is pointed at the
+# library directory explicitly. Systems whose toolchain searches the standard
+# directories keep working through the `-lsqlite3` fallback; the variable can
+# be overridden from the environment (force = false).
+[env]
+SQLITE3_LIB_DIR = { value = "/usr/lib", force = false }
+
+# Runtime counterpart of SQLITE3_LIB_DIR: the cargo-built binaries (test
+# harnesses) link the system libsqlite3, and this workspace's dynamic loader
+# does not search /usr/lib by default. The engine binaries carry the same
+# runpath via the CMake build-rpath.
+[build]
+rustflags = ["-Clink-args=-Wl,-rpath,/usr/lib"]

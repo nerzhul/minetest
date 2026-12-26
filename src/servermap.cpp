@@ -25,6 +25,7 @@
 #include "config.h"
 #include "server.h"
 #include "serverenvironment.h"
+#include "factuanti/factory_world_persistence.h"
 #include "database/database.h"
 #include "database/database-dummy.h"
 #include "database/database-sqlite3.h"
@@ -580,9 +581,17 @@ void ServerMap::save(ModifiedState save_level)
 void ServerMap::listAllLoadableBlocks(std::vector<v3s16> &dst)
 {
 	MutexAutoLock dblock(m_db.mutex);
-	m_db.dbase->listAllLoadableBlocks(dst);
-	if (m_db.dbase_ro)
-		m_db.dbase_ro->listAllLoadableBlocks(dst);
+	WorldHandle *storage = m_gamedef->getWorldStorage();
+	if (!storage)
+		return;
+	// Two-pass: first query the count, then fill caller-allocated arrays.
+	size_t count = 0;
+	factory_world_map_list_blocks(storage, nullptr, nullptr, nullptr, 0, &count);
+	std::vector<int16_t> xs(count), ys(count), zs(count);
+	factory_world_map_list_blocks(storage, xs.data(), ys.data(), zs.data(), count, &count);
+	dst.reserve(dst.size() + count);
+	for (size_t i = 0; i < count; i++)
+		dst.emplace_back(xs[i], ys[i], zs[i]);
 }
 
 void ServerMap::listAllLoadedBlocks(std::vector<v3s16> &dst)
@@ -664,21 +673,43 @@ MapDatabase *ServerMap::createDatabase(
 
 void ServerMap::beginSave()
 {
-	MutexAutoLock dblock(m_db.mutex);
-	m_db.dbase->beginSave();
+	// The unified world storage commits per-operation (autocommit); no explicit
+	// transaction batching is exposed over the FFI, so this is a no-op.
 }
 
 void ServerMap::endSave()
 {
-	MutexAutoLock dblock(m_db.mutex);
-	m_db.dbase->endSave();
 }
 
 bool ServerMap::saveBlock(MapBlock *block)
 {
 	// FIXME: serialization happens under mutex
 	MutexAutoLock dblock(m_db.mutex);
-	return saveBlock(block, m_db.dbase, m_map_compression_level);
+	WorldHandle *storage = m_gamedef->getWorldStorage();
+	if (!storage)
+		return false;
+	v3s16 p3d = block->getPos();
+
+	// Format used for writing
+	const u8 version = SER_FMT_VER_HIGHEST_WRITE;
+
+	my_ostringstream oss;
+
+	/*
+		[0] u8 serialization version
+		[1] data
+	*/
+	oss.write((char*) &version, 1);
+	block->serialize(oss, version, true, m_map_compression_level);
+
+	auto sv = oss.view();
+	if (factory_world_map_save_block(storage, p3d.X, p3d.Y, p3d.Z,
+			reinterpret_cast<const uint8_t *>(sv.data()), sv.size()) == 0) {
+		// We just wrote it to the disk so clear modified flag
+		block->resetModified();
+		return true;
+	}
+	return false;
 }
 
 bool ServerMap::saveBlock(MapBlock *block, MapDatabase *db, int compression_level)
@@ -810,7 +841,26 @@ MapBlock* ServerMap::loadBlock(v3s16 blockpos)
 	{
 		ScopeProfiler sp(g_profiler, "ServerMap: load block - sync (sum)");
 		MutexAutoLock dblock(m_db.mutex);
-		m_db.loadBlock(blockpos, data);
+		WorldHandle *storage = m_gamedef->getWorldStorage();
+		if (storage) {
+			// Two-pass: the block size is unknown, so grow to the size the FFI
+			// reports (status -3) when the buffer does not fit.
+			std::vector<uint8_t> buf(256);
+			for (;;) {
+				size_t len = 0;
+				int32_t r = factory_world_map_load_block(storage, blockpos.X,
+						blockpos.Y, blockpos.Z, buf.data(), buf.size(), &len);
+				if (r == 0) {
+					data.assign(reinterpret_cast<const char *>(buf.data()), len);
+					break;
+				}
+				if (r == -3) {
+					buf.resize(len);
+					continue;
+				}
+				break; // absent (-2) or error
+			}
+		}
 	}
 
 	if (!data.empty()) {
@@ -823,7 +873,11 @@ MapBlock* ServerMap::loadBlock(v3s16 blockpos)
 bool ServerMap::deleteBlock(v3s16 blockpos)
 {
 	MutexAutoLock dblock(m_db.mutex);
-	if (!m_db.dbase->deleteBlock(blockpos))
+	WorldHandle *storage = m_gamedef->getWorldStorage();
+	if (!storage)
+		return false;
+	if (factory_world_map_delete_block(storage, blockpos.X, blockpos.Y,
+			blockpos.Z) != 0)
 		return false;
 
 	MapBlock *block = getBlockNoCreateNoEx(blockpos);

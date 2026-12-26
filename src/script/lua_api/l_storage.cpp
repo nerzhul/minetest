@@ -12,7 +12,7 @@ int ModApiStorage::l_get_mod_storage(lua_State *L)
 	std::string mod_name = readParam<std::string>(L, 1);
 
 	if (IGameDef *gamedef = getGameDef(L)) {
-		StorageRef::create(L, mod_name, gamedef->getModStorageDatabase());
+		StorageRef::create(L, mod_name, gamedef->getWorldStorage());
 	} else {
 		assert(false); // this should not happen
 		lua_pushnil(L);
@@ -25,9 +25,9 @@ void ModApiStorage::Initialize(lua_State *L, int top)
 	API_FCT(get_mod_storage);
 }
 
-void StorageRef::create(lua_State *L, const std::string &mod_name, ModStorageDatabase *db)
+void StorageRef::create(lua_State *L, const std::string &mod_name, WorldHandle *storage)
 {
-	StorageRef *o = new StorageRef(mod_name, db);
+	StorageRef *o = new StorageRef(mod_name, storage);
 	*(void **)(lua_newuserdata(L, sizeof(void *))) = o;
 	luaL_getmetatable(L, className);
 	lua_setmetatable(L, -2);

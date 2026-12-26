@@ -7667,7 +7667,7 @@ mod ffi_persistence_tests {
         );
         assert_eq!(status.read_only, 1);
         // No files were created by the quarantined recovery.
-        assert!(!world.path().join("factuanti_sim.dat").exists());
+        assert!(!world.path().join("factuanti.db").exists());
         assert!(!world.path().join("factuanti_journal.log").exists());
 
         unsafe { factory_destroy(handle) };
@@ -7697,7 +7697,7 @@ mod ffi_persistence_tests {
             PERSIST_STATUS_OK
         );
         assert_eq!(snapshot_id, 1);
-        assert!(world.path().join("factuanti_sim.dat").exists());
+        assert!(world.path().join("factuanti.db").exists());
 
         // Restart: the snapshot restores the machine state.
         let handle2 = factory_init();
@@ -7740,7 +7740,7 @@ mod ffi_persistence_tests {
 
         // The manager's 60 s deadline has not elapsed: no checkpoint.
         assert_eq!(unsafe { factory_persistence_maybe_checkpoint(handle) }, 0);
-        assert!(!world.path().join("factuanti_sim.dat").exists());
+        assert!(!world.path().join("factuanti.db").exists());
 
         // Drive the deadline: rewind the manager's last-checkpoint origin by
         // constructing the situation directly (the FFI exposes no clock).
@@ -7756,7 +7756,7 @@ mod ffi_persistence_tests {
             1,
             "the deadline checkpoint runs"
         );
-        assert!(world.path().join("factuanti_sim.dat").exists());
+        assert!(world.path().join("factuanti.db").exists());
         // The journal is compacted to its anchor.
         let journal = std::fs::read(world.path().join("factuanti_journal.log")).unwrap();
         let scan = super::super::sim::persistence::journal_file::scan_journal(&journal);

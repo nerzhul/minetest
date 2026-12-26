@@ -74,11 +74,14 @@ path beside it.
   prevalidated against the buffer), `sha256`/`sha256_domain` over the pinned `sha2` 0.10 crate, and
   the §4.2 common record framing (`RecordHeader` + `encode_record`/`decode_record`: 128-byte header
   + payload + 32-byte trailer with payload/record hash validation). Step 2
-  (`persistence/platform_fs.rs`, `persistence/snapshot.rs`) — the platform-fs helper (atomic rename
-  + Unix directory fsync) and `write_snapshot_atomic`: temp file → fsync → rotate a *validated*
-  primary to the single `.bak` (never a corrupt one over a valid backup) → rename over the primary
-  → fsync the parent directory, under the §4.1 32 MiB cap, returning typed I/O errors and leaving
-  the previous good state intact on failure. `persistence/manifest.rs` — the §4.5
+  (`persistence/platform_fs.rs`, `persistence/snapshot_db.rs`) — the platform-fs helper (atomic
+  rename + Unix directory fsync) and the SQLite snapshot home (`<world>/factuanti.db`, rusqlite
+  against the system SQLite3): `write_snapshot` replaces the current record in ONE transaction —
+  validate the current → demote it to the single backup slot (never a corrupt one over a valid
+  backup) → insert the new record → mirror the high-waters — under the §4.1 32 MiB cap, with
+  `synchronous=FULL` + `journal_mode=DELETE`; the one-time `migrate_from_files` moves the legacy
+  `factuanti_sim.dat`/`.bak` pair in as-is (the §6.1 ladder owns validity) and retires the files
+  by rename. `persistence/manifest.rs` — the §4.5
   `DurableHashManifest`: canonically sorted `(store_class, key)` entries, bounded decode with
   entry-count prevalidation, and the domain-separated `manifest_hash`. `persistence/journal.rs` —
   the §4.2 journal anchor (the type-2 record payload binding a journal chain to its exact snapshot
@@ -97,7 +100,7 @@ path beside it.
   counters — the sole statistics home, empty until F17) and the durable `next_intent_id`
   (section 7). The bounded codec gained `i16` for `BlockPos`.
   The codec tests cover the SHA-256 vectors, codec bounds, record framing/tamper rejection, the
-  snapshot swap and the manifest/anchor/store/payload/commit/section round-trips.
+   snapshot slot rotation and the manifest/anchor/store/payload/commit/section round-trips.
 
   **Landed 2026-12-24 (WP1) — the lifecycle consuming these codecs:**
   `persistence/journal_file.rs` (append-only journal writer: 16 MiB cap, chained fsynced appends,
@@ -109,9 +112,10 @@ path beside it.
   `persistence/recovery.rs` (the §6.1 decision engine — `plan_recovery` is a pure function over
   file images + a live-store probe; every table row tested in `recovery/tests.rs`),
   `persistence/migrate.rs` (typed migration chain + synthetic v1→v2 vectors) and
-  `persistence/manager.rs` (`PersistenceManager`: recovery execution, snapshot save, batch
-  prepare/commit, 60 s / 8 MiB checkpoint with compaction, 80 MiB retention accounting, read-only
-  mode). `FactorySim` gained `capture_persistence_sections`/`restore_persistence_sections` and the
+  `persistence/manager.rs` (`PersistenceManager`: recovery execution with the one-time file →
+  `factuanti.db` migration, snapshot save through the database, batch prepare/commit, 60 s /
+  8 MiB checkpoint with compaction, 80 MiB retention accounting (database + journal sizes),
+  read-only mode). `FactorySim` gained `capture_persistence_sections`/`restore_persistence_sections` and the
   durable `next_intent_id`. The guarded FFI surface (`ffi.rs`: `factory_persistence_*`,
   `factory_batch_prepare/commit_locked`, `factory_batch_verify_preimages_locked`,
   `factory_write_transaction_begin/end`, `factory_prepared_apply/verify_store`,

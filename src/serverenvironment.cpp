@@ -6,6 +6,8 @@
 #include <stack>
 #include <utility>
 #include <iterator>
+#include <sstream>
+#include <vector>
 #include "serverenvironment.h"
 #include "common/c_types.h"
 #include "irr_aabb3d.h"
@@ -22,6 +24,7 @@
 #include "scripting_server.h"
 #include "server.h"
 #include "servermap.h"
+#include "factuanti/factory_world_persistence.h"
 #include "util/numeric.h"
 #include "util/basic_macros.h"
 #include "util/pointedthing.h"
@@ -372,9 +375,147 @@ void ServerEnvironment::removePlayer(RemotePlayer *player)
 	assert(false);
 }
 
+// Persist a player into the unified world storage, mirroring
+// PlayerDatabaseSQLite3::savePlayer. Serialized inventory items and metadata
+// strings live in stable vectors whose pointers feed the flat FFI structs; all
+// outlive the factory_world_player_save call.
+static void savePlayerToStorage(WorldHandle *storage, RemotePlayer *player)
+{
+	PlayerSAO *sao = player->getPlayerSAO();
+	if (!sao)
+		return;
+
+	const auto &lists = player->inventory.getLists();
+
+	size_t total_items = 0;
+	for (const InventoryList *list : lists)
+		total_items += list->getSize();
+	std::vector<std::string> item_blobs;
+	item_blobs.reserve(total_items);
+	for (const InventoryList *list : lists)
+		for (u32 j = 0; j < list->getSize(); j++) {
+			std::ostringstream oss;
+			list->getItem(j).serialize(oss);
+			item_blobs.push_back(oss.str());
+		}
+
+	std::vector<FactoryWorldInventory> inv_out(lists.size());
+	std::vector<std::vector<int32_t>> inv_slots(lists.size());
+	std::vector<std::vector<const uint8_t *>> inv_datas(lists.size());
+	std::vector<std::vector<size_t>> inv_lens(lists.size());
+	size_t blob = 0;
+	for (size_t i = 0; i < lists.size(); i++) {
+		const InventoryList *list = lists[i];
+		u32 size = list->getSize();
+		inv_slots[i].resize(size);
+		inv_datas[i].resize(size);
+		inv_lens[i].resize(size);
+		for (u32 j = 0; j < size; j++) {
+			inv_slots[i][j] = static_cast<int32_t>(j);
+			inv_datas[i][j] = reinterpret_cast<const uint8_t *>(item_blobs[blob].data());
+			inv_lens[i][j] = item_blobs[blob].size();
+			blob++;
+		}
+		inv_out[i] = FactoryWorldInventory{
+			static_cast<int32_t>(i),
+			static_cast<int32_t>(list->getWidth()),
+			list->getName().c_str(),
+			static_cast<int32_t>(size),
+			size,
+			inv_slots[i].data(),
+			inv_datas[i].data(),
+			inv_lens[i].data(),
+		};
+	}
+
+	const StringMap &attrs = sao->getMeta().getStrings();
+	std::vector<std::string> meta_keys_str, meta_vals_str;
+	meta_keys_str.reserve(attrs.size());
+	meta_vals_str.reserve(attrs.size());
+	for (const auto &attr : attrs) {
+		meta_keys_str.push_back(attr.first);
+		meta_vals_str.push_back(attr.second);
+	}
+	std::vector<const char *> meta_keys, meta_vals;
+	meta_keys.reserve(meta_keys_str.size());
+	meta_vals.reserve(meta_vals_str.size());
+	for (size_t i = 0; i < meta_keys_str.size(); i++) {
+		meta_keys.push_back(meta_keys_str[i].c_str());
+		meta_vals.push_back(meta_vals_str[i].c_str());
+	}
+
+	const v3f &pos = sao->getBasePosition();
+	FactoryWorldPlayer p{};
+	p.name = player->getName().c_str();
+	p.pitch = sao->getLookPitch();
+	p.yaw = sao->getRotation().Y;
+	p.x = pos.X;
+	p.y = pos.Y;
+	p.z = pos.Z;
+	p.hp = sao->getHP();
+	p.breath = sao->getBreath();
+	p.inventory_count = static_cast<uint32_t>(lists.size());
+	p.inventories = inv_out.data();
+	p.meta_count = static_cast<uint32_t>(meta_keys.size());
+	p.meta_keys = meta_keys.data();
+	p.meta_values = meta_vals.data();
+
+	int32_t r = factory_world_player_save(storage, &p);
+	if (r == 0) {
+		player->onSuccessfulSave();
+	} else {
+		errorstream << "ServerEnvironment: failed to save player \"" << player->getName()
+				<< "\" (status " << r << ")" << std::endl;
+	}
+}
+
+// Load a player from the unified world storage into RemotePlayer/PlayerSAO,
+// mirroring PlayerDatabaseSQLite3::loadPlayer. Returns false when absent (the
+// caller creates a new player) or on error.
+static bool loadPlayerFromStorage(WorldHandle *storage, RemotePlayer *player, PlayerSAO *sao)
+{
+	FactoryWorldLoadedPlayer loaded{};
+	int32_t r = factory_world_player_load(storage, player->getName().c_str(), &loaded);
+	if (r != 0) {
+		if (r != -2)
+			errorstream << "ServerEnvironment: failed to load player \""
+					<< player->getName() << "\" (status " << r << ")" << std::endl;
+		return false;
+	}
+
+	sao->setLookPitch(static_cast<float>(loaded.pitch));
+	sao->setPlayerYaw(static_cast<float>(loaded.yaw));
+	sao->setBasePosition(v3f(static_cast<f32>(loaded.x), static_cast<f32>(loaded.y),
+			static_cast<f32>(loaded.z)));
+	sao->setHPRaw(static_cast<u16>(std::min<int64_t>(loaded.hp, int64_t{65535})));
+	sao->setBreath(static_cast<u16>(std::min<int64_t>(loaded.breath, int64_t{65535})), false);
+
+	for (uint32_t i = 0; i < loaded.inventory_count; i++) {
+		const FactoryWorldLoadedInventory &linv = loaded.inventories[i];
+		InventoryList *invList = player->inventory.addList(linv.name, linv.size);
+		invList->setWidth(linv.width);
+		for (uint32_t j = 0; j < linv.item_count; j++) {
+			std::string itemStr(reinterpret_cast<const char *>(linv.item_data[j]),
+					linv.item_lens[j]);
+			if (!itemStr.empty()) {
+				ItemStack stack;
+				stack.deSerialize(itemStr);
+				invList->changeItem(static_cast<u32>(linv.item_slots[j]), stack);
+			}
+		}
+	}
+
+	for (uint32_t i = 0; i < loaded.meta_count; i++)
+		sao->getMeta().setString(loaded.meta_keys[i], loaded.meta_values[i]);
+	sao->getMeta().setModified(false);
+
+	factory_world_player_load_free(&loaded);
+	return true;
+}
+
 bool ServerEnvironment::removePlayerFromDatabase(const std::string &name)
 {
-	return m_player_database->removePlayer(name);
+	return factory_world_player_remove(m_server->getWorldStorage(), name.c_str()) == 0;
 }
 
 void ServerEnvironment::saveLoadedPlayers(bool force)
@@ -382,33 +523,21 @@ void ServerEnvironment::saveLoadedPlayers(bool force)
 	for (RemotePlayer *player : m_players) {
 		if (force || player->checkModified() || (player->getPlayerSAO() &&
 				player->getPlayerSAO()->getMeta().isModified())) {
-			try {
-				m_player_database->savePlayer(player);
-			} catch (DatabaseException &e) {
-				errorstream << "Failed to save player " << player->getName() << " exception: "
-					<< e.what() << std::endl;
-				throw;
-			}
+			savePlayerToStorage(m_server->getWorldStorage(), player);
 		}
 	}
 }
 
 void ServerEnvironment::savePlayer(RemotePlayer *player)
 {
-	try {
-		m_player_database->savePlayer(player);
-	} catch (DatabaseException &e) {
-		errorstream << "Failed to save player " << player->getName() << " exception: "
-			<< e.what() << std::endl;
-		throw;
-	}
+	savePlayerToStorage(m_server->getWorldStorage(), player);
 }
 
 std::unique_ptr<PlayerSAO> ServerEnvironment::loadPlayer(RemotePlayer *player, session_t peer_id)
 {
 	auto playersao = std::make_unique<PlayerSAO>(this, player, peer_id, m_server->isSingleplayer());
 	// Create player if it doesn't exist
-	if (!m_player_database->loadPlayer(player, playersao.get())) {
+	if (!loadPlayerFromStorage(m_server->getWorldStorage(), player, playersao.get())) {
 		playersao->setNewPlayer();
 
 		// Set player position

@@ -17,6 +17,7 @@ class ModStorageDatabase;
 struct SubgameSpec;
 struct ModSpec;
 struct ModIPCStore;
+struct WorldHandle;
 
 /*
 	An interface for fetching game-global definitions like tool and
@@ -55,6 +56,11 @@ public:
 	virtual std::string getWorldPath() const { return ""; }
 	virtual std::string getModDataPath() const { return ""; }
 	virtual ModStorageDatabase *getModStorageDatabase() = 0;
+	/// The unified Rust world storage handle (plan 13), shared by every
+	/// persistence consumer (map / players / auth / mod storage all live in
+	/// one `<world>/world.sqlite`). Null when this game-def does not own a
+	/// world (client / dummy); the Server overrides this with the open handle.
+	virtual WorldHandle *getWorldStorage() { return nullptr; }
 
 	virtual bool joinModChannel(const std::string &channel) = 0;
 	virtual bool leaveModChannel(const std::string &channel) = 0;

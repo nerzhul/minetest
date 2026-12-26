@@ -11,6 +11,7 @@
 #include "metadata.h"
 
 class ModStorageDatabase;
+struct WorldHandle;
 struct ModSpec;
 
 #define MODNAME_ALLOWED_CHARS "abcdefghijklmnopqrstuvwxyz0123456789_"
@@ -100,7 +101,7 @@ class ModStorage : public IMetadata
 {
 public:
 	ModStorage() = delete;
-	ModStorage(const std::string &mod_name, ModStorageDatabase *database);
+	ModStorage(const std::string &mod_name, WorldHandle *storage);
 	~ModStorage() = default;
 
 	const std::string &getModName() const { return m_mod_name; }
@@ -121,5 +122,5 @@ protected:
 
 private:
 	std::string m_mod_name;
-	ModStorageDatabase *m_database;
+	WorldHandle *m_storage;
 };

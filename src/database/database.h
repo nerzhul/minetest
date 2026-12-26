@@ -10,6 +10,7 @@
 #include "irr_v3d.h"
 #include "irrlichttypes.h"
 #include "util/string.h"
+#include "auth_entry.h"
 
 class Database
 {
@@ -51,15 +52,6 @@ public:
 	virtual bool loadPlayer(RemotePlayer *player, PlayerSAO *sao) = 0;
 	virtual bool removePlayer(const std::string &name) = 0;
 	virtual void listPlayers(std::vector<std::string> &res) = 0;
-};
-
-struct AuthEntry
-{
-	u64 id;
-	std::string name;
-	std::string password;
-	std::vector<std::string> privileges;
-	s64 last_login;
 };
 
 class AuthDatabase

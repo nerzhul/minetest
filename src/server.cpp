@@ -10,6 +10,7 @@
 #include "factuanti/machine_inventory.h"
 #include "factuanti/node_registration.h"
 #include "factuanti/ore_registration.h"
+#include "factuanti/factory_world_persistence.h"
 #endif
 
 #include "activeobject.h"
@@ -470,6 +471,7 @@ Server::~Server()
 	delete m_game_settings;
 	delete m_banmanager;
 	delete m_mod_storage_database;
+	factory_world_destroy(m_world_storage);
 	delete m_rollback;
 	delete m_itemdef;
 	delete m_nodedef;
@@ -522,6 +524,15 @@ void Server::init()
 	// Create ban manager
 	std::string ban_path = m_path_world + DIR_DELIM "ipban.txt";
 	m_banmanager = new BanManager(ban_path);
+
+	// Open the unified Rust world storage (world.sqlite) shared by every
+	// persistence consumer (plan 13). The legacy per-service databases are
+	// being phased out on this layer; compatibility is intentionally not
+	// preserved.
+	m_world_storage = factory_world_open(m_path_world.c_str(),
+			g_settings->getU16("sqlite_synchronous"));
+	if (!m_world_storage)
+		throw ServerError("Failed to open the unified world storage (world.sqlite)");
 
 	// Create mod storage database and begin a save for later
 	m_mod_storage_database = openModStorageDatabase(m_path_world);

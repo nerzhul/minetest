@@ -37,7 +37,7 @@ mod platform_fs;
 pub mod recovery;
 pub mod rust_delta;
 pub mod sections;
-pub mod snapshot;
+pub mod snapshot_db;
 pub mod snapshot_file;
 pub mod snapshot_payload;
 

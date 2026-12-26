@@ -7,6 +7,7 @@
 #include <algorithm>
 #include "content/mods.h"
 #include "database/database.h"
+#include "factuanti/factory_world_persistence.h"
 #include "filesys.h"
 #include "log.h"
 #include "porting.h" // strcasecmp
@@ -225,44 +226,80 @@ std::vector<ModSpec> flattenMods(const ModSpecList &mods, bool discard_modpacks)
 	return result;
 }
 
-ModStorage::ModStorage(const std::string &mod_name, ModStorageDatabase *database):
-	m_mod_name(mod_name), m_database(database)
+ModStorage::ModStorage(const std::string &mod_name, WorldHandle *storage):
+	m_mod_name(mod_name), m_storage(storage)
 {
 }
 
 void ModStorage::clear()
 {
-	m_database->removeModEntries(m_mod_name);
+	factory_world_modstorage_remove_mod(m_storage, m_mod_name.c_str());
 }
 
 bool ModStorage::contains(const std::string &name) const
 {
-	return m_database->hasModEntry(m_mod_name, name);
+	return factory_world_modstorage_has(m_storage, m_mod_name.c_str(),
+			reinterpret_cast<const uint8_t *>(name.data()), name.size()) == 0;
 }
 
 bool ModStorage::setString(const std::string &name, std::string_view var)
 {
 	if (var.empty())
-		return m_database->removeModEntry(m_mod_name, name);
-	else
-		return m_database->setModEntry(m_mod_name, name, var);
+		return factory_world_modstorage_remove(m_storage, m_mod_name.c_str(),
+				reinterpret_cast<const uint8_t *>(name.data()), name.size()) == 0;
+	return factory_world_modstorage_set(m_storage, m_mod_name.c_str(),
+			reinterpret_cast<const uint8_t *>(name.data()), name.size(),
+			reinterpret_cast<const uint8_t *>(var.data()), var.size()) == 0;
 }
 
 const StringMap &ModStorage::getStrings(StringMap *place) const
 {
 	place->clear();
-	m_database->getModEntries(m_mod_name, place);
+	FactoryWorldModEntryList list = {0, nullptr};
+	if (factory_world_modstorage_get_entries(m_storage, m_mod_name.c_str(), &list) == 0) {
+		for (uint32_t i = 0; i < list.count; i++) {
+			const FactoryWorldModEntry &e = list.entries[i];
+			std::string k(reinterpret_cast<const char *>(e.key.data), e.key.len);
+			std::string v(reinterpret_cast<const char *>(e.value.data), e.value.len);
+			(*place)[std::move(k)] = std::move(v);
+		}
+		factory_world_modstorage_free_entries(&list);
+	}
 	return *place;
 }
 
 const std::vector<std::string> &ModStorage::getKeys(std::vector<std::string> *place) const
 {
 	place->clear();
-	m_database->getModKeys(m_mod_name, place);
+	FactoryWorldBlobList list = {0, nullptr};
+	if (factory_world_modstorage_get_keys(m_storage, m_mod_name.c_str(), &list) == 0) {
+		for (uint32_t i = 0; i < list.count; i++) {
+			const FactoryWorldBlob &b = list.items[i];
+			place->emplace_back(reinterpret_cast<const char *>(b.data), b.len);
+		}
+		factory_world_modstorage_free_keys(&list);
+	}
 	return *place;
 }
 
 const std::string *ModStorage::getStringRaw(const std::string &name, std::string *place) const
 {
-	return m_database->getModEntry(m_mod_name, name, place) ? place : nullptr;
+	// Two-pass: the value size is unknown, so start small and grow to the size
+	// the FFI reports (status -3) when the buffer does not fit.
+	std::vector<uint8_t> buf(256);
+	for (;;) {
+		size_t len = 0;
+		int32_t r = factory_world_modstorage_get(m_storage, m_mod_name.c_str(),
+				reinterpret_cast<const uint8_t *>(name.data()), name.size(),
+				buf.data(), buf.size(), &len);
+		if (r == 0) {
+			place->assign(reinterpret_cast<const char *>(buf.data()), len);
+			return place;
+		}
+		if (r == -3) { // SIZE: *out_len holds the required capacity
+			buf.resize(len);
+			continue;
+		}
+		return nullptr; // absent or error
+	}
 }

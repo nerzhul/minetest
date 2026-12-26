@@ -6,7 +6,7 @@
 
 #include "lua_api/l_base.h"
 
-class AuthDatabase;
+struct WorldHandle;
 struct AuthEntry;
 
 class ModApiAuth : public ModApiBase
@@ -31,7 +31,7 @@ private:
 	static int l_auth_reload(lua_State *L);
 
 	// helper for auth* methods
-	static AuthDatabase *getAuthDb(lua_State *L);
+	static WorldHandle *getWorldStorage(lua_State *L);
 	static void pushAuthEntry(lua_State *L, const AuthEntry &authEntry);
 
 public:

@@ -6,13 +6,15 @@
 #include "lua_api/l_internal.h"
 #include "common/c_converter.h"
 #include "serverenvironment.h"
+#include "server.h"
+#include "factuanti/factory_world_persistence.h"
 #include "database/database.h"
 
-// common start: ensure auth db
-AuthDatabase *ModApiAuth::getAuthDb(lua_State *L)
+// common start: the unified world storage handle (auth lives in world.sqlite)
+WorldHandle *ModApiAuth::getWorldStorage(lua_State *L)
 {
 	GET_ENV_PTR_NO_MAP_LOCK;
-	return env->getAuthDatabase();
+	return env->getServer()->getWorldStorage();
 }
 
 void ModApiAuth::pushAuthEntry(lua_State *L, const AuthEntry &authEntry)
@@ -47,14 +49,21 @@ void ModApiAuth::pushAuthEntry(lua_State *L, const AuthEntry &authEntry)
 int ModApiAuth::l_auth_read(lua_State *L)
 {
 	NO_MAP_LOCK_REQUIRED;
-	AuthDatabase *auth_db = getAuthDb(L);
-	if (!auth_db)
+	WorldHandle *storage = getWorldStorage(L);
+	if (!storage)
 		return 0;
-	AuthEntry authEntry;
 	const char *name = luaL_checkstring(L, 1);
-	bool success = auth_db->getAuth(std::string(name), authEntry);
-	if (!success)
-		return 0;
+	FactoryWorldAuthEntry out{};
+	if (factory_world_auth_get(storage, name, &out) != 0)
+		return 0; // absent or error
+	AuthEntry authEntry;
+	authEntry.id = out.id;
+	authEntry.name = out.name ? out.name : "";
+	authEntry.password = out.password ? out.password : "";
+	authEntry.last_login = out.last_login;
+	for (uint32_t i = 0; i < out.priv_count; i++)
+		authEntry.privileges.emplace_back(out.privs[i] ? out.privs[i] : "");
+	factory_world_auth_free(&out);
 
 	pushAuthEntry(L, authEntry);
 	return 1;
@@ -64,8 +73,8 @@ int ModApiAuth::l_auth_read(lua_State *L)
 int ModApiAuth::l_auth_save(lua_State *L)
 {
 	NO_MAP_LOCK_REQUIRED;
-	AuthDatabase *auth_db = getAuthDb(L);
-	if (!auth_db)
+	WorldHandle *storage = getWorldStorage(L);
+	if (!storage)
 		return 0;
 	luaL_checktype(L, 1, LUA_TTABLE);
 	int table = 1;
@@ -93,7 +102,13 @@ int ModApiAuth::l_auth_save(lua_State *L)
 		return 1;
 	}
 
-	lua_pushboolean(L, auth_db->saveAuth(authEntry));
+	std::vector<const char *> priv_ptrs;
+	priv_ptrs.reserve(authEntry.privileges.size());
+	for (const std::string &p : authEntry.privileges)
+		priv_ptrs.push_back(p.c_str());
+	FactoryWorldAuthInput input{authEntry.name.c_str(), authEntry.password.c_str(),
+			authEntry.last_login, static_cast<uint32_t>(priv_ptrs.size()), priv_ptrs.data()};
+	lua_pushboolean(L, factory_world_auth_save(storage, authEntry.id, &input) == 0);
 	return 1;
 }
 
@@ -101,8 +116,8 @@ int ModApiAuth::l_auth_save(lua_State *L)
 int ModApiAuth::l_auth_create(lua_State *L)
 {
 	NO_MAP_LOCK_REQUIRED;
-	AuthDatabase *auth_db = getAuthDb(L);
-	if (!auth_db)
+	WorldHandle *storage = getWorldStorage(L);
+	if (!storage)
 		return 0;
 	luaL_checktype(L, 1, LUA_TTABLE);
 	int table = 1;
@@ -128,7 +143,15 @@ int ModApiAuth::l_auth_create(lua_State *L)
 	if (!success)
 		return 0;
 
-	if (auth_db->createAuth(authEntry)) {
+	std::vector<const char *> priv_ptrs;
+	priv_ptrs.reserve(authEntry.privileges.size());
+	for (const std::string &p : authEntry.privileges)
+		priv_ptrs.push_back(p.c_str());
+	FactoryWorldAuthInput input{authEntry.name.c_str(), authEntry.password.c_str(),
+			authEntry.last_login, static_cast<uint32_t>(priv_ptrs.size()), priv_ptrs.data()};
+	uint64_t new_id = 0;
+	if (factory_world_auth_create(storage, &input, &new_id) == 0) {
+		authEntry.id = new_id;
 		pushAuthEntry(L, authEntry);
 		return 1;
 	}
@@ -140,11 +163,11 @@ int ModApiAuth::l_auth_create(lua_State *L)
 int ModApiAuth::l_auth_delete(lua_State *L)
 {
 	NO_MAP_LOCK_REQUIRED;
-	AuthDatabase *auth_db = getAuthDb(L);
-	if (!auth_db)
+	WorldHandle *storage = getWorldStorage(L);
+	if (!storage)
 		return 0;
 	std::string name(luaL_checkstring(L, 1));
-	lua_pushboolean(L, auth_db->deleteAuth(name));
+	lua_pushboolean(L, factory_world_auth_delete(storage, name.c_str()) == 0);
 	return 1;
 }
 
@@ -152,18 +175,19 @@ int ModApiAuth::l_auth_delete(lua_State *L)
 int ModApiAuth::l_auth_list_names(lua_State *L)
 {
 	NO_MAP_LOCK_REQUIRED;
-	AuthDatabase *auth_db = getAuthDb(L);
-	if (!auth_db)
+	WorldHandle *storage = getWorldStorage(L);
+	if (!storage)
 		return 0;
-	std::vector<std::string> names;
-	auth_db->listNames(names);
-	lua_createtable(L, names.size(), 0);
+	FactoryWorldStringList list{0, nullptr};
+	if (factory_world_auth_list_names(storage, &list) != 0)
+		return 0;
+	lua_createtable(L, list.count, 0);
 	int table = lua_gettop(L);
-	int i = 1;
-	for (const std::string &name : names) {
-		lua_pushstring(L, name.c_str());
-		lua_rawseti(L, table, i++);
+	for (uint32_t i = 0; i < list.count; i++) {
+		lua_pushstring(L, list.items[i]);
+		lua_rawseti(L, table, i + 1);
 	}
+	factory_world_string_list_free(&list);
 	return 1;
 }
 
@@ -171,9 +195,9 @@ int ModApiAuth::l_auth_list_names(lua_State *L)
 int ModApiAuth::l_auth_reload(lua_State *L)
 {
 	NO_MAP_LOCK_REQUIRED;
-	AuthDatabase *auth_db = getAuthDb(L);
-	if (auth_db)
-		auth_db->reload();
+	WorldHandle *storage = getWorldStorage(L);
+	if (storage)
+		factory_world_auth_reload(storage);
 	return 0;
 }
 

@@ -12,6 +12,12 @@ crossbeam = "0.8"
 # F08 persistence: reviewed SHA-256 for snapshot/journal checksums, hash chains
 # and durable-hash manifests (guide 11b §F08 step 1). Pinned via Cargo.lock.
 sha2 = "0.10"
+# Persistence convergence (plan 12): the snapshot home moves from the
+# factuanti_sim.dat/.bak file pair to the <world>/factuanti.db SQLite
+# database. Links the SAME system SQLite3 the engine already requires
+# (find_package(SQLite3 REQUIRED)) — never `bundled`, which would put a
+# second sqlite3 implementation into the process link. Pinned via Cargo.lock.
+rusqlite = "0.44.0"
 
 [profile.release]
 # F04 step 1: release uses unwinding so every `extern "C"` boundary can
