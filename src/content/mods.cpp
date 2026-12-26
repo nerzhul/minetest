@@ -6,7 +6,6 @@
 #include <fstream>
 #include <algorithm>
 #include "content/mods.h"
-#include "database/database.h"
 #include "factuanti/factory_world_persistence.h"
 #include "filesys.h"
 #include "log.h"
@@ -14,6 +13,7 @@
 #include "settings.h"
 #include "script/common/c_internal.h"
 #include "exceptions.h"
+#include "util/string.h"
 
 bool ModSpecCompare::operator()(const ModSpec &a, const ModSpec &b) const
 {

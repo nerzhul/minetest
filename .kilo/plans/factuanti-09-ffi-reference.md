@@ -350,6 +350,81 @@ Store key conventions (adapter-level): map block store key = 12 bytes (3 × i32 
 coords); per-node nodemeta entries inside a block store use
 `pos(12 bytes LE i32×3) || 0x00 || field-or-list name`.
 
+## Engine world persistence — `factory_world_*` (plans 13/14, landed)
+
+C ABI over the unified Rust `WorldStorage` engine (`<world>/world.sqlite`, one connection,
+eight tables). Source of truth: `factory_rust/src/world_storage/ffi.rs` and the C++ mirror
+`src/factuanti/factory_world_persistence.h`. The per-database API (map / players / auth /
+mod-storage) masks the single-database unification. Status codes: 0 = ok, 1 = invalid,
+2 = I/O error, -2 = absent (not an error), -3 = buffer too small (`*out_len` set to the
+required size; retry with a larger buffer). The `WorldHandle` is opaque.
+
+Memory contract: simple getters write into CALLER buffers; variable-length returns
+(`FactoryWorldAuthEntry`, `FactoryWorldLoadedPlayer`, `FactoryWorldStringList`,
+`FactoryWorldBlobList`, `FactoryWorldModEntryList`) are RUST-allocated and MUST be released
+with the matching `factory_world_*_free` — never `delete`/`free`.
+
+### Lifecycle
+
+| Function | Purpose |
+|---|---|
+| `factory_world_open(savedir, synchronous)` | Open `<savedir>/world.sqlite` (null on failure); the combined schema (`CREATE TABLE IF NOT EXISTS` × 8) is applied idempotently on EVERY open, so a pre-created/partially seeded file is completed. `synchronous` mirrors the `sqlite_synchronous` setting |
+| `factory_world_destroy(handle)` | Close + free a handle (null-safe) |
+
+### Map (voxel blocks)
+
+| Function | Purpose |
+|---|---|
+| `factory_world_map_save_block(handle, x, y, z, data, len)` | Write the serialized block bytes (`blocks` table, REPLACE) |
+| `factory_world_map_load_block(handle, x, y, z, out, out_cap, out_len)` | Load into the caller buffer; -2 absent, -3 size (two-pass grow) |
+| `factory_world_map_delete_block(handle, x, y, z)` | Delete; 0 removed, -2 absent |
+| `factory_world_map_list_blocks(handle, xs, ys, zs, count_cap, out_count)` | Two-pass listing into caller-allocated parallel arrays (pass 1 with null arrays reads the total) |
+
+### Mod storage (`entries`)
+
+| Function | Purpose |
+|---|---|
+| `factory_world_modstorage_set(handle, modname, key, key_len, value, value_len)` | Write one byte-safe (key, value) BLOB pair |
+| `factory_world_modstorage_get(handle, modname, key, key_len, out, out_cap, out_len)` | Read one value; -2 absent, -3 size |
+| `factory_world_modstorage_has(handle, modname, key, key_len)` | 0 = exists, -2 = no |
+| `factory_world_modstorage_remove(handle, modname, key, key_len)` | Remove one key; 0 removed, -2 absent |
+| `factory_world_modstorage_remove_mod(handle, modname)` | Remove every key of a mod |
+| `factory_world_modstorage_get_entries(handle, modname, out)` | All (key, value) pairs — Rust-owned `FactoryWorldModEntryList` |
+| `factory_world_modstorage_free_entries(list)` | Free the entry list |
+| `factory_world_modstorage_get_keys(handle, modname, out)` | All keys — Rust-owned `FactoryWorldBlobList` |
+| `factory_world_modstorage_free_keys(list)` | Free the blob list |
+| `factory_world_modstorage_list_mods(handle, out)` | Every mod name — Rust-owned `FactoryWorldStringList` |
+
+### Auth (`auth`, `user_privileges`)
+
+| Function | Purpose |
+|---|---|
+| `factory_world_auth_get(handle, name, out)` | Read one account + privileges into the caller's `FactoryWorldAuthEntry` (Rust-owned strings; -2 unknown) |
+| `factory_world_auth_free(entry)` | Free the Rust-allocated strings/privileges (the struct memory is caller-owned) |
+| `factory_world_auth_create(handle, input, out_id)` | Create an account from the caller-provided flat `FactoryWorldAuthInput`; the autoincrement id goes to `*out_id` |
+| `factory_world_auth_save(handle, id, input)` | Update an account by id + rewrite its privileges |
+| `factory_world_auth_delete(handle, name)` | Delete an account (privileges cascade); 0 removed, -2 absent |
+| `factory_world_auth_list_names(handle, out)` | Account names, descending — Rust-owned `FactoryWorldStringList` |
+| `factory_world_auth_reload(handle)` | No-op (interface parity; SQLite needs no reload) |
+
+### Players (`player`, `player_metadata`, `player_inventories`, `player_inventory_items`)
+
+| Function | Purpose |
+|---|---|
+| `factory_world_player_save(handle, player)` | Upsert from the caller-provided flat `FactoryWorldPlayer` (inventories + metadata replaced wholesale, one transaction) |
+| `factory_world_player_remove(handle, name)` | Remove a player; 0 removed, -2 absent |
+| `factory_world_player_list(handle, out)` | Player names — Rust-owned `FactoryWorldStringList` |
+| `factory_world_player_load(handle, name, out)` | Load into the caller's `FactoryWorldLoadedPlayer` (all contents Rust-allocated; -2 absent) |
+| `factory_world_player_load_free(player)` | Free a loaded player |
+
+### PODs (`#[repr(C)]`, layout-locked)
+
+Caller-provided: `FactoryWorldAuthInput` (name/password/last_login/priv_count/privs),
+`FactoryWorldInventory` + `FactoryWorldPlayer` (flat player state; item bytes parallel
+`item_slots`/`item_lens`). Rust-owned: `FactoryWorldBlob`, `FactoryWorldBlobList`,
+`FactoryWorldModEntry`, `FactoryWorldModEntryList`, `FactoryWorldStringList`,
+`FactoryWorldAuthEntry`, `FactoryWorldLoadedInventory`, `FactoryWorldLoadedPlayer`.
+
 ## Approved future work — not current API
 
 Do not implement the older per-machine save or direct rocket-submit placeholders from previous

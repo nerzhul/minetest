@@ -72,11 +72,13 @@ echo "driver : $driver"
 echo "gameid : $gameid"
 echo "world  : $worldpath"
 
-# Seed the test player's auth entry BEFORE the server starts (the auth
-# database is opened — and its entries cached — at startup). Fresh worlds use
-# the sqlite3 auth backend; the driver seeds <world>/auth.sqlite with the
-# engine's exact schema, leaving world.mt untouched so the F08 FreshStart
-# path (no world.mt = proven-new-world) stays intact.
+# Seed the test player's auth entry BEFORE the server starts (the unified
+# world storage is opened at startup). Since plan 14 the engine persists
+# everything in ONE Rust-owned database: the driver seeds <world>/world.sqlite
+# (the auth / user_privileges tables, matching the Rust schema factory), and
+# the server completes any missing tables idempotently on open. world.mt stays
+# untouched so the F08 FreshStart path (no world.mt = proven-new-world) stays
+# intact.
 if ! "$driver" --seed-auth "$worldpath" "$driver_name" "$driver_password" \
 		"$driver_privs"; then
 	echo "auth seed failed"

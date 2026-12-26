@@ -18,10 +18,8 @@
 #include "util/numeric.h"
 #include "util/metricsbackend.h"
 
-class AuthDatabase;
 class ActiveObject;
 class MetricsBackend;
-class PlayerDatabase;
 class PlayerSAO;
 class RemotePlayer;
 class Server;
@@ -140,7 +138,7 @@ public:
 	std::unique_ptr<PlayerSAO> loadPlayer(RemotePlayer *player, session_t peer_id);
 	void addPlayer(RemotePlayer *player);
 	void removePlayer(RemotePlayer *player);
-	bool removePlayerFromDatabase(const std::string &name);
+	bool removePlayerFromStorage(const std::string &name);
 
 	/*
 		Save and load time of day and game timer
@@ -286,15 +284,6 @@ public:
 	const std::vector<RemotePlayer *> getPlayers() const { return m_players; }
 	u32 getPlayerCount() const { return m_players.size(); }
 
-	static std::vector<std::string> getPlayerDatabaseBackends();
-	static bool migratePlayersDatabase(const GameParams &game_params,
-			const Settings &cmd_args);
-
-	AuthDatabase *getAuthDatabase() { return m_auth_database; }
-	static std::vector<std::string> getAuthDatabaseBackends();
-	static bool migrateAuthDatabase(const GameParams &game_params,
-			const Settings &cmd_args);
-
 private:
 	// F09 Tier-1 e2e harness (guide 11a F09): the test fixture removes the
 	// registered test players through the environment's own cleanup path
@@ -305,11 +294,6 @@ private:
 	 * called if env_meta.txt doesn't exist (e.g. new world)
 	 */
 	void loadDefaultMeta();
-
-	static PlayerDatabase *openPlayerDatabase(const std::string &name,
-			const std::string &savedir, const Settings &conf);
-	static AuthDatabase *openAuthDatabase(const std::string &name,
-			const std::string &savedir, const Settings &conf);
 
 	void activateBlock(MapBlock *block);
 
@@ -430,9 +414,6 @@ private:
 
 	// peer_ids in here should be unique, except that there may be many 0s
 	std::vector<RemotePlayer*> m_players;
-
-	PlayerDatabase *m_player_database = nullptr;
-	AuthDatabase *m_auth_database = nullptr;
 
 	// Particles
 	IntervalLimiter m_particle_management_interval;

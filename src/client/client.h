@@ -36,7 +36,6 @@ class IWritableItemDefManager;
 class IWritableShaderSource;
 class IWritableTextureSource;
 class LuaError;
-class MapDatabase;
 class MeshUpdateManager;
 class Minimap;
 class ModChannelMgr;
@@ -386,11 +385,8 @@ public:
 	inline float getAnimationDelta() const { return m_animation_dtime; }
 
 	ModVFS *getModVFS() { return m_mod_vfs.get(); }
-	ModStorageDatabase *getModStorageDatabase() override { return nullptr; }
 
 	ItemVisualsManager *getItemVisualsManager() { return m_item_visuals_manager; }
-
-	// Migrates away old files-based mod storage if necessary
 
 	// The following set of functions is used by ClientMediaDownloader
 	// Insert a media file appropriately into the appropriate manager
@@ -477,8 +473,6 @@ private:
 	// Virtual methods from con::PeerHandler
 	void peerAdded(con::IPeer *peer) override;
 	void deletingPeer(con::IPeer *peer, bool timeout) override;
-
-	void initLocalMapSaving(const Address &address, const std::string &hostname);
 
 	void ReceiveAll();
 
@@ -609,11 +603,6 @@ private:
 
 	// own state
 	LocalClientState m_state;
-
-	// Used for saving server map to disk client-side
-	std::unique_ptr<MapDatabase> m_localdb;
-	IntervalLimiter m_localdb_save_interval;
-	u16 m_cache_save_interval;
 
 	// Client modding
 	ClientScripting *m_script = nullptr;

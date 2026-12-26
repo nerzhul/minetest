@@ -8,7 +8,7 @@
 #include "serverenvironment.h"
 #include "server.h"
 #include "factuanti/factory_world_persistence.h"
-#include "database/database.h"
+#include "auth_entry.h"
 
 // common start: the unified world storage handle (auth lives in world.sqlite)
 WorldHandle *ModApiAuth::getWorldStorage(lua_State *L)

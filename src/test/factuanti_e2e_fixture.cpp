@@ -8,7 +8,6 @@
 
 #include "content/subgames.h"
 #include "craftdef.h"
-#include "database/database.h"
 #include "emerge.h"
 #include "filesys.h"
 #include "itemdef.h"
@@ -28,6 +27,7 @@
 #include "factuanti/craft_registration.h"
 #include "factuanti/factory_bridge.h"
 #include "factuanti/factory_persistence.h"
+#include "factuanti/factory_world_persistence.h"
 #include "factuanti/node_registration.h"
 
 #include "constants.h"
@@ -91,6 +91,17 @@ FactuantiE2ETestServer::~FactuantiE2ETestServer()
 
 void FactuantiE2ETestServer::setup()
 {
+	// --- Unified world storage: production opens it in Server::init()
+	// (factory_world_open), which the fixture replicates step-by-step below
+	// instead of calling. Open it here — before the ServerMap/environment —
+	// so every persistence consumer (block saves, player save/load, auth,
+	// mod storage) sees a live handle through Server::getWorldStorage(). ---
+	m_server->m_world_storage = factory_world_open(m_world_path.c_str(),
+			g_settings->getU16("sqlite_synchronous"));
+	if (!m_server->m_world_storage)
+		throw std::runtime_error(
+				"Factuanti e2e fixture: failed to open the unified world storage");
+
 	// --- Scripting: the engine's ServerEnvironment::init() (and ~Server)
 	// require a live m_script, so the fixture creates the real
 	// ServerScripting and loads the engine builtin — the SAME steps
@@ -275,17 +286,24 @@ PlayerSAO *FactuantiE2ETestServer::addTestPlayer(const std::string &name,
 	if (!m_server || !m_env)
 		return nullptr;
 
-	// The player's effective privileges come from the auth DB through the
+	// The player's effective privileges come from the auth storage through the
 	// builtin auth handler (Server::getPlayerEffectivePrivs). Seed the auth
 	// entry FIRST so emergePlayer's finalize() picks the privileges up; an
 	// empty `privileges` leaves the player WITHOUT any auth entry (no privs).
 	if (!privileges.empty()) {
-		AuthEntry entry;
-		entry.name = name;
-		entry.password = "";
-		entry.privileges = privileges;
-		entry.last_login = -1;
-		if (!m_env->getAuthDatabase()->createAuth(entry))
+		std::vector<const char*> priv_ptrs;
+		priv_ptrs.reserve(privileges.size());
+		for (const auto &priv : privileges)
+			priv_ptrs.push_back(priv.c_str());
+		FactoryWorldAuthInput input;
+		input.name = name.c_str();
+		input.password = "";
+		input.last_login = -1;
+		input.priv_count = static_cast<uint32_t>(priv_ptrs.size());
+		input.privs = priv_ptrs.data();
+		uint64_t auth_id = 0;
+		if (factory_world_auth_create(m_server->getWorldStorage(),
+				&input, &auth_id) != 0)
 			return nullptr;
 	}
 

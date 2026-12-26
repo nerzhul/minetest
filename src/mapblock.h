@@ -602,6 +602,13 @@ inline void getNodeBlockPosWithOffset(v3s16 p, v3s16 &block, v3s16 &offset)
 }
 
 /*
+	Block position <-> integer packing (block hashing). Relocated here from the
+	retired MapDatabase (plan 14); the encoding is legacy-compatible.
+*/
+s64 getBlockAsInteger(const v3s16 &pos);
+v3s16 getIntegerAsBlock(s64 i);
+
+/*
 	Get a quick string to describe what a block actually contains
 */
 std::string analyze_block(MapBlock *block);

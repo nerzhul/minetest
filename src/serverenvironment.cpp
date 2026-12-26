@@ -30,15 +30,6 @@
 #include "util/pointedthing.h"
 #include "filesys.h"
 #include "gameparams.h"
-#include "database/database-dummy.h"
-#include "database/database-files.h"
-#include "database/database-sqlite3.h"
-#if USE_POSTGRESQL
-#include "database/database-postgresql.h"
-#endif
-#if USE_LEVELDB
-#include "database/database-leveldb.h"
-#endif
 #include "server/luaentity_sao.h"
 #include "server/player_sao.h"
 
@@ -205,73 +196,22 @@ ServerEnvironment::ServerEnvironment(std::unique_ptr<ServerMap> map,
 
 void ServerEnvironment::init()
 {
-	// Determine which database backend to use
+	// Read world.mt to validate the world's blocksize against the compiled
+	// MAP_BLOCKSIZE. Persistence backend selection is gone: map blocks,
+	// players, auth and mod storage all live in the unified Rust world
+	// storage (`<world>/world.sqlite`, opened by Server).
 	const std::string world_path = m_server->getWorldPath();
 	const std::string conf_path = world_path + DIR_DELIM "world.mt";
 	Settings conf;
 
-	std::string player_backend_name = "sqlite3";
-	std::string auth_backend_name = "sqlite3";
-
-	bool succeeded = conf.readConfigFile(conf_path.c_str());
-
-	// If we open world.mt read the backend configurations.
-	if (succeeded) {
+	if (conf.readConfigFile(conf_path.c_str())) {
 		// Check that the world's blocksize matches the compiled MAP_BLOCKSIZE
 		u16 blocksize = 16;
 		conf.getU16NoEx("blocksize", blocksize);
 		if (blocksize != MAP_BLOCKSIZE) {
 			throw BaseException("The map's blocksize is not supported.");
 		}
-
-		// Read those values before setting defaults
-		bool player_backend_exists = conf.exists("player_backend");
-		bool auth_backend_exists = conf.exists("auth_backend");
-
-		// player backend is not set, assume it's legacy file backend.
-		if (!player_backend_exists) {
-			// fall back to files
-			conf.set("player_backend", "files");
-			player_backend_name = "files";
-
-			if (!conf.updateConfigFile(conf_path.c_str())) {
-				errorstream << "ServerEnvironment::ServerEnvironment(): "
-						<< "Failed to update world.mt!" << std::endl;
-			}
-		} else {
-			conf.getNoEx("player_backend", player_backend_name);
-		}
-
-		// auth backend is not set, assume it's legacy file backend.
-		if (!auth_backend_exists) {
-			conf.set("auth_backend", "files");
-			auth_backend_name = "files";
-
-			if (!conf.updateConfigFile(conf_path.c_str())) {
-				errorstream << "ServerEnvironment::ServerEnvironment(): "
-						<< "Failed to update world.mt!" << std::endl;
-			}
-		} else {
-			conf.getNoEx("auth_backend", auth_backend_name);
-		}
 	}
-
-	if (player_backend_name == "files") {
-		warningstream << "/!\\ You are using old player file backend. "
-				<< "This backend is deprecated and will be removed in a future release /!\\"
-				<< std::endl << "Switching to SQLite3 or PostgreSQL is advised, "
-				<< "please read https://docs.luanti.org/for-server-hosts/database-backends." << std::endl;
-	}
-
-	if (auth_backend_name == "files") {
-		warningstream << "/!\\ You are using old auth file backend. "
-				<< "This backend is deprecated and will be removed in a future release /!\\"
-				<< std::endl << "Switching to SQLite3 is advised, "
-				<< "please read https://docs.luanti.org/for-server-hosts/database-backends." << std::endl;
-	}
-
-	m_player_database = openPlayerDatabase(player_backend_name, world_path, conf);
-	m_auth_database = openAuthDatabase(auth_backend_name, world_path, conf);
 
 	if (m_map && m_script->has_on_mapblocks_changed()) {
 		m_map->addEventReceiver(&m_on_mapblocks_changed_receiver);
@@ -310,11 +250,6 @@ ServerEnvironment::~ServerEnvironment()
 	for (RemotePlayer *m_player : m_players)
 		delete m_player;
 	m_players.clear();
-
-	delete m_player_database;
-	m_player_database = nullptr;
-	delete m_auth_database;
-	m_auth_database = nullptr;
 }
 
 Map & ServerEnvironment::getMap()
@@ -375,10 +310,9 @@ void ServerEnvironment::removePlayer(RemotePlayer *player)
 	assert(false);
 }
 
-// Persist a player into the unified world storage, mirroring
-// PlayerDatabaseSQLite3::savePlayer. Serialized inventory items and metadata
-// strings live in stable vectors whose pointers feed the flat FFI structs; all
-// outlive the factory_world_player_save call.
+// Persist a player into the unified world storage. Serialized inventory items
+// and metadata strings live in stable vectors whose pointers feed the flat FFI
+// structs; all outlive the factory_world_player_save call.
 static void savePlayerToStorage(WorldHandle *storage, RemotePlayer *player)
 {
 	PlayerSAO *sao = player->getPlayerSAO();
@@ -469,9 +403,8 @@ static void savePlayerToStorage(WorldHandle *storage, RemotePlayer *player)
 	}
 }
 
-// Load a player from the unified world storage into RemotePlayer/PlayerSAO,
-// mirroring PlayerDatabaseSQLite3::loadPlayer. Returns false when absent (the
-// caller creates a new player) or on error.
+// Load a player from the unified world storage into RemotePlayer/PlayerSAO.
+// Returns false when absent (the caller creates a new player) or on error.
 static bool loadPlayerFromStorage(WorldHandle *storage, RemotePlayer *player, PlayerSAO *sao)
 {
 	FactoryWorldLoadedPlayer loaded{};
@@ -513,7 +446,7 @@ static bool loadPlayerFromStorage(WorldHandle *storage, RemotePlayer *player, Pl
 	return true;
 }
 
-bool ServerEnvironment::removePlayerFromDatabase(const std::string &name)
+bool ServerEnvironment::removePlayerFromStorage(const std::string &name)
 {
 	return factory_world_player_remove(m_server->getWorldStorage(), name.c_str()) == 0;
 }
@@ -813,7 +746,7 @@ u8 ServerEnvironment::findSunlight(v3s16 pos) const
 	stack.push({pos, 0});
 
 	std::unordered_map<s64, s8> dists;
-	dists[MapDatabase::getBlockAsInteger(pos)] = 0;
+	dists[getBlockAsInteger(pos)] = 0;
 
 	while (!stack.empty()) {
 		struct stack_entry e = stack.top();
@@ -824,7 +757,7 @@ u8 ServerEnvironment::findSunlight(v3s16 pos) const
 
 		for (const v3s16& off : dirs) {
 			v3s16 neighborPos = currentPos + off;
-			s64 neighborHash = MapDatabase::getBlockAsInteger(neighborPos);
+			s64 neighborHash = getBlockAsInteger(neighborPos);
 
 			// Do not walk neighborPos multiple times unless the distance to the start
 			// position is shorter
@@ -1994,254 +1927,4 @@ void ServerEnvironment::processActiveObjectRemove(ServerActiveObject *obj)
 	obj->removingFromEnvironment();
 	// Deregister in scripting api
 	m_script->removeObjectReference(obj);
-}
-
-std::vector<std::string> ServerEnvironment::getPlayerDatabaseBackends()
-{
-	std::vector<std::string> ret;
-	ret.emplace_back("sqlite3");
-	ret.emplace_back("dummy");
-#if USE_POSTGRESQL
-	ret.emplace_back("postgresql");
-#endif
-#if USE_LEVELDB
-	ret.emplace_back("leveldb");
-#endif
-	ret.emplace_back("files");
-	return ret;
-}
-
-PlayerDatabase *ServerEnvironment::openPlayerDatabase(const std::string &name,
-		const std::string &savedir, const Settings &conf)
-{
-
-	if (name == "sqlite3")
-		return new PlayerDatabaseSQLite3(savedir);
-
-	if (name == "dummy")
-		return new Database_Dummy();
-
-#if USE_POSTGRESQL
-	if (name == "postgresql") {
-		std::string connect_string;
-		conf.getNoEx("pgsql_player_connection", connect_string);
-		return new PlayerDatabasePostgreSQL(connect_string);
-	}
-#endif
-
-#if USE_LEVELDB
-	if (name == "leveldb")
-		return new PlayerDatabaseLevelDB(savedir);
-#endif
-
-	if (name == "files")
-		return new PlayerDatabaseFiles(savedir + DIR_DELIM + "players");
-
-	throw BaseException(std::string("Database backend ") + name + " not supported.");
-}
-
-bool ServerEnvironment::migratePlayersDatabase(const GameParams &game_params,
-		const Settings &cmd_args)
-{
-	std::string migrate_to = cmd_args.get("migrate-players");
-	Settings world_mt;
-	std::string world_mt_path = game_params.world_path + DIR_DELIM + "world.mt";
-	if (!world_mt.readConfigFile(world_mt_path.c_str())) {
-		errorstream << "Cannot read world.mt!" << std::endl;
-		return false;
-	}
-
-	if (!world_mt.exists("player_backend")) {
-		errorstream << "Please specify your current backend in world.mt:"
-			<< std::endl
-			<< "	player_backend = {files|sqlite3|leveldb|postgresql}"
-			<< std::endl;
-		return false;
-	}
-
-	std::string backend = world_mt.get("player_backend");
-	if (backend == migrate_to) {
-		errorstream << "Cannot migrate: new backend is same"
-			<< " as the old one" << std::endl;
-		return false;
-	}
-
-	const std::string players_backup_path = game_params.world_path + DIR_DELIM
-		+ "players.bak";
-
-	if (backend == "files") {
-		// Create backup directory
-		fs::CreateDir(players_backup_path);
-	}
-
-	try {
-		PlayerDatabase *srcdb = ServerEnvironment::openPlayerDatabase(backend,
-			game_params.world_path, world_mt);
-		PlayerDatabase *dstdb = ServerEnvironment::openPlayerDatabase(migrate_to,
-			game_params.world_path, world_mt);
-
-		std::vector<std::string> player_list;
-		srcdb->listPlayers(player_list);
-		for (auto it = player_list.begin();
-			it != player_list.end(); ++it) {
-			actionstream << "Migrating player " << it->c_str() << std::endl;
-			RemotePlayer player(it->c_str(), NULL);
-			PlayerSAO playerSAO(NULL, &player, 15000, false);
-
-			srcdb->loadPlayer(&player, &playerSAO);
-
-			playerSAO.finalize(&player, std::set<std::string>());
-			player.setPlayerSAO(&playerSAO);
-
-			dstdb->savePlayer(&player);
-
-			// For files source, move player files to backup dir
-			if (backend == "files") {
-				fs::Rename(
-					game_params.world_path + DIR_DELIM + "players" + DIR_DELIM + (*it),
-					players_backup_path + DIR_DELIM + (*it));
-			}
-		}
-
-		actionstream << "Successfully migrated " << player_list.size() << " players"
-			<< std::endl;
-		world_mt.set("player_backend", migrate_to);
-		if (!world_mt.updateConfigFile(world_mt_path.c_str()))
-			errorstream << "Failed to update world.mt!" << std::endl;
-		else
-			actionstream << "world.mt updated" << std::endl;
-
-		// When migration is finished from file backend, remove players directory if empty
-		if (backend == "files") {
-			fs::DeleteSingleFileOrEmptyDirectory(game_params.world_path + DIR_DELIM
-				+ "players");
-		}
-
-		delete srcdb;
-		delete dstdb;
-
-	} catch (BaseException &e) {
-		errorstream << "An error occurred during migration: " << e.what() << std::endl;
-		return false;
-	}
-	return true;
-}
-
-std::vector<std::string> ServerEnvironment::getAuthDatabaseBackends()
-{
-	std::vector<std::string> ret;
-	ret.emplace_back("sqlite3");
-	ret.emplace_back("dummy");
-#if USE_POSTGRESQL
-	ret.emplace_back("postgresql");
-#endif
-	ret.emplace_back("files");
-#if USE_LEVELDB
-	ret.emplace_back("leveldb");
-#endif
-	return ret;
-}
-
-AuthDatabase *ServerEnvironment::openAuthDatabase(
-		const std::string &name, const std::string &savedir, const Settings &conf)
-{
-	if (name == "sqlite3")
-		return new AuthDatabaseSQLite3(savedir);
-
-#if USE_POSTGRESQL
-	if (name == "postgresql") {
-		std::string connect_string;
-		conf.getNoEx("pgsql_auth_connection", connect_string);
-		return new AuthDatabasePostgreSQL(connect_string);
-	}
-#endif
-
-	if (name == "files")
-		return new AuthDatabaseFiles(savedir);
-
-	if (name == "dummy")
-		return new AuthDatabaseDummy();
-
-#if USE_LEVELDB
-	if (name == "leveldb")
-		return new AuthDatabaseLevelDB(savedir);
-#endif
-
-	throw BaseException(std::string("Database backend ") + name + " not supported.");
-}
-
-bool ServerEnvironment::migrateAuthDatabase(
-		const GameParams &game_params, const Settings &cmd_args)
-{
-	std::string migrate_to = cmd_args.get("migrate-auth");
-	Settings world_mt;
-	std::string world_mt_path = game_params.world_path + DIR_DELIM + "world.mt";
-	if (!world_mt.readConfigFile(world_mt_path.c_str())) {
-		errorstream << "Cannot read world.mt!" << std::endl;
-		return false;
-	}
-
-	std::string backend = "files";
-	if (world_mt.exists("auth_backend"))
-		backend = world_mt.get("auth_backend");
-	else
-		warningstream << "No auth_backend found in world.mt, "
-				"assuming \"files\"." << std::endl;
-
-	if (backend == migrate_to) {
-		errorstream << "Cannot migrate: new backend is same"
-				<< " as the old one" << std::endl;
-		return false;
-	}
-
-	try {
-		const std::unique_ptr<AuthDatabase> srcdb(ServerEnvironment::openAuthDatabase(
-				backend, game_params.world_path, world_mt));
-		const std::unique_ptr<AuthDatabase> dstdb(ServerEnvironment::openAuthDatabase(
-				migrate_to, game_params.world_path, world_mt));
-
-		std::vector<std::string> names_list;
-		srcdb->listNames(names_list);
-		for (const std::string &name : names_list) {
-			actionstream << "Migrating auth entry for " << name << std::endl;
-			bool success;
-			AuthEntry authEntry;
-			success = srcdb->getAuth(name, authEntry);
-			success = success && dstdb->createAuth(authEntry);
-			if (!success)
-				errorstream << "Failed to migrate " << name << std::endl;
-		}
-
-		actionstream << "Successfully migrated " << names_list.size()
-				<< " auth entries" << std::endl;
-		world_mt.set("auth_backend", migrate_to);
-		if (!world_mt.updateConfigFile(world_mt_path.c_str()))
-			errorstream << "Failed to update world.mt!" << std::endl;
-		else
-			actionstream << "world.mt updated" << std::endl;
-
-		if (backend == "files") {
-			// special-case files migration:
-			// move auth.txt to auth.txt.bak if possible
-			std::string auth_txt_path =
-					game_params.world_path + DIR_DELIM + "auth.txt";
-			std::string auth_bak_path = auth_txt_path + ".bak";
-			if (!fs::PathExists(auth_bak_path))
-				if (fs::Rename(auth_txt_path, auth_bak_path))
-					actionstream << "Renamed auth.txt to auth.txt.bak"
-							<< std::endl;
-				else
-					errorstream << "Could not rename auth.txt to "
-							"auth.txt.bak" << std::endl;
-			else
-				warningstream << "auth.txt.bak already exists, auth.txt "
-						"not renamed" << std::endl;
-		}
-
-	} catch (BaseException &e) {
-		errorstream << "An error occurred during migration: " << e.what()
-			    << std::endl;
-		return false;
-	}
-	return true;
 }

@@ -59,10 +59,6 @@
 #include "network/networkexceptions.h"
 #include "network/networkpacket.h"
 #include "serialization.h"
-// Database — client local map cache (m_localdb). Mod storage removed (plan 13);
-// the client map cache is dealt with by the database-* removal phase.
-#include "database/database-sqlite3.h"
-
 
 #include <IAnimatedMesh.h>
 #include <IFileSystem.h>
@@ -167,7 +163,6 @@ Client::Client(
 		m_minimap = std::make_unique<Minimap>(this);
 	}
 
-	m_cache_save_interval = g_settings->getU16("server_map_save_interval");
 	m_mesh_grid = { g_settings->getU16("client_mesh_chunk") };
 
 	m_sscsm_controller = SSCSMController::create();
@@ -307,12 +302,6 @@ void Client::Stop()
 		m_script->on_shutdown();
 	//request all client managed threads to stop
 	m_mesh_update_manager->stop();
-	// Save local server map
-	if (m_localdb) {
-		infostream << "Local map saving ended." << std::endl;
-		m_localdb->endSave();
-		m_localdb.reset();
-	}
 
 	if (m_mods_loaded)
 		delete m_script;
@@ -377,8 +366,6 @@ void Client::connect(const Address &address, const std::string &address_name)
 	infostream << std::endl;
 
 	m_con->Connect(address);
-
-	initLocalMapSaving(address, m_address_name);
 }
 
 void Client::step(float dtime)
@@ -735,13 +722,6 @@ void Client::step(float dtime)
 			sendRemovedSounds(removed_server_ids);
 		}
 	}
-
-	// Write server map
-	if (m_localdb && m_localdb_save_interval.step(dtime,
-			m_cache_save_interval)) {
-		m_localdb->endSave();
-		m_localdb->beginSave();
-	}
 }
 
 bool Client::updateStaticLighting(const StaticLighting &future)
@@ -905,37 +885,6 @@ void Client::requestMedia(const std::vector<std::string> &file_requests)
 	infostream << "Client: Sending media request list to server ("
 			<< file_requests.size() << " files, packet size "
 			<< pkt.getSize() << ")" << std::endl;
-}
-
-void Client::initLocalMapSaving(const Address &address, const std::string &hostname)
-{
-	if (!g_settings->getBool("enable_local_map_saving") || m_internal_server) {
-		return;
-	}
-	if (m_localdb) {
-		infostream << "Local map saving already initialized" << std::endl;
-		return;
-	}
-
-	std::string world_path;
-#define set_world_path(hostname) \
-	world_path = porting::path_user \
-		+ DIR_DELIM + "worlds" \
-		+ DIR_DELIM + "server_" \
-		+ hostname + "_" + std::to_string(address.getPort());
-
-	set_world_path(hostname);
-	if (!fs::IsDir(world_path)) {
-		std::string hostname_escaped = hostname;
-		str_replace(hostname_escaped, ':', '_');
-		set_world_path(hostname_escaped);
-	}
-#undef set_world_path
-	fs::CreateAllDirs(world_path);
-
-	m_localdb = std::make_unique<MapDatabaseSQLite3>(world_path);
-	m_localdb->beginSave();
-	actionstream << "Local map saving started, map will be saved at '" << world_path << "'" << std::endl;
 }
 
 void Client::ReceiveAll()

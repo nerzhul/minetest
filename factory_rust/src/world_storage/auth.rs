@@ -1,10 +1,9 @@
-// Auth storage (credentials + privileges) -- `impl WorldStorage` auth methods
-// + the legacy `auth.sqlite` migration. The unified database reuses the C++
-// auth schema verbatim (`auth`, `user_privileges`; privileges cascade on
-// delete).
+// Auth storage (credentials + privileges) -- `impl WorldStorage` auth methods.
+// The unified database reuses the C++ auth schema verbatim (`auth`,
+// `user_privileges`; privileges cascade on delete).
 
 use super::WorldStorage;
-use rusqlite::{params, Connection};
+use rusqlite::params;
 
 /// One credential record (mirrors the C++ `AuthEntry`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,45 +116,6 @@ impl WorldStorage {
         }
         Ok(())
     }
-}
-
-/// Migrate a legacy `auth.sqlite` (`auth`, `user_privileges`) into the unified
-/// database, preserving account ids. Non-destructive.
-pub fn migrate_auth(src: &Connection, conn: &mut Connection) -> Result<(), rusqlite::Error> {
-    let tx = conn.transaction()?;
-    {
-        let mut stmt = src.prepare("SELECT id, name, password, last_login FROM auth")?;
-        let rows = stmt.query_map(params![], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, name, password, last_login) = row?;
-            tx.execute(
-                "INSERT OR IGNORE INTO auth (id, name, password, last_login) VALUES (?1, ?2, ?3, ?4)",
-                params![id, name, password, last_login],
-            )?;
-        }
-    }
-    {
-        let mut stmt = src.prepare("SELECT id, privilege FROM user_privileges")?;
-        let rows = stmt.query_map(params![], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, privilege) = row?;
-            tx.execute(
-                "INSERT OR IGNORE INTO user_privileges (id, privilege) VALUES (?1, ?2)",
-                params![id, privilege],
-            )?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
 }
 
 #[cfg(test)]

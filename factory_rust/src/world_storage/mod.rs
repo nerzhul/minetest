@@ -5,19 +5,18 @@
 // connection. The FFI surface keeps a per-database API (map / players / auth /
 // mod-storage) and masks this unification, so the C++ consumers are unchanged.
 //
-// Parity note: the C++ backends (`src/database/`) use four separate files
-// (map.sqlite, players.sqlite, auth.sqlite, mod_storage.sqlite) with
-// engine-specific schemas. This engine reproduces their schemas/SQL semantics
-// but stores everything in one database. Existing four-file worlds are
-// migrated forward on first open (non-destructively: the legacy files are read,
-// then left intact until the increment-3 sign-off retires them).
+// Parity note: the retired C++ backends (`src/database/`, plan 14) used four
+// separate files (map.sqlite, players.sqlite, auth.sqlite, mod_storage.sqlite)
+// with engine-specific schemas. This engine reproduces their schemas/SQL
+// semantics but stores everything in one database. No backward compatibility
+// with legacy four-file worlds is provided: a world without `world.sqlite`
+// starts fresh (the old files, if any, are simply ignored).
 //
-// The unified database always uses the NEW `blocks` format (x/y/z/data); a
-// legacy `blocks(pos, data)` table is converted during migration.
+// The unified database always uses the NEW `blocks` format (x/y/z/data).
 //
-// NOTE (increment phasing): rusqlite is linked against the SYSTEM sqlite3 for
-// now (the C++ backends still link it); the `bundled` switch lands with
-// increment 3, once `database-sqlite3.cpp` is deleted.
+// NOTE: rusqlite is linked against the SYSTEM sqlite3 (`src/server/rollback.cpp`
+// and the e2e driver still link it); the `bundled` switch only lands if/when
+// rollback is ported off raw sqlite3.
 
 pub mod auth;
 pub mod ffi;
@@ -35,12 +34,6 @@ pub const DB_FILE: &str = "world.sqlite";
 /// The sqlite3 synchronous pragma value the C++ backend reads from the
 /// `sqlite_synchronous` setting (0=OFF, 1=NORMAL, 2=FULL, 3=EXTRA).
 pub const DEFAULT_SYNCHRONOUS: u32 = 2;
-
-/// The legacy four-file database names (migration sources), in migration order.
-const LEGACY_MAP: &str = "map";
-const LEGACY_PLAYERS: &str = "players";
-const LEGACY_AUTH: &str = "auth";
-const LEGACY_MODSTORAGE: &str = "mod_storage";
 
 /// The combined schema: every engine table in the one database. Table names
 /// are distinct across the four storages, so they coexist without collision.
@@ -65,7 +58,7 @@ CREATE TABLE IF NOT EXISTS `player_inventories` (\
     `inv_name` TEXT NOT NULL DEFAULT '', `inv_size` INT NOT NULL,\
     PRIMARY KEY(player, inv_id),\
     FOREIGN KEY (`player`) REFERENCES player (`name`) ON DELETE CASCADE );\
-CREATE TABLE `player_inventory_items` (\
+CREATE TABLE IF NOT EXISTS `player_inventory_items` (\
     `player` TEXT NOT NULL, `inv_id` INT NOT NULL, `slot_id` INT NOT NULL,\
     `item` TEXT NOT NULL DEFAULT '',\
     PRIMARY KEY(player, inv_id, slot_id),\
@@ -90,8 +83,12 @@ pub struct WorldStorage {
 
 impl WorldStorage {
     /// Open (creating on a fresh world) the unified `<world>/world.sqlite`,
-    /// apply the durability pragmas, create the combined schema, and migrate
-    /// any legacy four-file world forward (non-destructively).
+    /// apply the durability pragmas, and create the combined schema
+    /// (idempotently -- every statement is `CREATE TABLE IF NOT EXISTS`).
+    ///
+    /// The schema is ALWAYS applied, even on an existing database: a pre-created
+    /// `world.sqlite` (e.g. seeded by the e2e harness before the server starts)
+    /// may be missing some engine tables; `execute_batch` fills the gaps.
     pub fn open(savedir: &Path, synchronous: u32) -> Result<Self, rusqlite::Error> {
         std::fs::create_dir_all(savedir).map_err(|e| {
             rusqlite::Error::SqliteFailure(
@@ -105,20 +102,12 @@ impl WorldStorage {
         })?;
 
         let path = db_path(savedir);
-        let needs_create = !path.exists();
-        let mut conn = Connection::open(&path)?;
+        let conn = Connection::open(&path)?;
         conn.busy_timeout(Duration::from_millis(3000))?;
 
-        if needs_create {
-            conn.execute_batch(SCHEMA)?;
-            conn.pragma_update(None, "synchronous", synchronous)?;
-            conn.pragma_update(None, "foreign_keys", "ON")?;
-            // Migrate a legacy four-file world into the fresh unified database.
-            migrate_legacy(savedir, &mut conn)?;
-        } else {
-            conn.pragma_update(None, "synchronous", synchronous)?;
-            conn.pragma_update(None, "foreign_keys", "ON")?;
-        }
+        conn.execute_batch(SCHEMA)?;
+        conn.pragma_update(None, "synchronous", synchronous)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
 
         Ok(Self { conn })
     }
@@ -133,46 +122,6 @@ impl WorldStorage {
 pub fn db_path(savedir: &Path) -> PathBuf {
     savedir.join(DB_FILE)
 }
-
-/// The legacy four-file database path (`<savedir>/<name>.sqlite`).
-fn legacy_path(savedir: &Path, name: &str) -> PathBuf {
-    savedir.join(format!("{}.sqlite", name))
-}
-
-/// Migrate a legacy four-file world (map/players/auth/mod_storage) into the
-/// fresh unified database. Non-destructive: the legacy files are only read.
-/// Each source is optional; a missing/legacy file contributes nothing.
-fn migrate_legacy(savedir: &Path, conn: &mut Connection) -> Result<(), rusqlite::Error> {
-    // Map blocks: legacy `blocks(pos, data)` (or new `blocks(x,y,z,data)`) ->
-    // the unified new-format `blocks`.
-    if legacy_path(savedir, LEGACY_MAP).exists() {
-        let src = Connection::open(legacy_path(savedir, LEGACY_MAP))?;
-        migrate_map_blocks(&src, conn)?;
-    }
-    // Players: player / player_metadata / player_inventories /
-    // player_inventory_items.
-    if legacy_path(savedir, LEGACY_PLAYERS).exists() {
-        let src = Connection::open(legacy_path(savedir, LEGACY_PLAYERS))?;
-        migrate_players(&src, conn)?;
-    }
-    // Auth: auth / user_privileges.
-    if legacy_path(savedir, LEGACY_AUTH).exists() {
-        let src = Connection::open(legacy_path(savedir, LEGACY_AUTH))?;
-        migrate_auth(&src, conn)?;
-    }
-    // Mod storage: entries.
-    if legacy_path(savedir, LEGACY_MODSTORAGE).exists() {
-        let src = Connection::open(legacy_path(savedir, LEGACY_MODSTORAGE))?;
-        migrate_modstorage(&src, conn)?;
-    }
-    Ok(())
-}
-
-// The per-storage migration helpers live with their method modules.
-use auth::migrate_auth;
-use map::migrate_map_blocks;
-use modstorage::migrate_modstorage;
-use players::migrate_players;
 
 #[cfg(test)]
 mod tests {
@@ -235,5 +184,60 @@ mod tests {
         drop(ws);
         let ws2 = WorldStorage::open(&dir.0, DEFAULT_SYNCHRONOUS).unwrap();
         assert_eq!(ws2.load_block(1, 2, 3).unwrap().unwrap(), b"x".to_vec());
+    }
+
+    // A pre-created `world.sqlite` (e.g. seeded by the e2e harness before the
+    // server starts) may contain only some of the engine tables; open() must
+    // fill the gaps idempotently instead of failing on the first missing table.
+    #[test]
+    fn open_completes_a_partially_seeded_db() {
+        let dir = TempDir::new("seeded");
+        {
+            let conn = Connection::open(db_path(&dir.0)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE `auth` (\
+                 `id` INTEGER PRIMARY KEY AUTOINCREMENT, `name` TEXT UNIQUE NOT NULL,\
+                 `password` TEXT NOT NULL, `last_login` INTEGER NOT NULL DEFAULT 0);\
+                 CREATE TABLE `user_privileges` (\
+                 `id` INTEGER, `privilege` TEXT, PRIMARY KEY (id, privilege)\
+                 CONSTRAINT fk_id FOREIGN KEY (id) REFERENCES auth (id) ON DELETE CASCADE );",
+            )
+            .unwrap();
+        }
+        let ws = WorldStorage::open(&dir.0, DEFAULT_SYNCHRONOUS).unwrap();
+        for table in [
+            "blocks",
+            "player",
+            "player_metadata",
+            "player_inventories",
+            "player_inventory_items",
+            "auth",
+            "user_privileges",
+            "entries",
+        ] {
+            let n: i64 = ws
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    params![table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "table {} exists", table);
+        }
+        ws.save_block(4, 5, 6, b"seeded").unwrap();
+        assert_eq!(ws.load_block(4, 5, 6).unwrap().unwrap(), b"seeded".to_vec());
+    }
+
+    // Opening a complete database a second time (after the first connection is
+    // closed) must succeed and preserve the data.
+    #[test]
+    fn open_twice_on_complete_db_succeeds() {
+        let dir = TempDir::new("twice");
+        let ws = WorldStorage::open(&dir.0, DEFAULT_SYNCHRONOUS).unwrap();
+        ws.save_block(7, 8, 9, b"twice").unwrap();
+        drop(ws);
+        let ws2 = WorldStorage::open(&dir.0, DEFAULT_SYNCHRONOUS).unwrap();
+        assert_eq!(ws2.load_block(7, 8, 9).unwrap().unwrap(), b"twice".to_vec());
     }
 }

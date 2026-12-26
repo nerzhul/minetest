@@ -26,19 +26,7 @@
 #include "server.h"
 #include "serverenvironment.h"
 #include "factuanti/factory_world_persistence.h"
-#include "database/database.h"
-#include "database/database-dummy.h"
-#include "database/database-sqlite3.h"
 #include "script/scripting_server.h"
-#if USE_LEVELDB
-#include "database/database-leveldb.h"
-#endif
-#if USE_REDIS
-#include "database/database-redis.h"
-#endif
-#if USE_POSTGRESQL
-#include "database/database-postgresql.h"
-#endif
 
 /*
 	Helpers
@@ -47,9 +35,25 @@
 void MapDatabaseAccessor::loadBlock(v3s16 blockpos, std::string &ret)
 {
 	ret.clear();
-	dbase->loadBlock(blockpos, &ret);
-	if (ret.empty() && dbase_ro)
-		dbase_ro->loadBlock(blockpos, &ret);
+	if (!storage)
+		return;
+	// Two-pass: the block size is unknown, so grow to the size the FFI
+	// reports (status -3) when the buffer does not fit.
+	std::vector<uint8_t> buf(256);
+	for (;;) {
+		size_t len = 0;
+		int32_t r = factory_world_map_load_block(storage, blockpos.X,
+				blockpos.Y, blockpos.Z, buf.data(), buf.size(), &len);
+		if (r == 0) {
+			ret.assign(reinterpret_cast<const char *>(buf.data()), len);
+			return;
+		}
+		if (r == -3) {
+			buf.resize(len);
+			continue;
+		}
+		return; // absent (-2) or error
+	}
 }
 
 /*
@@ -69,27 +73,14 @@ ServerMap::ServerMap(const std::string &savedir, IGameDef *gamedef,
 		Try to open map; if not found, create a new one.
 	*/
 
-	// Determine which database backend to use
-	std::string conf_path = savedir + DIR_DELIM + "world.mt";
-	Settings conf;
-	bool succeeded = conf.readConfigFile(conf_path.c_str());
-	if (!succeeded || !conf.exists("backend")) {
-		// fall back to sqlite3
-		conf.set("backend", "sqlite3");
-	}
-	std::string backend = conf.get("backend");
-	m_db.dbase = createDatabase(backend, savedir, conf);
-	if (conf.exists("readonly_backend")) {
-		std::string readonly_dir = savedir + DIR_DELIM + "readonly";
-		m_db.dbase_ro = createDatabase(conf.get("readonly_backend"), readonly_dir, conf);
-	}
-	if (!conf.updateConfigFile(conf_path.c_str()))
-		errorstream << "ServerMap::ServerMap(): Failed to update world.mt!" << std::endl;
+	// The unified Rust world storage is owned by Server; ServerMap only
+	// borrows the handle through the accessor.
+	m_db.storage = gamedef->getWorldStorage();
 
 	m_savedir = savedir;
 	m_map_saving_enabled = false;
 
-	// Inform EmergeManager of db handles
+	// Inform EmergeManager of the storage handle
 	m_emerge->initMap(&m_db);
 
 	m_save_time_counter = mb->addCounter(
@@ -162,14 +153,6 @@ ServerMap::~ServerMap()
 	}
 
 	m_emerge->resetMap();
-
-	{
-		MutexAutoLock dblock(m_db.mutex);
-		delete m_db.dbase;
-		m_db.dbase = nullptr;
-		delete m_db.dbase_ro;
-		m_db.dbase_ro = nullptr;
-	}
 
 	deleteDetachedBlocks();
 }
@@ -609,68 +592,6 @@ void ServerMap::listAllLoadedBlocks(std::vector<v3s16> &dst)
 	}
 }
 
-std::vector<std::string> ServerMap::getDatabaseBackends()
-{
-	std::vector<std::string> ret;
-	ret.emplace_back("sqlite3");
-	ret.emplace_back("dummy");
-#if USE_LEVELDB
-	ret.emplace_back("leveldb");
-#endif
-#if USE_REDIS
-	ret.emplace_back("redis");
-#endif
-#if USE_POSTGRESQL
-	ret.emplace_back("postgresql");
-#endif
-	return ret;
-}
-
-MapDatabase *ServerMap::createDatabase(
-	const std::string &name,
-	const std::string &savedir,
-	Settings &conf)
-{
-	// Hopefully this way we don't forget to keep them in sync.
-	auto valid = getDatabaseBackends();
-	if (!CONTAINS(valid, name)) {
-		auto err = std::string("Database backend \"") + name + "\" unknown or not supported";
-		errorstream << err << std::endl;
-		throw BaseException(err);
-	}
-
-	MapDatabase *db = nullptr;
-	infostream << "Creating map database with backend \"" << name << "\"" << std::endl;
-
-	if (name == "sqlite3")
-		db = new MapDatabaseSQLite3(savedir);
-	else if (name == "dummy")
-		db = new Database_Dummy();
-#if USE_LEVELDB
-	else if (name == "leveldb")
-		db = new Database_LevelDB(savedir);
-#endif
-#if USE_REDIS
-	else if (name == "redis")
-		db = new Database_Redis(conf);
-#endif
-#if USE_POSTGRESQL
-	else if (name == "postgresql") {
-		std::string connect_string;
-		conf.getNoEx("pgsql_connection", connect_string);
-		db = new MapDatabasePostgreSQL(connect_string);
-	}
-#endif
-
-	// Constructor can't return null, only throw
-	sanity_check(db);
-
-	// Do this to get feedback about errors asap
-	db->verifyDatabase();
-	assert(db->initialized());
-	return db;
-}
-
 void ServerMap::beginSave()
 {
 	// The unified world storage commits per-operation (autocommit); no explicit
@@ -710,30 +631,6 @@ bool ServerMap::saveBlock(MapBlock *block)
 		return true;
 	}
 	return false;
-}
-
-bool ServerMap::saveBlock(MapBlock *block, MapDatabase *db, int compression_level)
-{
-	v3s16 p3d = block->getPos();
-
-	// Format used for writing
-	const u8 version = SER_FMT_VER_HIGHEST_WRITE;
-
-	my_ostringstream oss;
-
-	/*
-		[0] u8 serialization version
-		[1] data
-	*/
-	oss.write((char*) &version, 1);
-	block->serialize(oss, version, true, compression_level);
-
-	bool ret = db->saveBlock(p3d, oss.view());
-	if (ret) {
-		// We just wrote it to the disk so clear modified flag
-		block->resetModified();
-	}
-	return ret;
 }
 
 std::pair<std::unique_ptr<std::istream>, u8> ServerMap::createBlockIStream(const std::string *from_db)

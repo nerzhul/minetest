@@ -10,7 +10,6 @@
 #include <unordered_set>
 #include "metadata.h"
 
-class ModStorageDatabase;
 struct WorldHandle;
 struct ModSpec;
 

@@ -439,9 +439,20 @@ section is the authoritative summary a roadmap reader must not violate.
 
 | Layer | Owns | Must not do |
 |---|---|---|
-| Stock C++ engine | Map/block storage, native inventories and metadata, authentication, distance/privilege/protection checks, mapgen execution, client packets and engine save files | Contain **any** Factuanti game rule or a second authoritative simulation |
-| Rust `factory_core` | Item/node/recipe registries, simulation, deposits and purity, machines, belts, power, fluids, logistics, progression, scanner queries, terrain rules, weather, multiblocks, reactor, rocket, statistics and the Factuanti save format | Bypass engine security or claim a native mutation succeeded without the adapter's actual result |
+| Stock C++ engine | Map/block logic (in-memory state, serialization, active-object handling), native inventories and metadata semantics, distance/privilege/protection checks, mapgen execution, client packets and engine save files. World persistence (blocks/players/auth/mod storage) is **Rust-owned**: one `<world>/world.sqlite` behind a flat FFI (plans 13/14); the C++ `Database` layer and its backends are deleted | Contain **any** Factuanti game rule or a second authoritative simulation |
+| Rust `factory_core` | Item/node/recipe registries, simulation, deposits and purity, machines, belts, power, fluids, logistics, progression, scanner queries, terrain rules, weather, multiblocks, reactor, rocket, statistics and the Factuanti save format; **plus the engine world storage** (`world_storage`: the unified `world.sqlite` — blocks, players, auth, mod storage — consumed by the C++ engine through `factory_world_*` FFI) | Bypass engine security or claim a native mutation succeeded without the adapter's actual result |
 | Thin C++ Factuanti adapter | Register Rust content, forward typed player/map events, provide atomic native snapshots and compare-and-swap operations, apply approved changes, emit stock packets from Rust view models | Make independent gameplay decisions or retain a parallel authoritative simulation |
+
+**World persistence (updated 2026-12-26, plans 13/14 — permanent, accepted divergence):** all
+engine world persistence lives in ONE Rust-owned SQLite database, `<world>/world.sqlite`, opened
+by `Server::init` and shared by every consumer (map, players, auth, mod storage) through the flat
+`factory_world_*` FFI. The six C++ database backends, the `database.h` interfaces, the backend
+settings and the `--migrate*` CLI are deleted; there is no backend selection. Upstream save
+compatibility on this layer is intentionally not preserved: legacy four-file worlds
+(`map.sqlite`/`players/`/`auth.sqlite`/`mod_storage.sqlite`) are NOT migrated — a world without
+`world.sqlite` starts fresh. `factuanti.db` (sim) and `rollback.sqlite` (rollback) remain
+separate. rusqlite stays on the system sqlite3 while C++ still links it (`rollback.cpp`, the e2e
+driver seed); the `bundled` switch returns only if/when rollback is ported.
 
 When a Rust replacement lands, **remove** the superseded C++ hook, classification table, mirror and
 FFI, and update all call sites and tests in the same change. Add a world migration only when saved
@@ -469,11 +480,13 @@ may bypass hooks — CAS revalidation and block-load reconciliation are their sa
 
 | Data class | Storage-of-record | Rust role |
 |---|---|---|
-| Map nodes, terrain, engine liquids | Engine map save | Rust supplies definitions/view models; engine-internal changes handled by CAS + block-load reconciliation |
-| Player inventories | Engine player save | Pre-apply Rust veto; accepted edits are native-wins inputs |
-| Machine/chest native inventories | Engine map/metadata save | Rust owns transfer/production rules + derived mirrors, not a second inventory authority; native values win ordinary recovery |
-| Finite ore/oil remaining counters in node metadata | Engine map/metadata save | Rust owns extraction/purity rules + derived caches only; native metadata wins; no second authoritative counter in the Rust snapshot/journal |
-| Chest configuration in nodemeta | Engine map/metadata save | Rust rebuilds its mirror from native config |
+| Map nodes, terrain, engine liquids | `<world>/world.sqlite` `blocks` table (Rust-owned engine store; C++ `ServerMap` via FFI — plans 13/14) | Rust supplies definitions/view models and owns the storage engine; engine-internal changes handled by CAS + block-load reconciliation |
+| Player inventories | `<world>/world.sqlite` `player*` tables (Rust-owned; C++ `ServerEnvironment` via FFI) | Pre-apply Rust veto; accepted edits are native-wins inputs |
+| Machine/chest native inventories | `<world>/world.sqlite` (block nodemeta) | Rust owns transfer/production rules + derived mirrors, not a second inventory authority; native values win ordinary recovery |
+| Finite ore/oil remaining counters in node metadata | `<world>/world.sqlite` (block nodemeta) | Rust owns extraction/purity rules + derived caches only; native metadata wins; no second authoritative counter in the Rust snapshot/journal |
+| Chest configuration in nodemeta | `<world>/world.sqlite` (block nodemeta) | Rust rebuilds its mirror from native config |
+| Auth credentials + privileges | `<world>/world.sqlite` `auth`/`user_privileges` tables | Rust owns the storage; the C++ auth Lua API marshals through the FFI |
+| Mod storage (Lua `ModStorage`/`StorageRef`) | `<world>/world.sqlite` `entries` table | Rust owns the storage; byte-safe BLOBs |
 | Machine progress, belts, in-transit sorter/merger/splitter buffers, power/fluid sim, progression, statistics, weather override, reactor/rocket state, `next_intent_id` | Rust `<world>/factuanti.db` (SQLite snapshot home: current + single backup) + `<world>/factuanti_journal.log` | Rust restores from the latest valid committed snapshot + committed journal deltas |
 | Derived connectivity, network IDs, mirror caches, adapter high-water marks | No independent home | Rebuild after load; never authoritative |
 

@@ -407,24 +407,15 @@ void loadGameConfAndInitWorld(const std::string &path, const std::string &name,
 	// Create world.mt if does not already exist
 	std::string worldmt_path = final_path + DIR_DELIM "world.mt";
 	if (!fs::PathExists(worldmt_path)) {
-		Settings gameconf;
-		std::string gameconf_path = gamespec.path + DIR_DELIM "game.conf";
-		gameconf.readConfigFile(gameconf_path.c_str());
-
 		Settings conf; // for world.mt
 
 		conf.set("world_name", name);
 		conf.set("gameid", gamespec.id);
 
-		std::string backend = "sqlite3";
-		if (gameconf.exists("map_persistent") && !gameconf.getBool("map_persistent")) {
-			backend = "dummy";
-		}
-		conf.set("backend", backend);
-
-		conf.set("player_backend", "sqlite3");
-		conf.set("auth_backend", "sqlite3");
-		conf.set("mod_storage_backend", "sqlite3");
+		// No persistence backend settings: map blocks, players, auth and mod
+		// storage all live in the unified Rust world storage
+		// (`<world>/world.sqlite`, plan 14). Worlds with
+		// `map_persistent = false` in game.conf now persist like any other.
 		conf.setBool("creative_mode", g_settings->getBool("creative_mode"));
 		conf.setBool("enable_damage", g_settings->getBool("enable_damage"));
 		if (MAP_BLOCKSIZE != 16)

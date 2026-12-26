@@ -12,7 +12,8 @@
 #include "chatmessage.h"
 #include "client/clientmedia.h"
 #include "log.h"
-#include "servermap.h"
+#include "irrlicht_changes/printing.h"
+#include "map.h"
 #include "mapsector.h"
 #include "client/minimap.h"
 #include "itemdef.h"
@@ -328,10 +329,6 @@ void Client::handleCommand_BlockData(NetworkPacket* pkt)
 		block = sector->createBlankBlock(p.Y);
 		block->deSerialize(istr, m_server_ser_ver, false);
 		block->deSerializeNetworkSpecific(istr);
-	}
-
-	if (m_localdb) {
-		ServerMap::saveBlock(block, m_localdb.get());
 	}
 
 	// Add it to mesh update queue

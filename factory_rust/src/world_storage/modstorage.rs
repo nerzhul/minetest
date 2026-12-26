@@ -1,10 +1,9 @@
 // Mod-storage (per-mod key/value, exposed to Lua) -- `impl WorldStorage`
-// mod-storage methods + the legacy `mod_storage.sqlite` migration. The unified
-// database reuses the C++ `entries` schema verbatim (modname TEXT, key/value
-// BLOB, PK(modname, key)).
+// mod-storage methods. The unified database reuses the C++ `entries` schema
+// verbatim (modname TEXT, key/value BLOB, PK(modname, key)).
 
 use super::WorldStorage;
-use rusqlite::{params, Connection};
+use rusqlite::params;
 
 /// A mod-storage (key, value) pair; both are byte-safe BLOBs.
 type EntryPair = (Vec<u8>, Vec<u8>);
@@ -100,27 +99,6 @@ impl WorldStorage {
         let rows = stmt.query_map(params![], |row| row.get::<_, String>(0))?;
         rows.collect()
     }
-}
-
-/// Migrate a legacy `mod_storage.sqlite` (`entries`) into the unified database.
-/// Non-destructive.
-pub fn migrate_modstorage(src: &Connection, conn: &Connection) -> Result<(), rusqlite::Error> {
-    let mut stmt = src.prepare("SELECT `modname`, `key`, `value` FROM `entries`")?;
-    let rows = stmt.query_map(params![], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Vec<u8>>(1)?,
-            row.get::<_, Vec<u8>>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (modname, key, value) = row?;
-        conn.execute(
-            "INSERT OR IGNORE INTO `entries` (`modname`, `key`, `value`) VALUES (?1, ?2, ?3)",
-            params![modname, key, value],
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

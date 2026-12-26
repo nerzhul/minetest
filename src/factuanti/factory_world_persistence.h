@@ -27,7 +27,8 @@ extern "C" {
 /// Opaque unified world-storage handle.
 struct WorldHandle;
 
-/// Open `<savedir>/world.sqlite` (migrating a legacy four-file world forward).
+/// Open `<savedir>/world.sqlite` (created on a fresh world; the combined
+/// schema is applied idempotently on every open).
 /// Returns a handle, or null on failure. `synchronous` matches the
 /// `sqlite_synchronous` setting (0=OFF,1=NORMAL,2=FULL,3=EXTRA).
 WorldHandle *factory_world_open(const char *savedir, uint32_t synchronous);

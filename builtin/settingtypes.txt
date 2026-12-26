@@ -993,9 +993,6 @@ contentdb_max_concurrent_downloads (ContentDB Max Concurrent Downloads) int 3 1
 
 [*Client] [client]
 
-#    Save the map received by the client on disk.
-enable_local_map_saving (Saving map received from server) bool false
-
 #    URL to the server list displayed in the Multiplayer Tab.
 serverlist_url (Serverlist URL) [common] string https://servers.luanti.org
 

@@ -13,22 +13,21 @@
 #include "map_settings_manager.h"
 
 class Settings;
-class MapDatabase;
 class EmergeManager;
 class ServerEnvironment;
+struct WorldHandle;
 struct BlockMakeData;
 class MetricsBackend;
 
-// TODO: this could wrap all calls to MapDatabase, including locking
+// Wraps the unified world storage handle plus the lock serializing access to it
 struct MapDatabaseAccessor {
 	/// Lock, to be taken for any operation
 	std::mutex mutex;
-	/// Main database
-	MapDatabase *dbase = nullptr;
-	/// Fallback database for read operations
-	MapDatabase *dbase_ro = nullptr;
+	/// The unified Rust world storage (owned by Server; may be null, in which
+	/// case block loads return empty and blocks regenerate)
+	WorldHandle *storage = nullptr;
 
-	/// Load a block, taking dbase_ro into account.
+	/// Load a block's serialized data, taking the storage lock.
 	/// @note call locked
 	void loadBlock(v3s16 blockpos, std::string &ret);
 };
@@ -99,12 +98,6 @@ public:
 			std::map<v3s16, MapBlock*> &modified_blocks,
 			bool remove_metadata) override;
 
-	/*
-		Database functions
-	*/
-	static std::vector<std::string> getDatabaseBackends();
-	static MapDatabase *createDatabase(const std::string &name, const std::string &savedir, Settings &conf);
-
 	// Call these before and after saving of blocks
 	void beginSave() override;
 	void endSave() override;
@@ -116,7 +109,6 @@ public:
 	MapgenParams *getMapgenParams();
 
 	bool saveBlock(MapBlock *block) override;
-	static bool saveBlock(MapBlock *block, MapDatabase *db, int compression_level = -1);
 
 	/// @brief Splits the version off a serialized block and decompresses it early (if possible)
 	/// @return block data stream, version byte

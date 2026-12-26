@@ -338,7 +338,6 @@ public:
 	u16 allocateUnknownNodeId(const std::string &name) override;
 	IRollbackManager *getRollbackManager() override { return m_rollback; }
 	EmergeManager *getEmergeManager() { return m_emerge.get(); }
-	ModStorageDatabase *getModStorageDatabase() override { return m_mod_storage_database; }
 	WorldHandle *getWorldStorage() override { return m_world_storage; }
 
 	IWritableItemDefManager* getWritableItemDefManager();
@@ -452,16 +451,6 @@ public:
 	// Returns all media files the server knows about
 	// map key = binary sha1, map value = file path
 	std::unordered_map<std::string, std::string> getMediaList();
-
-	static std::vector<std::string> getModStorageDatabaseBackends();
-
-	static ModStorageDatabase *openModStorageDatabase(const std::string &world_path);
-
-	static ModStorageDatabase *openModStorageDatabase(const std::string &backend,
-			const std::string &world_path, const Settings &world_mt);
-
-	static bool migrateModStorageDatabase(const GameParams &game_params,
-			const Settings &cmd_args);
 
 	static u16 getProtocolVersionMin();
 	static u16 getProtocolVersionMax();
@@ -831,11 +820,9 @@ private:
 	s32 m_playing_sounds_id_last_used = 0; // positive values only
 	s32 nextSoundId();
 
-	ModStorageDatabase *m_mod_storage_database = nullptr;
 	// Unified Rust world storage (plan 13): one `<world>/world.sqlite` shared
 	// by every persistence consumer. Opened at world init, freed in ~Server.
 	WorldHandle *m_world_storage = nullptr;
-	float m_mod_storage_save_timer = 10.0f;
 
 	// CSM restrictions byteflag
 	u64 m_csm_restriction_flags = CSMRestrictionFlags::CSM_RF_NONE;

@@ -159,7 +159,6 @@ SchematicManager *EmergeManager::getWritableSchematicManager()
 void EmergeManager::initMap(MapDatabaseAccessor *holder)
 {
 	FATAL_ERROR_IF(m_db, "Map database already initialized.");
-	assert(holder->dbase);
 	m_db = holder;
 }
 

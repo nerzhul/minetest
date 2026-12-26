@@ -19,7 +19,6 @@
 #include "util/quicktune.h"
 #include "httpfetch.h"
 #include "gameparams.h"
-#include "database/database.h"
 #include "config.h"
 #include "player.h"
 #include "porting.h"
@@ -120,8 +119,6 @@ static bool get_game_from_cmdline(GameParams *game_params, const Settings &cmd_a
 static bool determine_subgame(GameParams *game_params);
 
 static bool run_dedicated_server(const GameParams &game_params, const Settings &cmd_args);
-static bool migrate_map_database(const GameParams &game_params, const Settings &cmd_args);
-static bool recompress_map_database(const GameParams &game_params, const Settings &cmd_args);
 
 /**********************************************************************/
 
@@ -415,18 +412,8 @@ static void set_allowed_options(OptionList *allowed_options)
 			_("Set log file path ('' = no logging)"))));
 	allowed_options->insert(std::make_pair("gameid", ValueSpec(VALUETYPE_STRING,
 			_("Set gameid (\"--gameid list\" prints available ones)"))));
-	allowed_options->insert(std::make_pair("migrate", ValueSpec(VALUETYPE_STRING,
-			_("Migrate from current map backend to another" SERVER_ONLY))));
-	allowed_options->insert(std::make_pair("migrate-players", ValueSpec(VALUETYPE_STRING,
-		_("Migrate from current players backend to another" SERVER_ONLY))));
-	allowed_options->insert(std::make_pair("migrate-auth", ValueSpec(VALUETYPE_STRING,
-		_("Migrate from current auth backend to another" SERVER_ONLY))));
-	allowed_options->insert(std::make_pair("migrate-mod-storage", ValueSpec(VALUETYPE_STRING,
-		_("Migrate from current mod storage backend to another" SERVER_ONLY))));
 	allowed_options->insert(std::make_pair("terminal", ValueSpec(VALUETYPE_FLAG,
 			_("Enable ncurses interactive terminal" SERVER_ONLY))));
-	allowed_options->insert(std::make_pair("recompress", ValueSpec(VALUETYPE_FLAG,
-			_("Recompress the blocks of the given map database" SERVER_ONLY))));
 	allowed_options->emplace("insecure-no-sandbox", ValueSpec(VALUETYPE_FLAG,
 			_("Disable server Lua sandbox (INSECURE!)")));
 	allowed_options->emplace("x-lua", ValueSpec(VALUETYPE_STRING,
@@ -458,21 +445,6 @@ static void print_help(const OptionList &allowed_options)
 {
 	std::cout << _("Allowed options:") << std::endl;
 	print_allowed_options(allowed_options);
-	std::cout << std::endl;
-
-	std::pair<const char*, std::vector<std::string>> the_list[] = {
-		{"map", ServerMap::getDatabaseBackends()},
-		{"players", ServerEnvironment::getPlayerDatabaseBackends()},
-		{"auth", ServerEnvironment::getAuthDatabaseBackends()},
-		{"mod storage", Server::getModStorageDatabaseBackends()},
-	};
-
-	std::cout << "Supported database backends:";
-	for (auto &e : the_list) {
-		SORT_AND_UNIQUE(e.second);
-		std::cout << "\n  " << padStringRight(e.first, 16)
-			<< ": " << str_join(e.second, ", ");
-	}
 	std::cout << std::endl;
 }
 
@@ -1165,22 +1137,6 @@ static bool run_dedicated_server(const GameParams &game_params, const Settings &
 	verbosestream << _("Using gameid") << " ["
 	              << game_params.game_spec.id << "]" << std::endl;
 
-	// Database migration/compression
-	if (cmd_args.exists("migrate"))
-		return migrate_map_database(game_params, cmd_args);
-
-	if (cmd_args.exists("migrate-players"))
-		return ServerEnvironment::migratePlayersDatabase(game_params, cmd_args);
-
-	if (cmd_args.exists("migrate-auth"))
-		return ServerEnvironment::migrateAuthDatabase(game_params, cmd_args);
-
-	if (cmd_args.exists("migrate-mod-storage"))
-		return Server::migrateModStorageDatabase(game_params, cmd_args);
-
-	if (cmd_args.getFlag("recompress"))
-		return recompress_map_database(game_params, cmd_args);
-
 	// Bind address
 	std::string bind_str = g_settings->get("bind_address");
 	Address bind_addr(0, 0, 0, 0, game_params.socket_port);
@@ -1283,179 +1239,5 @@ static bool run_dedicated_server(const GameParams &game_params, const Settings &
 		}
 	}
 
-	return true;
-}
-
-static inline std::string percent(size_t n, size_t total)
-{
-	if (!total)
-		return "0%";
-	float v = 100.0f * n / total;
-	char buf[10];
-	porting::mt_snprintf(buf, sizeof(buf), "%.2f%%", v);
-	return buf;
-}
-
-static bool migrate_map_database(const GameParams &game_params, const Settings &cmd_args)
-{
-	const std::string migrate_to = cmd_args.get("migrate");
-	Settings world_mt;
-	std::string world_mt_path = game_params.world_path + DIR_DELIM + "world.mt";
-	if (!world_mt.readConfigFile(world_mt_path.c_str())) {
-		errorstream << "Cannot read world.mt!" << std::endl;
-		return false;
-	}
-
-	if (!world_mt.exists("backend")) {
-		errorstream << "Please specify the map 'backend' setting in world.mt"
-			" (usually this will be sqlite3)." << std::endl;
-		return false;
-	}
-
-	const std::string backend = world_mt.get("backend");
-	if (backend == migrate_to) {
-		errorstream << "Cannot migrate: new backend is same"
-			<< " as the old one" << std::endl;
-		return false;
-	}
-
-	actionstream << "Migrating from \"" << backend << "\" to \"" << migrate_to
-		<< "\"" << std::endl;
-
-	MapDatabase *old_db = ServerMap::createDatabase(backend, game_params.world_path, world_mt),
-		*new_db = ServerMap::createDatabase(migrate_to, game_params.world_path, world_mt);
-
-	volatile auto &kill = *porting::signal_handler_killstatus();
-
-	std::vector<v3s16> blocks;
-	old_db->listAllLoadableBlocks(blocks);
-
-	actionstream << "Will migrate " << blocks.size() << " blocks" << std::endl;
-
-	new_db->beginSave();
-	size_t count = 0, sum = 0;
-	u64 last_update_time = 0;
-	std::string data;
-	for (const v3s16 bpos : blocks) {
-		if (kill)
-			return false;
-
-		data.clear();
-		old_db->loadBlock(bpos, &data);
-		if (!data.empty()) {
-			new_db->saveBlock(bpos, data);
-			count++;
-			sum += data.size();
-		} else {
-			errorstream << "Failed to load block " << bpos << ", skipping it." << std::endl;
-		}
-
-		if (porting::getTimeS() - last_update_time >= 2) {
-			std::cerr << "\rMigrated " << count << " blocks, "
-				<< percent(count, blocks.size()) << " completed..." << std::flush;
-			new_db->endSave();
-			new_db->beginSave();
-			last_update_time = porting::getTimeS();
-		}
-	}
-	std::cerr << std::endl;
-	new_db->endSave();
-	delete old_db;
-	delete new_db;
-
-	actionstream << "Successfully migrated " << count << " blocks ("
-		<< (sum / 1024 / 1024) << " MiB)" << std::endl;
-	world_mt.set("backend", migrate_to);
-	if (!world_mt.updateConfigFile(world_mt_path.c_str()))
-		errorstream << "Failed to update world.mt!" << std::endl;
-	else
-		actionstream << "world.mt updated" << std::endl;
-
-	return true;
-}
-
-static bool recompress_map_database(const GameParams &game_params, const Settings &cmd_args)
-{
-	Settings world_mt;
-	const std::string world_mt_path = game_params.world_path + DIR_DELIM + "world.mt";
-
-	if (!world_mt.readConfigFile(world_mt_path.c_str())) {
-		errorstream << "Cannot read world.mt at " << world_mt_path << std::endl;
-		return false;
-	}
-	const std::string &backend = world_mt.get("backend");
-	Server server(game_params.world_path, game_params.game_spec, false,
-			UDPSocket::CreateEphemeral(false), false);
-	MapDatabase *db = ServerMap::createDatabase(backend, game_params.world_path, world_mt);
-
-	volatile auto &kill = *porting::signal_handler_killstatus();
-	const u8 serialize_as_ver = SER_FMT_VER_HIGHEST_WRITE;
-	const s16 map_compression_level = rangelim(g_settings->getS16("map_compression_level_disk"), -1, 9);
-
-	// Direct DB manipulation is ok because the server doesn't actually run
-	std::vector<v3s16> blocks;
-	db->listAllLoadableBlocks(blocks);
-
-	actionstream << "Recompressing " << blocks.size() << " blocks with compression level " <<
-		map_compression_level << " (= map_compression_level_disk)" << std::endl;
-
-	size_t count = 0, bytes_before = 0, bytes_after = 0;
-	u64 last_update_time = 0;
-	std::istringstream iss(std::ios_base::binary);
-	std::ostringstream oss(std::ios_base::binary);
-	std::string data;
-	db->beginSave();
-	for (const v3s16 bpos : blocks) {
-		if (kill)
-			return false;
-
-		data.clear();
-		db->loadBlock(bpos, &data);
-		if (data.empty()) {
-			errorstream << "Failed to load block " << bpos << std::endl;
-			return false;
-		}
-
-		bytes_before += data.size();
-		iss.str(data);
-		iss.clear();
-
-		{
-			MapBlock mb(bpos, &server);
-			u8 version = readU8(iss);
-			if (iss.fail())
-				throw SerializationError("Failed to read MapBlock version");
-			mb.deSerialize(iss, version, true);
-
-			oss.str("");
-			oss.clear();
-			writeU8(oss, serialize_as_ver);
-			mb.serialize(oss, serialize_as_ver, true, map_compression_level);
-		}
-
-		{
-			std::string data_new = oss.str();
-			db->saveBlock(bpos, data_new);
-			bytes_after += data_new.size();
-		}
-		count++;
-
-		if (porting::getTimeS() - last_update_time >= 2) {
-			std::cerr << "\rRecompressed " << count << " blocks, "
-				<< percent(count, blocks.size()) << " completed..." << std::flush;
-			db->endSave();
-			db->beginSave();
-			last_update_time = porting::getTimeS();
-		}
-	}
-	std::cerr << std::endl;
-	db->endSave();
-
-	actionstream << "Done!"
-		<< "\n  blocks recompressed: " << count
-		<< "\n  input size:  " << (bytes_before / 1024 / 1024) << " MiB"
-		<< "\n  output size: " << (bytes_after / 1024 / 1024) << " MiB ("
-		<< percent(bytes_after, bytes_before) << ")"
-		<< std::endl;
 	return true;
 }

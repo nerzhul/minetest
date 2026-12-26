@@ -180,8 +180,9 @@ The game directory can contain the following files:
       (this does not work for `enable_server`).
       Only these settings are supported:
           `enable_damage`, `creative_mode`, `enable_server`.
-    * `map_persistent`: Specifies whether newly created worlds should use
-      a persistent map backend. Defaults to `true` (= "sqlite3")
+    * `map_persistent`: Ignored in this fork (plans 13/14 removed the database
+      backends): every world persists its map in the unified Rust-owned
+      `<world>/world.sqlite`, including games that set this to `false`.
     * `author`: The author's ContentDB username.
     * `release`: Ignore this: Should only ever be set by ContentDB, as it is
                  an internal ID used to track versions.
@@ -10352,8 +10353,8 @@ The settings have the format `key = value`. Example:
 Mod metadata: per mod and world metadata, saved automatically.
 Can be obtained via `core.get_mod_storage()` during load time.
 
-WARNING: This storage backend is incapable of saving raw binary data due
-to restrictions of JSON.
+Stored as raw blobs in the unified world storage (`<world>/world.sqlite`);
+binary-safe.
 
 ### Methods
 

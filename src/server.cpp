@@ -70,15 +70,6 @@
 #include "network/serveropcodes.h"
 #include "serialization.h" // SER_FMT_VER_INVALID
 
-// Database
-#include "database/database.h"
-#include "database/database-sqlite3.h"
-#if USE_POSTGRESQL
-#include "database/database-postgresql.h"
-#endif
-#include "database/database-files.h"
-#include "database/database-dummy.h"
-
 #include <iostream>
 #include <queue>
 #include <algorithm>
@@ -447,10 +438,6 @@ Server::~Server()
 		m_env = nullptr;
 	}
 
-	// Write any changes before deletion.
-	if (m_mod_storage_database)
-		m_mod_storage_database->endSave();
-
 	// Clean up files
 	for (auto &it : m_media) {
 		if (it.second.delete_at_shutdown) {
@@ -470,7 +457,6 @@ Server::~Server()
 	// Delete the rest in the reverse order of creation
 	delete m_game_settings;
 	delete m_banmanager;
-	delete m_mod_storage_database;
 	factory_world_destroy(m_world_storage);
 	delete m_rollback;
 	delete m_itemdef;
@@ -526,17 +512,12 @@ void Server::init()
 	m_banmanager = new BanManager(ban_path);
 
 	// Open the unified Rust world storage (world.sqlite) shared by every
-	// persistence consumer (plan 13). The legacy per-service databases are
-	// being phased out on this layer; compatibility is intentionally not
-	// preserved.
+	// persistence consumer (plan 13). The legacy per-service databases have
+	// been removed (plan 14); compatibility is intentionally not preserved.
 	m_world_storage = factory_world_open(m_path_world.c_str(),
 			g_settings->getU16("sqlite_synchronous"));
 	if (!m_world_storage)
 		throw ServerError("Failed to open the unified world storage (world.sqlite)");
-
-	// Create mod storage database and begin a save for later
-	m_mod_storage_database = openModStorageDatabase(m_path_world);
-	m_mod_storage_database->beginSave();
 
 	m_modmgr = std::make_unique<ServerModManager>(m_path_world, m_gamespec);
 
@@ -1156,14 +1137,6 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 
 				SendActiveObjectRemoveAdd(client, playersao);
 			}
-		}
-
-		// Write changes to the mod storage
-		m_mod_storage_save_timer -= dtime;
-		if (m_mod_storage_save_timer <= 0.0f) {
-			m_mod_storage_save_timer = g_settings->getFloat("server_map_save_interval");
-			m_mod_storage_database->endSave();
-			m_mod_storage_database->beginSave();
 		}
 	}
 
@@ -4956,130 +4929,6 @@ std::unordered_map<std::string, std::string> Server::getMediaList()
 		ret.emplace(it.second.sha1_digest, it.second.path);
 	}
 	return ret;
-}
-
-ModStorageDatabase *Server::openModStorageDatabase(const std::string &world_path)
-{
-	std::string world_mt_path = world_path + DIR_DELIM + "world.mt";
-	Settings world_mt;
-	if (!world_mt.readConfigFile(world_mt_path.c_str()))
-		throw BaseException("Cannot read world.mt!");
-
-	std::string backend = world_mt.exists("mod_storage_backend") ?
-		world_mt.get("mod_storage_backend") : "files";
-	if (backend == "files") {
-		warningstream << "/!\\ You are using the old mod storage files backend. "
-			"This backend is deprecated and may be removed in a future release /!\\"
-			"\nSwitching to SQLite3 is advised, "
-			"please read https://docs.luanti.org/for-server-hosts/database-backends." << std::endl;
-	}
-
-	return openModStorageDatabase(backend, world_path, world_mt);
-}
-
-std::vector<std::string> Server::getModStorageDatabaseBackends()
-{
-	std::vector<std::string> ret;
-	ret.emplace_back("sqlite3");
-#if USE_POSTGRESQL
-	ret.emplace_back("postgresql");
-#endif
-	ret.emplace_back("files");
-	ret.emplace_back("dummy");
-	return ret;
-}
-
-ModStorageDatabase *Server::openModStorageDatabase(const std::string &backend,
-		const std::string &world_path, const Settings &world_mt)
-{
-	if (backend == "sqlite3")
-		return new ModStorageDatabaseSQLite3(world_path);
-
-#if USE_POSTGRESQL
-	if (backend == "postgresql") {
-		std::string connect_string;
-		world_mt.getNoEx("pgsql_mod_storage_connection", connect_string);
-		return new ModStorageDatabasePostgreSQL(connect_string);
-	}
-#endif // USE_POSTGRESQL
-
-	if (backend == "files")
-		return new ModStorageDatabaseFiles(world_path);
-
-	if (backend == "dummy")
-		return new Database_Dummy();
-
-	throw BaseException("Mod storage database backend " + backend + " not supported");
-}
-
-bool Server::migrateModStorageDatabase(const GameParams &game_params, const Settings &cmd_args)
-{
-	std::string migrate_to = cmd_args.get("migrate-mod-storage");
-	Settings world_mt;
-	std::string world_mt_path = game_params.world_path + DIR_DELIM + "world.mt";
-	if (!world_mt.readConfigFile(world_mt_path.c_str())) {
-		errorstream << "Cannot read world.mt!" << std::endl;
-		return false;
-	}
-
-	std::string backend = world_mt.exists("mod_storage_backend") ?
-		world_mt.get("mod_storage_backend") : "files";
-	if (backend == migrate_to) {
-		errorstream << "Cannot migrate: new backend is same"
-			<< " as the old one" << std::endl;
-		return false;
-	}
-
-	ModStorageDatabase *srcdb = nullptr;
-	ModStorageDatabase *dstdb = nullptr;
-
-	bool succeeded = false;
-
-	try {
-		srcdb = Server::openModStorageDatabase(backend, game_params.world_path, world_mt);
-		dstdb = Server::openModStorageDatabase(migrate_to, game_params.world_path, world_mt);
-
-		dstdb->beginSave();
-
-		std::vector<std::string> mod_list;
-		srcdb->listMods(&mod_list);
-		for (const std::string &modname : mod_list) {
-			StringMap meta;
-			srcdb->getModEntries(modname, &meta);
-			for (const auto &pair : meta) {
-				dstdb->setModEntry(modname, pair.first, pair.second);
-			}
-		}
-
-		dstdb->endSave();
-
-		succeeded = true;
-
-		actionstream << "Successfully migrated the metadata of "
-			<< mod_list.size() << " mods" << std::endl;
-		world_mt.set("mod_storage_backend", migrate_to);
-		if (!world_mt.updateConfigFile(world_mt_path.c_str()))
-			errorstream << "Failed to update world.mt!" << std::endl;
-		else
-			actionstream << "world.mt updated" << std::endl;
-
-	} catch (BaseException &e) {
-		errorstream << "An error occurred during migration: " << e.what() << std::endl;
-	}
-
-	delete srcdb;
-	delete dstdb;
-
-	if (succeeded && backend == "files") {
-		// Back up files
-		const std::string storage_path = game_params.world_path + DIR_DELIM + "mod_storage";
-		const std::string backup_path = game_params.world_path + DIR_DELIM + "mod_storage.bak";
-		if (!fs::Rename(storage_path, backup_path))
-			warningstream << "After migration, " << storage_path
-				<< " could not be renamed to " << backup_path << std::endl;
-	}
-
-	return succeeded;
 }
 
 u16 Server::getProtocolVersionMin()

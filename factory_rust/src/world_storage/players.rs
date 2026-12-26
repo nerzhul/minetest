@@ -1,11 +1,11 @@
-// Player storage -- `impl WorldStorage` player methods + the legacy
-// `players.sqlite` migration. The unified database reuses the C++ player
-// schema verbatim (player / player_metadata / player_inventories /
-// player_inventory_items). The C++ caller marshals `RemotePlayer` / `PlayerSAO`
-// into the flat `PlayerSaveData` / out of `PlayerLoadData` (increment 1c).
+// Player storage -- `impl WorldStorage` player methods. The unified database
+// reuses the C++ player schema verbatim (player / player_metadata /
+// player_inventories / player_inventory_items). The C++ caller marshals
+// `RemotePlayer` / `PlayerSAO` into the flat `PlayerSaveData` / out of
+// `PlayerLoadData` (increment 1c).
 
 use super::WorldStorage;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 
 /// One inventory list to store (mirrors an `InventoryList`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,100 +235,6 @@ impl WorldStorage {
     }
 }
 
-/// Migrate a legacy `players.sqlite` into the unified database (FK order:
-/// player first, then its children). Non-destructive.
-pub fn migrate_players(src: &Connection, conn: &mut Connection) -> Result<(), rusqlite::Error> {
-    let tx = conn.transaction()?;
-    {
-        let mut stmt = src.prepare(
-            "SELECT `name`, `pitch`, `yaw`, `posX`, `posY`, `posZ`, `hp`, `breath` FROM `player`",
-        )?;
-        let rows = stmt.query_map(params![], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, f64>(1)?,
-                row.get::<_, f64>(2)?,
-                row.get::<_, f64>(3)?,
-                row.get::<_, f64>(4)?,
-                row.get::<_, f64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-            ))
-        })?;
-        for row in rows {
-            let (name, pitch, yaw, x, y, z, hp, breath) = row?;
-            tx.execute(
-                "INSERT OR IGNORE INTO `player` (`name`, `pitch`, `yaw`, `posX`, `posY`, `posZ`, `hp`, `breath`) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![name, pitch, yaw, x, y, z, hp, breath],
-            )?;
-        }
-    }
-    {
-        let mut stmt =
-            src.prepare("SELECT `player`, `metadata`, `value` FROM `player_metadata`")?;
-        let rows = stmt.query_map(params![], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (player, key, value) = row?;
-            tx.execute(
-                "INSERT OR IGNORE INTO `player_metadata` (`player`, `metadata`, `value`) \
-                 VALUES (?1, ?2, ?3)",
-                params![player, key, value],
-            )?;
-        }
-    }
-    {
-        let mut stmt = src.prepare(
-            "SELECT `player`, `inv_id`, `inv_width`, `inv_name`, `inv_size` FROM `player_inventories`",
-        )?;
-        let rows = stmt.query_map(params![], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i32>(1)?,
-                row.get::<_, i32>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i32>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (player, inv_id, width, name, size) = row?;
-            tx.execute(
-                "INSERT OR IGNORE INTO `player_inventories` (`player`, `inv_id`, `inv_width`, `inv_name`, `inv_size`) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![player, inv_id, width, name, size],
-            )?;
-        }
-    }
-    {
-        let mut stmt = src.prepare(
-            "SELECT `player`, `inv_id`, `slot_id`, `item` FROM `player_inventory_items`",
-        )?;
-        let rows = stmt.query_map(params![], |row| {
-            let player: String = row.get(0)?;
-            let inv_id: i32 = row.get(1)?;
-            let slot: i32 = row.get(2)?;
-            let item = item_bytes(row.get::<_, rusqlite::types::Value>(3)?)?;
-            Ok((player, inv_id, slot, item))
-        })?;
-        for row in rows {
-            let (player, inv_id, slot, item) = row?;
-            tx.execute(
-                "INSERT OR IGNORE INTO `player_inventory_items` (`player`, `inv_id`, `slot_id`, `item`) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![player, inv_id, slot, item],
-            )?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{WorldStorage, DEFAULT_SYNCHRONOUS};
@@ -416,56 +322,5 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 0);
-    }
-
-    #[test]
-    fn migrates_legacy_players_file() {
-        let dir = TempDir::new("migrate");
-        // Build a legacy players.sqlite (C++ schema + TEXT items).
-        let legacy = super::super::db_path(&dir.0).with_file_name("players.sqlite");
-        let src = Connection::open(&legacy).unwrap();
-        src.execute_batch(
-            "CREATE TABLE `player` (`name` TEXT NOT NULL, `pitch` NUMERIC NOT NULL, `yaw` NUMERIC NOT NULL, \
-             `posX` NUMERIC NOT NULL, `posY` NUMERIC NOT NULL, `posZ` NUMERIC NOT NULL, `hp` INT NOT NULL, \
-             `breath` INT NOT NULL, `creation_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, \
-             `modification_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (`name`)); \
-             CREATE TABLE `player_metadata` (`player` TEXT NOT NULL, `metadata` TEXT NOT NULL, `value` TEXT NOT NULL, \
-             PRIMARY KEY(`player`, `metadata`), FOREIGN KEY (`player`) REFERENCES player (`name`) ON DELETE CASCADE ); \
-             CREATE TABLE `player_inventories` (`player` TEXT NOT NULL, `inv_id` INT NOT NULL, \
-             `inv_width` INT NOT NULL, `inv_name` TEXT NOT NULL DEFAULT '', `inv_size` INT NOT NULL, \
-             PRIMARY KEY(player, inv_id), FOREIGN KEY (`player`) REFERENCES player (`name`) ON DELETE CASCADE ); \
-             CREATE TABLE `player_inventory_items` (`player` TEXT NOT NULL, `inv_id` INT NOT NULL, \
-             `slot_id` INT NOT NULL, `item` TEXT NOT NULL DEFAULT '', \
-             PRIMARY KEY(player, inv_id, slot_id), FOREIGN KEY (`player`) REFERENCES player (`name`) ON DELETE CASCADE );",
-        )
-        .unwrap();
-        src.execute(
-            "INSERT INTO `player` (`name`, `pitch`, `yaw`, `posX`, `posY`, `posZ`, `hp`, `breath`) \
-             VALUES ('old', 0.0, 0.0, 1.0, 2.0, 3.0, 20, 10)",
-            params![],
-        )
-        .unwrap();
-        src.execute(
-            "INSERT INTO `player_inventories` (`player`, `inv_id`, `inv_width`, `inv_name`, `inv_size`) \
-             VALUES ('old', 0, 1, 'main', 1)",
-            params![],
-        )
-        .unwrap();
-        src.execute(
-            "INSERT INTO `player_inventory_items` (`player`, `inv_id`, `slot_id`, `item`) \
-             VALUES ('old', 0, 0, 'default:wood 1')",
-            params![],
-        )
-        .unwrap();
-        drop(src);
-
-        let ws = WorldStorage::open(&dir.0, DEFAULT_SYNCHRONOUS).unwrap();
-        let loaded = ws.load_player("old").unwrap().expect("migrated");
-        assert_eq!(loaded.hp, 20);
-        assert_eq!(
-            loaded.inventories[0].items,
-            vec![(0, b"default:wood 1".to_vec())]
-        );
-        assert!(legacy.exists(), "legacy file left intact");
     }
 }

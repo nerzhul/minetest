@@ -17,84 +17,70 @@ done by detecting if the files and data indeed follows it.
 Everything is contained in a directory, the name of which is freeform, but
 often serves as the name of the world.
 
-Currently, the authentication and ban data is stored on a per-world basis.
-It can be copied over from an old world to a newly created world.
+**Factuanti fork (plans 13/14):** all engine world persistence — map blocks,
+players, auth and mod storage — lives in ONE Rust-owned SQLite database,
+`<world>/world.sqlite`, accessed from the C++ engine through a flat FFI. The
+upstream per-service databases (`map.sqlite`, `players/`, `auth.txt`,
+`auth.sqlite`, `mod_storage.sqlite`) and the backend-selection settings are
+removed; there is no backward compatibility with them — a world without
+`world.sqlite` simply starts fresh. `rollback.sqlite` (rollback subsystem) and
+`factuanti.db` (Factuanti simulation persistence) remain separate files, as
+before.
+
+Currently, the ban data is stored on a per-world basis.
 
     World
-    ├── auth.txt ───── Authentication data
-    ├── auth.sqlite ── Authentication data (SQLite alternative)
-    ├── env_meta.txt ─ Environment metadata
-    ├── ipban.txt ──── Banned IPs/users
-    ├── map_meta.txt ─ Map metadata
-    ├── map.sqlite ─── Map data
-    ├── players ────── Player directory
-    │   │── player1 ── Player file
-    │   └── Foo ────── Player file
-    └── world.mt ───── World metadata
+    ├── env_meta.txt ── Environment metadata
+    ├── factuanti.db ── Factuanti simulation snapshot home (separate)
+    ├── ipban.txt ───── Banned IPs/users
+    ├── map_meta.txt ── Map metadata
+    ├── rollback.sqlite  Rollback history (separate subsystem)
+    ├── world.mt ─────── World metadata
+    └── world.sqlite ── Map blocks, players, auth, mod storage (all of it)
 
-## `auth.txt`
+## `world.sqlite`
 
-Contains authentication data, one player per line.
+The unified world storage. One SQLite database, one connection, eight tables
+(schema applied idempotently on every open):
 
-    <name>:<password hash>:<privilege1,...>
-
-Legacy format (until 0.4.12) of password hash is `<name><password>` SHA1'd,
-in base64.
-
-Format (since 0.4.13) of password hash is `#1#<salt>#<verifier>`, with the
-parts inside `<>` encoded in base64.
-
-`<verifier>` is an RFC 2945 compatible SRP verifier,
-of the given salt, password, and the player's name lowercased,
-using the 2048-bit group specified in RFC 5054 and the SHA-256 hash function.
-
-Example lines:
-* Player "celeron55", no password, privileges "interact" and "shout":
-    ```
-    celeron55::interact,shout
-    ```
-* Player "Foo", password "bar", privilege "shout", with a legacy password hash:
-    ```
-    foo:iEPX+SQWIR3p67lj/0zigSWTKHg:shout
-    ```
-* Player "Foo", password "bar", privilege "shout", with a 0.4.13 password hash:
-    ```
-    foo:#1#hPpy4O3IAn1hsNK00A6wNw#Kpu6rj7McsrPCt4euTb5RA5ltF7wdcWGoYMcRngwDi11cZhPuuR9i5Bo7o6A877TgcEwoc//HNrj9EjR/CGjdyTFmNhiermZOADvd8eu32FYK1kf7RMC0rXWxCenYuOQCG4WF9mMGiyTPxC63VAjAMuc1nCZzmy6D9zt0SIKxOmteI75pAEAIee2hx4OkSXRIiU4Zrxo1Xf7QFxkMY4x77vgaPcvfmuzom0y/fU1EdSnZeopGPvzMpFx80ODFx1P34R52nmVl0W8h4GNo0k8ZiWtRCdrJxs8xIg7z5P1h3Th/BJ0lwexpdK8sQZWng8xaO5ElthNuhO8UQx1l6FgEA:shout
-    ```
-* Player "bar", no password, no privileges:
-    ```
-    bar::
-    ```
-
-## `auth.sqlite`
-
-Contains authentication data as an SQLite database. This replaces auth.txt
-above when `auth_backend` is set to `sqlite3` in world.mt.
-
-This database contains two tables: `auth` and `user_privileges`:
+* `blocks` — map block data (see [Map File Format](#map-file-format)); the
+  `data` BLOB is the serialized `MapBlock` exactly as described below.
+* `player`, `player_metadata`, `player_inventories`,
+  `player_inventory_items` — per-player state, position, metadata and
+  inventories (replacing the old `players/` files and `players.sqlite`).
+* `auth`, `user_privileges` — credentials and privileges (replacing `auth.txt`
+  and `auth.sqlite`). The `password` field holds the modern SRP hash
+  `#1#<salt>#<verifier>` (parts inside `<>` encoded in base64; `<verifier>` is
+  an RFC 2945 compatible SRP verifier for the 2048-bit group of RFC 5054 with
+  SHA-256 — see the upstream `auth.txt` documentation for the exact format).
+  `user_privileges` contains one entry per privilege and account, cascading on
+  account deletion.
+* `entries` — mod storage (per-mod key/value, exposed to Lua through the
+  `ModStorage` API; replacing `mod_storage.sqlite`).
 
 ```sql
-CREATE TABLE `auth` (
-    `id` INTEGER PRIMARY KEY AUTOINCREMENT,
-    `name` VARCHAR(32) UNIQUE,
-    `password` VARCHAR(512),
-    `last_login` INTEGER
+CREATE TABLE IF NOT EXISTS `blocks` (
+    `x` INTEGER, `y` INTEGER, `z` INTEGER, `data` BLOB NOT NULL,
+    PRIMARY KEY (`x`, `z`, `y`)
 );
-CREATE TABLE `user_privileges` (
-    `id` INTEGER,
-    `privilege` VARCHAR(32),
-    PRIMARY KEY (id, privilege),
+CREATE TABLE IF NOT EXISTS `auth` (
+    `id` INTEGER PRIMARY KEY AUTOINCREMENT, `name` TEXT UNIQUE NOT NULL,
+    `password` TEXT NOT NULL, `last_login` INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS `user_privileges` (
+    `id` INTEGER, `privilege` TEXT, PRIMARY KEY (id, privilege),
     CONSTRAINT fk_id FOREIGN KEY (id) REFERENCES auth (id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS `entries` (
+    `modname` TEXT NOT NULL, `key` BLOB NOT NULL, `value` BLOB NOT NULL,
+    PRIMARY KEY (`modname`, `key`)
 );
 ```
 
-The `name` and `password` fields of the auth table are the same as the auth.txt
-fields (with modern password hash). The `last_login` field is the last login
-time as a Unix time stamp.
+(The `player*` tables mirror the upstream SQLite player schema; the full
+authoritative DDL lives in `factory_rust/src/world_storage/mod.rs`.)
 
-The `user_privileges` table contains one entry per privilege and player.
-A player with "interact" and "shout" privileges will have two entries, one
-with `privilege="interact"` and the second with `privilege="shout"`.
+`last_login` is the last login time as a Unix timestamp (-1 = never logged in).
 
 ## `env_meta.txt`
 
@@ -124,28 +110,21 @@ Example content:
     seed = 7980462765762429666
     [end_of_params]
 
-## `map.sqlite`
+## `map.sqlite`, `players/` (removed)
 
-Map data.
-
-See [Map File Format](#map-file-format) below.
-
-## `player1`, `Foo`
-
-Player data.
-
-Filename can be anything.
-
-See [Player File Format](#player-file-format) below.
+Map data and player data used to live in separate per-service databases/files.
+Since the Factuanti persistence rewrite they live in the `blocks` and `player*`
+tables of `world.sqlite` (above). Old worlds are not migrated; a world without
+`world.sqlite` starts fresh.
 
 ## `world.mt`
 
 World metadata. This file is created and updated by Luanti when creating a
-world, changing per-world settings in the main menu, configuring world mods, or
-migrating database backends. It is not a per-world `minetest.conf` replacement,
-Worlds launched from the main menu using managed ContentDB content usually do
-not require manual edits. Headless servers, advanced settings, custom mod paths,
-and database migrations may require editing this file directly.
+world or changing per-world settings in the main menu. It is not a
+per-world `minetest.conf` replacement. Worlds launched from the main menu
+using managed ContentDB content usually do not require manual edits. Headless
+servers, advanced settings and custom mod paths may require editing this file
+directly.
 
 Games and mods may store their own settings in this file too. Such settings are
 not documented here; see the documentation for the game or mod that owns them.
@@ -158,13 +137,14 @@ content. The convention is `<modname>.<setting>`.
     enable_damage = true          - whether damage is enabled or not
     creative_mode = false         - whether creative mode is enabled or not
     server_announce = false       - whether the server is publicly announced or not
-    backend = sqlite3             - which DB backend to use for blocks (sqlite3, dummy, leveldb, redis, postgresql)
-    player_backend = sqlite3      - which DB backend to use for player data
-    readonly_backend = sqlite3    - optionally read-only seed DB (DB file _must_ be located in "readonly" subfolder)
-    auth_backend = sqlite3        - which DB backend to use for authentication data
-    mod_storage_backend = sqlite3 - which DB backend to use for mod storage
     load_mod_<mod> = false        - whether <mod> is to be loaded in this world
     blocksize = 32                - mapblock size, only written if it's non-standard (16)
+
+The upstream backend-selection keys (`backend`, `player_backend`,
+`auth_backend`, `mod_storage_backend`, `readonly_backend`) and the
+PostgreSQL/Redis-specific connection settings are removed in this fork: there
+is exactly one storage (`world.sqlite`) and no backend selection. Existing
+worlds may still carry stale `*backend*` keys; they are ignored.
 
 For `load_mod_<mod>`, the possible values are:
 
@@ -178,21 +158,12 @@ For `load_mod_<mod>`, the possible values are:
     * Other locations and absolute paths are not supported.
     * Note that `moddir` is the directory name, not the mod name specified in mod.conf.
 
-`PostgreSQL` backend specific settings:
-
-    pgsql_connection = host=127.0.0.1 port=5432 user=mt_user password=mt_password dbname=minetest
-    pgsql_player_connection = (same parameters as above)
-    pgsql_auth_connection = (same parameters as above)
-    pgsql_mod_storage_connection = (same parameters as above)
-
-`Redis` backend specific settings:
-
-    redis_address = 127.0.0.1  - Redis server address
-    redis_hash = foo           - Database hash
-    redis_port = 6379          - (optional) Connection port
-    redis_password = hunter2   - (optional) Server password
-
 # Player File Format
+
+> **Note (Factuanti fork):** this files-backend format is obsolete — player
+> data lives in the `player*` tables of `world.sqlite`. Kept for reference;
+> the inventory/item string formats described further down still apply (the
+> `player_inventory_items` rows store serialized item strings).
 
 Should be pretty self-explanatory.
 > **Note**: Position is in `nodes * 10`
@@ -289,22 +260,23 @@ in a single table, indexed by integer primary keys, which were hashed
 coordinates.
 
 Today, we know that `SQLite3` allows multiple primary keys (which would allow
-storing coordinates separately), but the format has been kept unchanged for
-that part.
+storing coordinates separately), and the Factuanti fork's `world.sqlite`
+`blocks` table uses exactly that: separate `x`/`y`/`z` columns.
 
-## `map.sqlite`
-`map.sqlite` is an `SQLite3` database, containing a single table, called
-`blocks`. It looks like this:
+## `blocks` table (`world.sqlite`)
+Map blocks live in the `blocks` table of the unified `world.sqlite` database.
+It looks like this:
 
 ```sql
-CREATE TABLE `blocks` (
+CREATE TABLE IF NOT EXISTS `blocks` (
     `x` INTEGER, `y` INTEGER, `z` INTEGER,
     `data` BLOB NOT NULL,
     PRIMARY KEY (`x`, `z`, `y`)
 );
 ```
 
-Before 5.12.0 it looked like this:
+Before 5.12.0 (and in legacy four-file worlds this fork does not migrate) it
+looked like this:
 
 ```sql
 CREATE TABLE `blocks` (`pos` INT NOT NULL PRIMARY KEY, `data` BLOB);

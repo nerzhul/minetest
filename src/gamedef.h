@@ -13,7 +13,6 @@ class NodeDefManager;
 class ICraftDefManager;
 class IRollbackManager;
 class ModChannel;
-class ModStorageDatabase;
 struct SubgameSpec;
 struct ModSpec;
 struct ModIPCStore;
@@ -55,7 +54,6 @@ public:
 	virtual const SubgameSpec* getGameSpec() const { return nullptr; }
 	virtual std::string getWorldPath() const { return ""; }
 	virtual std::string getModDataPath() const { return ""; }
-	virtual ModStorageDatabase *getModStorageDatabase() = 0;
 	/// The unified Rust world storage handle (plan 13), shared by every
 	/// persistence consumer (map / players / auth / mod storage all live in
 	/// one `<world>/world.sqlite`). Null when this game-def does not own a

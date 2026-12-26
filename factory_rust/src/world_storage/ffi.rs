@@ -58,7 +58,7 @@ fn alloc_cstring(s: &str) -> Option<*mut c_char> {
 // Handle lifecycle
 // ---------------------------------------------------------------------------
 
-/// Open `<savedir>/world.sqlite` (migrating a legacy four-file world forward).
+/// Open `<savedir>/world.sqlite` (created on a fresh world).
 ///
 /// # Safety
 /// `savedir` is a valid NUL-terminated UTF-8 path.

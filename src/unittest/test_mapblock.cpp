@@ -38,6 +38,9 @@ public:
 
 	// Tests blocks with a single recurring node
 	void testMonoblock(IGameDef *gamedef);
+
+	// Tests the block position <-> integer packing helpers
+	void testPositionEncoding();
 };
 
 static TestMapBlock g_test_instance;
@@ -51,6 +54,7 @@ void TestMapBlock::runTests(IGameDef *gamedef)
 	TEST(testLoad20, gamedef);
 	TEST(testLoadNonStd, gamedef);
 	TEST(testMonoblock, gamedef);
+	TEST(testPositionEncoding);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -470,4 +474,36 @@ void TestMapBlock::testLoadNonStd(IGameDef *gamedef)
 		UASSERTEQ(int, block.getNodeNoEx({i, 0, 0}).param2, data_hi[i]);
 	for (s16 i = 0; i < 16; i++)
 		UASSERTEQ(int, block.getNodeNoEx({i, 1, 0}).param2, data_lo[i]);
+}
+
+void TestMapBlock::testPositionEncoding()
+{
+	// Unit vectors and extremes
+	UASSERTEQ(s64, getBlockAsInteger({0, 0, 0}), 0)
+	UASSERTEQ(s64, getBlockAsInteger({1, 0, 0}), 1)
+	UASSERTEQ(s64, getBlockAsInteger({0, 1, 0}), 0x1000)
+	UASSERTEQ(s64, getBlockAsInteger({0, 0, 1}), 0x1000000)
+	UASSERTEQ(s64, getBlockAsInteger({-1, 0, 0}), -1)
+	UASSERTEQ(s64, getBlockAsInteger({0, -1, 0}), -0x1000)
+	UASSERTEQ(s64, getBlockAsInteger({0, 0, -1}), -0x1000000)
+	UASSERTEQ(s64, getBlockAsInteger({2047, 2047, 2047}), 0x7FF7FF7FF)
+	UASSERTEQ(s64, getBlockAsInteger({-2048, -2048, -2048}), -0x800800800)
+	UASSERTEQ(s64, getBlockAsInteger({-123, 456, -789}), -0x314e3807b)
+
+	UASSERT(getIntegerAsBlock(0) == v3s16(0, 0, 0))
+	UASSERT(getIntegerAsBlock(1) == v3s16(1, 0, 0))
+	UASSERT(getIntegerAsBlock(0x1000) == v3s16(0, 1, 0))
+	UASSERT(getIntegerAsBlock(0x1000000) == v3s16(0, 0, 1))
+	UASSERT(getIntegerAsBlock(-1) == v3s16(-1, 0, 0))
+	UASSERT(getIntegerAsBlock(-0x1000) == v3s16(0, -1, 0))
+	UASSERT(getIntegerAsBlock(-0x1000000) == v3s16(0, 0, -1))
+	UASSERT(getIntegerAsBlock(0x7FF7FF7FF) == v3s16(2047, 2047, 2047))
+	UASSERT(getIntegerAsBlock(-0x800800800) == v3s16(-2048, -2048, -2048))
+	UASSERT(getIntegerAsBlock(-0x314e3807b) == v3s16(-123, 456, -789))
+
+	// Round trip over the representable range
+	for (s16 x = -2048; x <= 2047; x += 251)
+		for (s16 y = -2048; y <= 2047; y += 397)
+			for (s16 z = -2048; z <= 2047; z += 509)
+				UASSERT(getIntegerAsBlock(getBlockAsInteger({x, y, z})) == v3s16(x, y, z))
 }

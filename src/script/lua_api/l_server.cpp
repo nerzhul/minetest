@@ -381,7 +381,7 @@ int ModApiServer::l_remove_player(lua_State *L)
 
 	RemotePlayer *player = env->getPlayer(name.c_str());
 	if (!player)
-		lua_pushinteger(L, env->removePlayerFromDatabase(name) ? 0 : 1);
+		lua_pushinteger(L, env->removePlayerFromStorage(name) ? 0 : 1);
 	else
 		lua_pushinteger(L, 2);
 

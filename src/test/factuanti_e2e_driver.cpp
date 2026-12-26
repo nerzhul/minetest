@@ -13,11 +13,12 @@
 //
 // Modes:
 //   --seed-auth <world> <name> <password> <privs,csv>
-//       Seed the world's auth database (sqlite3 — the engine default for
-//       fresh worlds) with an SRP-encoded password for <name> (the
+//       Seed the world's unified storage (`<world>/world.sqlite`, the Rust
+//       engine store — plan 14) with an SRP-encoded password for <name> (the
 //       documented admin bootstrap: server.cpp "/giveme" handler) so the
 //       driver can log in through the real SRP path WITH privileges. Must run
-//       BEFORE the server starts (the auth database is opened at startup).
+//       BEFORE the server starts (the unified storage is opened at startup;
+//       the server then completes any missing tables idempotently).
 //   <default>  --host <ip> --port <p> --name <n> --password <pw>
 //       [--scenario spike] [--results-log <path>] [--verbose]
 //       Connect, authenticate, join, and run the scenario. The spike scenario
@@ -3812,17 +3813,18 @@ const std::map<u16, std::string> E2EDriver::toClientCommandNames = {
 // seed-auth mode
 // ----------------------------------------------------------------------
 
-/// Seed the world's auth database with an SRP-encoded password for the test
+/// Seed the world's unified storage with an SRP-encoded password for the test
 /// player (the documented admin bootstrap: server.cpp "/giveme" handler —
-/// "Bootstrap an admin by adding 'privs' to the auth backend"). Fresh worlds
-/// use the sqlite3 auth backend (loadGameConfAndInitWorld writes
-/// auth_backend=sqlite3 into world.mt), so the seed writes `<world>/auth.sqlite`
-/// with the engine's exact schema (database/database-sqlite3.cpp,
-/// AuthDatabaseSQLite3::createDatabase) BEFORE the server starts — the server's
-/// createDatabase() is CREATE TABLE IF NOT EXISTS and opens the existing file.
-/// The password field is the DB-ready SRP verifier (#1#salt#verifier), so the
-/// server offers AUTH_MECHANISM_SRP and the driver logs in through the real
-/// SRP path with privileges.
+/// "Bootstrap an admin by adding 'privs' to the auth storage"). Since plan 14
+/// the engine persists everything in ONE Rust-owned database
+/// (`<world>/world.sqlite`, schema factory: factory_rust
+/// src/world_storage/mod.rs), so the seed writes the `auth` /
+/// `user_privileges` tables into `<world>/world.sqlite` BEFORE the server
+/// starts — the server opens the file and applies the full combined schema
+/// idempotently (every statement is CREATE TABLE IF NOT EXISTS), completing
+/// any missing tables. The password field is the DB-ready SRP verifier
+/// (#1#salt#verifier), so the server offers AUTH_MECHANISM_SRP and the driver
+/// logs in through the real SRP path with privileges.
 int seedAuth(const Options &opts)
 {
 	if (opts.world.empty() || opts.name.empty()) {
@@ -3831,7 +3833,7 @@ int seedAuth(const Options &opts)
 		return 2;
 	}
 
-	const std::string db_path = opts.world + "/auth.sqlite";
+	const std::string db_path = opts.world + "/world.sqlite";
 	sqlite3 *db = nullptr;
 	const int open_rc = sqlite3_open_v2(db_path.c_str(), &db,
 			SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
@@ -3843,8 +3845,8 @@ int seedAuth(const Options &opts)
 		return 2;
 	}
 
-	// The engine's exact schema (idempotent; matches
-	// AuthDatabaseSQLite3::createDatabase).
+	// The Rust engine's exact auth schema (idempotent; matches the
+	// `auth`/`user_privileges` tables of world_storage/mod.rs SCHEMA).
 	static const char *create_auth =
 			"CREATE TABLE IF NOT EXISTS `auth` ("
 			"`id` INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -3873,7 +3875,7 @@ int seedAuth(const Options &opts)
 			opts.password);
 
 	// Upsert the auth entry (last_login=-1: never logged in, mirroring the
-	// Tier-1 fixture's AuthEntry seeding).
+	// Tier-1 fixture's auth seeding).
 	sqlite3_stmt *stmt = nullptr;
 	const std::string upsert =
 			"INSERT OR IGNORE INTO `auth` (name, password, last_login) "

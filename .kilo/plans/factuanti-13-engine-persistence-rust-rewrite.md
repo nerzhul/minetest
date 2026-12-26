@@ -1,14 +1,19 @@
-# Factuanti — Engine Persistence Rewrite on Rust SQLite (PLAN — not approved/implemented)
+# Factuanti — Engine Persistence Rewrite on Rust SQLite (IMPLEMENTED via plan 14)
 
-Status: **IN PROGRESS.** Increments 1a (unified `WorldStorage` Rust engine) and 1b (FFI
-surface) are implemented and tested (370 Rust tests; marshalling round-trips prove the FFI
-alloc/free ownership). Remaining: 1c (C++ marshalling), 1d (consumer rewire), 2 (parity
-validation), 3 (delete `database-*` + `bundled` switch). This document specifies the
+Status: **IMPLEMENTED (2026-12-26).** Increments 1a (unified `WorldStorage` Rust engine), 1b (FFI
+surface), 1c (C++ marshalling) and 1d (consumer rewire) are committed (`4b126e53f`). Increment 3
+(delete the C++ `database-*` engines) is executed by plan 14
+(`factuanti-14-cpp-database-removal.md`): `src/database/` is deleted entirely and every consumer
+(map, players, auth, mod storage) calls the Rust FFI directly. Increment 2 (parity validation with
+an off-ramp) is **superseded**: the rewire is committed, no save-compatibility is required on this
+layer, so the off-ramp no longer applies. §1/§10-E3 (`bundled` switch) is **revised**: rusqlite
+stays on the system sqlite3 while C++ still links it (`server/rollback.cpp`, the e2e driver seed) —
+`bundled` returns only if/when rollback is ported off raw sqlite3. Per user directive (2026-12-26)
+there is **no backward compatibility** with legacy four-file worlds: `migrate_legacy` was deleted
+from the Rust engine; a world without `world.sqlite` starts fresh. This document specified the
 directive "everything on Rust sqlite3, delete the C++ DB engines" — a **work-package-scale
-engine fork** that inverts the ratified roadmap §6.1 layer-ownership contract and permanently
-diverges from upstream. An explicit off-ramp is defined after parity validation (increment
-2/3): if the Rust engine does not prove equal on correctness and map-I/O performance, stop
-there and keep the C++ backends.
+engine fork** that inverted the ratified roadmap §6.1 layer-ownership contract and permanently
+diverges from upstream; the divergence is now permanent and accepted.
 
 Supersedes (once approved + implemented): roadmap §6.1 ("engine primitives remain engine-owned")
 and §6.2 (the engine save path owns map/player/auth/mod-storage storage). Factuanti's own
