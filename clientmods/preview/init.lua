@@ -1,5 +1,6 @@
 local modname = assert(core.get_current_modname())
-local modstorage = core.get_mod_storage()
+-- No client-side mod storage anymore (plans 13/14): core.get_mod_storage()
+-- is a no-op on the client; mod storage is server-only (<world>/world.sqlite).
 local mod_channel
 
 dofile(core.get_modpath(modname) .. "example.lua")
@@ -148,8 +149,6 @@ end
 
 core.after(2, function()
 	print("[PREVIEW] loaded " .. modname .. " mod")
-	modstorage:set_string("current_mod", modname)
-	assert(modstorage:get_string("current_mod") == modname)
 	preview_minimap()
 end)
 
