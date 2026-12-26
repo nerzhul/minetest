@@ -1,6 +1,8 @@
 # Factuanti — Global Roadmap (single master plan)
 
-**Status:** IN PROGRESS. **Consolidated:** 2026-12-24 audit.
+**Status:** IN PROGRESS. **Consolidated:** 2026-12-26 audit (engine persistence convergence
+landed — plans 12/13/14 deleted, record in §3.2/§3.3; completed plan content pruned across the
+set).
 
 This is the **single source of truth** for the Factuanti project: current status, approved scope,
 priorities, binding contracts and acceptance gates. It consolidates the former overview, approved
@@ -128,10 +130,18 @@ remote Moon, or true separate dimension.
   `util/test_factuanti_e2e.sh`, an UNMODIFIED stock-protocol client) runs the factory-slice
   `cycle` scenario end-to-end: generator → furnace → ingot with ore + fuel conservation, the
   production row EXECUTED. Tier-3 (`SURVIVAL.md` human run) still pending.
+- **Engine persistence on Rust SQLite (2026-12-26, post plans 13/14).** Rust suite **370/370
+  passed** (fmt/build/clippy zero warnings; `cargo audit` clean) incl. the unified `world_storage`
+  round trips + idempotent-schema tests. C++ suite **78 cases / 77 passed / 1 skipped** (the skip
+  is the pre-existing engine IEC559 check; the three deleted database-backend test files explain
+  the module drop, and the previously failing e2e fixture rows now pass because the fixture opens
+  the unified world storage itself). Fresh-world dedicated-server smoke: all 8 `world.sqlite`
+  tables present, no legacy per-service DB files, `world.mt` free of backend keys, clean SIGTERM
+  shutdown.
 
 ### 3.3 Landed — do not redo
 
-The Factuanti commit series (see `git log`; latest audit 2026-12-24). Landed and test-covered —
+The Factuanti commit series (see `git log`; latest audit 2026-12-26). Landed and test-covered —
 the details live in the git history and the §4 register; do not re-implement or re-litigate:
 
 - **F01** native placement + reginfo dispatch (single `onMapEditEvent` classification authority).
@@ -197,6 +207,26 @@ the details live in the git history and the §4 register; do not re-implement or
   trip / restart-load / legacy quarantine; F02 v1 stamp + veto + hostile-formspec; F03
   full-registry round-trip; F04 CAS mismatch → read-only recovery + prepare/commit crash →
   roll-forward; F05 boiler dual registration.
+- **Engine world-persistence rewrite + C++ database removal (plans 12/13/14 — 2026-12-26,
+  commits `4b126e53f` + `3639e438f`; the plan files are deleted, this entry is the record):**
+  all engine world persistence (map blocks, players, auth, mod storage) lives in ONE Rust-owned
+  `<world>/world.sqlite` (8 tables; the schema is applied idempotently on every open) behind the
+  flat `factory_world_*` FFI (`factory_rust/src/world_storage/`,
+  `src/factuanti/factory_world_persistence.h`). Deleted: the six C++ backends + `database.h`,
+  the backend settings, the `--migrate*`/`--recompress` CLI, the client local map cache, the DB
+  unittests and `DummyGameDef`'s dummy database. No legacy four-file backward compatibility
+  (user directive): a world without `world.sqlite` starts fresh; no migration code remains.
+  `factuanti.db` (sim, plan 12) and `rollback.sqlite` (rollback) stay separate; rusqlite stays on
+  the system sqlite3 while `rollback.cpp` + the driver seed link it (the `bundled` switch returns
+  only if/when rollback is ported). Client-side mod storage is gone by design
+  (`core.get_mod_storage()` is a no-op on the client).
+- **Early-game survival slice (mapgen v6), increments 0–3 (2026-12-26, commit `0180bf249`):**
+  Tier-2 `survival_bootstrap` + `survival_automation` scenarios (no `/give`/creative/FFI),
+  harness wiring, `games/factuanti/SURVIVAL.md` v6 rewrite — plus the fixes the spike uncovered
+  (native dig routing past the Lua fallback, on-demand deposit metadata creation, the 32-byte
+  metadata postimage fold, unique Tier-1 craft input multisets, machine-stack placement search,
+  formspec re-open before submit). Increment 4 (the Tier-3 human run) remains — see
+  `factuanti-early-gameplay-v6.md`.
 
 **Not landed (remainders):** the F07 deposit-authority remainders — the literal two-DISTINCT-miners /
 one-deposit conservation test (blocked: `deposit_pos = miner_pos − Y` is injective, so a shared-deposit
@@ -218,21 +248,22 @@ session forms + accepted-submit batch LANDED with WP2 (9/11) — do not redo.
 ```text
 src/factuanti/                       (thin engine adapters)
 ├── factory_bridge.cpp/h             ├── node_registration.cpp/h
-├── factory_persistence.h            ├── persistence.cpp/h
-├── ore_registration.cpp/h           ├── formspec_bridge.cpp/h
-├── machine_inventory.cpp/h          ├── craft_registration.cpp/h
-└── placement.cpp/h
+├── factory_persistence.h            ├── factory_world_persistence.h (engine world-persistence FFI)
+├── persistence.cpp/h                ├── ore_registration.cpp/h
+├── formspec_bridge.cpp/h            ├── machine_inventory.cpp/h
+└── craft_registration.cpp/h         └── placement.cpp/h
 
 factory_rust/src/
 ├── ffi.rs  nodes.rs  types.rs  command.rs  lib.rs
+├── world_storage/{mod,ffi,map,players,auth,modstorage}.rs   (engine world persistence)
 ├── content/{node_defs,items,recipes,crafts,progression,ores,mod}.rs
 ├── sim/{mod,machine,recipe,belt,power,fluid,logistics,delta,tests}.rs
 ├── sim/persistence.rs + sim/persistence/{journal,journal_file,manifest,manager,
 │        migrate,native_store,operation_results,platform_fs,recovery,rust_delta,
-│        sections,snapshot,snapshot_file,snapshot_payload}.rs
+│        sections,snapshot_db,snapshot_file,snapshot_payload}.rs
 └── ui/{formspec,mod}.rs
 
-src/test/{test_factuanti.cpp,test_factuanti_e2e.cpp}
+src/test/{test_factuanti.cpp,test_factuanti_e2e.cpp,factuanti_e2e_fixture.cpp,factuanti_e2e_driver.cpp}
 games/factuanti/{game.conf (mg_name = flat), textures/}
 ```
 

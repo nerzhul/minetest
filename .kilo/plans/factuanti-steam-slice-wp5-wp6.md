@@ -8,10 +8,11 @@ survival player reaches **steam EU** — pump → boiler (coal + water → steam
 server-enforced progression. This completes the first half of the §1 vision
 ("coal discovery → steam → electricity") and unblocks WP7+.
 
-**Sequencing note:** this wave is **independent of the storage convergence** (plan 12, in
-progress in the tree; plan 13, proposed). It can start before plan 12/13 lands and must not
-wait for it; the journal/crash-point test rows below may ride plan 12's harness once it
-exists (open question Q3). The early-game slice (commit `0180bf249`) is the proven
+**Sequencing note:** this wave is **independent of the storage convergence** — that track
+has LANDED (plan 12: `factuanti.db` SQLite snapshot home; plans 13/14: the engine world
+persistence on the unified Rust `world.sqlite`, C++ database layer deleted — record:
+roadmap §3.3). The journal/crash-point test rows below may ride the landed plan-12 harness
+(open question Q3). The early-game slice (commit `0180bf249`) is the proven
 foundation: its Tier-2 driver helpers, harness wiring and SURVIVAL.md are reused, not
 rewritten.
 
@@ -35,7 +36,7 @@ rewritten.
 - EU injection: `factory_rust/src/sim/mod.rs:692` `tick_fluids` — turbine EU into
   `power_grid.set_node_production` per turbine position (registered by `add_fluid_node`),
   `total_eu_produced` feeds the ProducePower milestone.
-- Placement wiring: `src/server.cpp:1725`/`:1763` (MEET_ADDNODE / MEET_REMOVENODE →
+- Placement wiring: `src/server.cpp:1709`/`:1747` (MEET_ADDNODE / MEET_REMOVENODE →
   `FactoryBridge::onFluidNodePlaced/Removed`, `src/factuanti/factory_bridge.cpp:500/510` →
   `factory_add_fluid_node`/`factory_remove_fluid_node`).
 
@@ -45,12 +46,12 @@ rewritten.
   (`tech_ceiling`, `item_unlocked`, `node_placeable`, `recipe_items_unlocked`) — all
   `#[allow(dead_code)]`.
 - Node `unlock_tier` mapping landed and stability-tested:
-  `factory_rust/src/content/node_defs.rs:698` (`NODE_UNLOCK_TIERS`: tier 0 = chest/belt/
+  `factory_rust/src/content/node_defs.rs:322` (`NODE_UNLOCK_TIERS`: tier 0 = chest/belt/
   power_pole; tier 1 = generator_coal, steam_turbine, furnace_mk1, purifier_mk1,
   miner_mk1, boiler, pump, pipe, tank; tier 2 = solar/wind/battery/electric_furnace/
   assembler/mixer/sorters; tier 3 = refinery/enricher).
 - Item tiers are real (`GameItem.tier`, `factory_rust/src/content/items.rs:21`).
-- `/factuanti_tech` handler staged read-only: `src/server.cpp:3786`.
+- `/factuanti_tech` handler staged read-only: `src/server.cpp:3770`.
 - Ore discovery raw→base mapping landed (F07 `OreIdentity.base_resource_item`,
   `sim/mod.rs:1957`; `discovered_ores` + M0 check at `:868`/`:918`).
 
@@ -176,7 +177,7 @@ pattern as the early-game spike — it found 7 real gaps).
   from the real dig path with the raw→base mapping).
 - **Step 6 (M5/M6 sinks):** keep inert until F18/F19 (no placeholder nodes) — verify the
   sinks ignore placeholder build names in tests.
-- **Step 7 (`/factuanti_tech`):** bring the staged handler (`server.cpp:3786`) live through
+- **Step 7 (`/factuanti_tech`):** bring the staged handler (`server.cpp:3770`) live through
   the F02 command transport: every player, read-only, generated on demand from the Rust
   view model; no F17 dispatcher.
 - **Step 8 (persistence):** progression state rides the Rust snapshot/journal (already
@@ -263,8 +264,9 @@ pattern as the early-game spike — it found 7 real gaps).
 - **Acceptance-matrix rows (11a F09):** fill/hold cycle, drag mid-cycle, chest-through-
   belt, edit-during-production — each a recorded driver scenario.
 - **Journal/crash-point rows:** milestone-transition crash points per 11b §1 tests — to the
-  extent plan 12's harness provides the crash-injection scaffolding (open question Q3);
-  otherwise land the Rust-side transition tests and mark the crash rows as riding plan 12.
+  extent the landed plan-12 harness provides the crash-injection scaffolding (open question
+  Q3); otherwise land the Rust-side transition tests and mark the crash rows as riding that
+  harness.
 - **Done:** all rows recorded in `tests/factuanti_e2e_results.log`; harness green with the
   new scenarios wired into `util/test_factuanti_e2e.sh` (second-server pattern, fresh v6
   world per run).
@@ -313,8 +315,6 @@ pattern as the early-game spike — it found 7 real gaps).
   terrain, F23 scanner, F25 weather (WP7).
 - F07 remainders: node→stone transition, the two-miner-one-deposit test (blocked on the
   deposit-model decision), F16 drill stages.
-- The plan-13 engine persistence rewrite (separate track; this wave consumes whatever
-  storage state plan 12 leaves, via the F08 boundary).
 - B3 `stack_max` consistency (deferred; does not block this wave).
 - Any client/protocol/Lua change.
 
@@ -335,9 +335,9 @@ pattern as the early-game spike — it found 7 real gaps).
   Recommendation: keep mining ungated (F07 owns deposits; M0 must fire FROM real digs) and
   adapt the driver only if a regression shows a lock breaking a loop.
 - **Q3 — Journal/crash-point rows vs plan 12.** The F10 exactly-once milestone crash matrix
-  (11b §1) needs crash-injection scaffolding; plan 12 (in progress) is building the storage
+  (11b §1) needs crash-injection scaffolding; plan 12 (LANDED) built the storage
   harness. Recommendation: land the Rust-side transition tests in increment 1/4 and let the
-  full crash matrix ride plan 12's harness — confirm the split.
+  full crash matrix ride the plan-12 harness — confirm the split.
 - **Q4 — `steam_survival` material budget.** The no-/give steam chain needs copper +
   limestone/silica/silver rows? (turbine = plates+gears+steel; steel = ingots+coal). The
   scenario mines what the recipes need — confirm the target recipe set (F11 table) is the
@@ -384,11 +384,11 @@ pattern as the early-game spike — it found 7 real gaps).
 | Boil loop (fuel table, raw variants, BOIL_FUEL_HEAT) | `factory_rust/src/sim/mod.rs:735` `tick_boilers` |
 | Fluid network tick (pumps infinite source, turbines, equalisation) | `factory_rust/src/sim/fluid.rs:308` |
 | Turbine EU → power grid injection | `factory_rust/src/sim/mod.rs:692` `tick_fluids` |
-| Fluid placement hooks (MEET_ADDNODE/REMOVENODE) | `src/server.cpp:1725/:1763`, `src/factuanti/factory_bridge.cpp:500/:510` |
+| Fluid placement hooks (MEET_ADDNODE/REMOVENODE) | `src/server.cpp:1709/:1747`, `src/factuanti/factory_bridge.cpp:500/:510` |
 | F10 rule engine (staged): ceilings, U1/U2/U3, milestones M0–M6 | `factory_rust/src/content/progression.rs` |
-| Node unlock_tier mapping (23 nodes) + stability test | `factory_rust/src/content/node_defs.rs:698` |
+| Node unlock_tier mapping (23 nodes) + stability test | `factory_rust/src/content/node_defs.rs:322`, test `:706`/`:739` |
 | Item tiers | `factory_rust/src/content/items.rs:21` |
-| `/factuanti_tech` staged handler | `src/server.cpp:3786` |
+| `/factuanti_tech` staged handler | `src/server.cpp:3770` |
 | Ore discovery raw→base mapping | `factory_rust/src/sim/mod.rs:1957`, `:868`, `:918` |
 | Current recipe shape (4-slot arrays) | `factory_rust/src/sim/recipe.rs:34` |
 | Hint-only cycle worker | `factory_rust/src/sim/machine.rs:270` |
@@ -398,4 +398,4 @@ pattern as the early-game spike — it found 7 real gaps).
 | F09 Tier-2/Tier-3 evidence rules | `.kilo/plans/factuanti-11a-implementation-foundation.md` F09 §6/§9 |
 | Early-game foundation (helpers, harness, guide) | commit `0180bf249`, `games/factuanti/SURVIVAL.md`, `src/test/factuanti_e2e_driver.cpp` |
 | Ejection order (generator-above-miner rule) | `factory_rust/src/sim/belt.rs` `EJECT_OFFSETS` |
-| Storage convergence track (independent) | `.kilo/plans/factuanti-12-implementation-persistence-sqlite.md`, `factuanti-13-engine-persistence-rust-rewrite.md` |
+| Storage convergence track (LANDED; plans 12/13/14 deleted — record: roadmap §3.3, commits `4b126e53f` + `3639e438f`) | `factory_rust/src/world_storage/`, `src/factuanti/factory_world_persistence.h` |
