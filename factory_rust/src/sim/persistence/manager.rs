@@ -94,6 +94,20 @@ pub struct RecoveryOutcome {
 }
 
 /// The Rust-side persistence manager for one world (§4.1).
+/// Test-only fault-injection points (WP3 increment 2.1 crash-point suite).
+/// The manager's `fault` field is `None` in production (the setter is
+/// `#[cfg(test)]`), so these never fire outside the test harness; they let a
+/// test drive an operation's failure path (e.g. a failed commit append) and
+/// assert the engine leaves no in-memory mutation behind for recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultPoint {
+    /// The commit append fails: `commit_batch` errors out before advancing
+    /// any in-memory state, leaving the prepared record unresolved so
+    /// recovery rolls it forward (§6.1 "no in-memory mutation after an
+    /// append failure").
+    CommitAppendFails,
+}
+
 pub struct PersistenceManager {
     world_dir: PathBuf,
     snapshot_path: PathBuf,
@@ -118,6 +132,8 @@ pub struct PersistenceManager {
     /// The current native baseline manifest (§4.5): adopted from the loaded
     /// snapshot, advanced to the poststate manifest at every commit.
     manifest: DurableHashManifest,
+    /// Test-only fault injection (WP3 2.1); always `None` in production.
+    fault: Option<FaultPoint>,
 }
 
 impl PersistenceManager {
@@ -139,6 +155,7 @@ impl PersistenceManager {
             committed_through_batch: 0,
             next_intent_id: 0,
             manifest: DurableHashManifest::new(),
+            fault: None,
         }
     }
 
@@ -423,6 +440,16 @@ impl PersistenceManager {
         if self.read_only {
             return Err(PersistenceError::ReadOnly);
         }
+        // WP3 2.1 fault injection (test-only seam; `fault` is None in
+        // production): simulate the commit append failing — the journal
+        // write errors out and NO in-memory state advances, so the prepared
+        // record stays unresolved for recovery to roll forward (§6.1 "no
+        // in-memory mutation after an append failure").
+        if self.fault == Some(FaultPoint::CommitAppendFails) {
+            return Err(PersistenceError::Io(
+                "fault injection: commit append failed".to_string(),
+            ));
+        }
         let writer = self.journal_mut()?;
         writer.append_committed(commit, generation, base_snapshot_id)?;
         self.committed_through_batch = self.committed_through_batch.max(commit.batch_id);
@@ -661,6 +688,15 @@ impl PersistenceManager {
     #[cfg(test)]
     pub fn force_checkpoint_deadline_for_test(&mut self) {
         self.checkpoint_interval = Duration::ZERO;
+    }
+
+    /// Test-only fault injection (WP3 2.1 crash-point suite): arm a fault
+    /// point so the next matching operation takes its failure path. The
+    /// setter is `#[cfg(test)]`, so production builds can never arm it (the
+    /// field stays `None`).
+    #[cfg(test)]
+    pub fn set_fault_for_test(&mut self, point: FaultPoint) {
+        self.fault = Some(point);
     }
 
     /// Enforce the 80 MiB retention cap (§4.1): a cap excess stops mutation
@@ -1235,6 +1271,82 @@ mod tests {
             "commit p95 {:.3} ms is pathological (> 200 ms)",
             p95
         );
+    }
+
+    #[test]
+    fn failed_commit_append_leaves_no_mutation_and_recovers() {
+        // WP3 increment 2.1 (crash-point suite): the commit-append FAILURE
+        // path (engine-level, via the test-only fault seam). A failed commit
+        // must leave NO in-memory mutation behind (§6.1) and the unresolved
+        // prepared record must recover by rolling forward — the journal keeps
+        // the prepared record, the failed commit never lands.
+        let world = TempWorld::new("commit_fail");
+        let key = b"block-key";
+        let pre = b"pre-bytes";
+        let post = b"post-bytes";
+        let mut stores_map = HashMap::new();
+        stores_map.insert((0u32, key.to_vec()), pre.to_vec());
+        let stores = ProbeStores(std::cell::RefCell::new(stores_map));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+
+        let delta = sample_delta(0, 1, 2);
+        let images = StoreImageList {
+            images: vec![StoreImage::new(
+                super::super::manifest::STORE_CLASS_MAP_BLOCK,
+                super::super::native_store::STORE_VERSION,
+                key.to_vec(),
+                pre.to_vec(),
+                post.to_vec(),
+            )
+            .unwrap()],
+        };
+        let payload = sample_prepared(&delta, &images);
+
+        let committed_before;
+        let intent_before;
+        let batch;
+        {
+            let mut manager = PersistenceManager::new(world.path());
+            manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+            batch = manager.allocate_batch_id();
+            manager.prepare_batch(batch, 1, 2, 0, &payload).unwrap();
+            committed_before = manager.committed_through_batch();
+            intent_before = manager.next_intent_id();
+            // Arm the fault: the commit append fails.
+            manager.set_fault_for_test(FaultPoint::CommitAppendFails);
+            let commit = CommitPayload {
+                batch_id: batch,
+                prepared_record_sha256: [0; SHA256_LEN],
+                rust_delta_sha256: sha256(&delta),
+                next_intent_id: 2,
+                poststate_manifest_hash: [0; SHA256_LEN],
+            };
+            let result = manager.commit_batch(&commit, 1, 0);
+            assert!(result.is_err(), "the faulted commit append must fail");
+            // No in-memory mutation after the append failure (§6.1).
+            assert_eq!(
+                manager.committed_through_batch(),
+                committed_before,
+                "a failed commit must not advance committed-through"
+            );
+            assert_eq!(
+                manager.next_intent_id(),
+                intent_before,
+                "a failed commit must not advance the intent high-water"
+            );
+        }
+
+        // Recovery: the prepared record is unresolved (the failed commit
+        // never landed) -> roll forward.
+        let mut manager = PersistenceManager::new(world.path());
+        let outcome = manager.recover(WorldOrigin::Existing, &probe).unwrap();
+        match outcome.status {
+            RecoveryStatus::Prepared { resolution, .. } => match &resolution {
+                PreparedResolution::RollForward { .. } => {}
+                other => panic!("expected RollForward, got {other:?}"),
+            },
+            other => panic!("expected Prepared after a failed commit, got {other:?}"),
+        }
     }
 
     #[test]
