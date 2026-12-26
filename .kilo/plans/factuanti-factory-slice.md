@@ -86,19 +86,29 @@ the stock client (and the test driver) observe input/output lists. **First step
 during implementation: reproduce with the driver + a nodemeta-trace to pin
 which of the two paths drops the broadcast**, then fix at that point.
 
-### B3 — `stack_max` mismatch (F03)  ·  simple
+### B3 — `stack_max` mismatch (F03)  ·  DEFERRED — not a slice blocker
 
-**Root cause.** Node-backed items register with `itemdef.stack_max = 99`
-hardcoded (`src/factuanti/node_registration.cpp:161`), while the Rust registry
-declares per-item limits (`factory_rust/src/content/items.rs`, e.g. 999). The
-FFI `ItemDefPod` already carries `stack_max` (`factory_rust/src/types.rs:133`)
-and plain items forward it (`node_registration.cpp:210`), but the node path
-does not. A 500-coal move into a 1-slot generator input therefore stops at 99.
+**Repro finding (corrects the original analysis).** The "500-coal move stops
+at 99" was a flawed premise: coal is a **plain** item (`items.rs` stack_max
+999, forwarded by the ITEM path `node_registration.cpp:210`), **not** a
+node-backed item — so coal is 999 natively, and the 99 in the cycle scenario
+was that scenario's own conservative hardcode, not an engine limit. The
+node-path `stack_max = 99` (`node_registration.cpp:161`) only affects
+**node-backed** items (stone, machines), which the factory slice never
+stack-moves in bulk (machines are placed one at a time; the slice moves
+coal/ore/ingots — all plain items at 999).
 
-**Fix.** Make the Rust registry the single source of truth: add `stack_max` to
-the Rust `NodeDef`/`NodeDefPod`, populate it from `items.rs`, and forward it in
-`nodeRegisterCallback` (replace the hardcoded `99`). Keep the consistency test
-(`registry_covers_every_engine_node`) green.
+**Decision.** B3 is a real *consistency* defect (node-backed items should take
+their limit from the Rust registry, not a hardcoded 99) but it does **not**
+block the factory slice. Defer it to a consistency follow-up: add `stack_max`
+to the Rust `NodeDef`/`NodeDefPod`, populate from the registry, forward in
+`nodeRegisterCallback`, keep `registry_covers_every_engine_node` green. (It
+also needs a content decision — the per-node stack_max source — so it is not
+a trivial change.)
+
+**Slice-relevant action instead:** the cycle scenario's coal load should move a
+real amount (coal is 999), not the conservative 99 — fixed when the scenario
+starts asserting production (step 4).
 
 ---
 
@@ -125,18 +135,22 @@ end-to-end (and the F09 rows flip to EXECUTED) once B1–B3 land.
 
 ## 4. Implementation order
 
-1. **B3 stack_max** (simplest, unblocks capacity moves) — Rust registry →
-   NodeDefPod → engine itemdef. Verify: a 500-coal move lands fully.
-2. **B2 machine-inventory broadcast** — reproduce with the driver + nodemeta
-   trace, pin the dropping path, fix the broadcast. Verify: the cycle driver
-   sees `gen_in`/`furn_in`/`furn_out` change.
-3. **B1 fuel through the batch** (design-sensitive) — emit the fuel hint, wire
-   it into `runDrainedBatch`, respect the §6.1 invariants. Verify: the
-   generator's native coal decreases + is journaled; no infinite fuel.
-4. **Wire + verify the slice** — the Tier-2 `cycle` scenario completes; the F09
-   production rows flip to EXECUTED.
+*(Revised after the repro: B3 is deferred — not a slice blocker.)*
 
-Steps 1–2 are low-risk; step 3 is the careful one (batch/generation semantics).
+1. **B2 machine-inventory broadcast** — repro done (the cycle driver sees
+   empty machine lists); pin the dropping path (inventory-action apply vs
+   batch apply), fix the broadcast. Verify: the cycle driver sees
+   `gen_in`/`furn_in`/`furn_out` change.
+2. **B1 fuel through the batch** (design-sensitive) — emit the fuel hint, wire
+   it into `runDrainedBatch`, respect the §6.1 invariants + no double-authority.
+   Verify: the generator's native coal decreases + is journaled; no infinite
+   fuel.
+3. **Wire + verify the slice** — the Tier-2 `cycle` scenario asserts real
+   production (move a realistic coal load — coal is 999 — ingots produced,
+   conservation holds); the F09 production rows flip to EXECUTED.
+
+B1 is the careful one (batch/generation semantics); B2 and the wiring are
+lower-risk. **B3 (stack_max consistency) is deferred** to a follow-up.
 
 ---
 
