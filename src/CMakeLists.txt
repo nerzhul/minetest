@@ -911,6 +911,43 @@ if(BUILD_SERVER)
 	endif()
 endif(BUILD_SERVER)
 
+# === Factuanti: F09 Tier-2 headless protocol-client driver (WP3) ===
+# A standalone test-harness peer that speaks the STOCK wire protocol against a
+# real factuantiserver (guide 11a F09 Tier-2). It links the Irrlicht-
+# independent engine core (EngineCommon) exactly like the server target:
+# IrrlichtMt headers only, no IrrlichtMt runtime, no GUI — and no factory_core
+# (the driver drives the simulation over the network, never in-process). The
+# stock client binary stays unmodified (11a F01/F09 rule).
+add_executable(factuanti_e2e_driver
+	test/factuanti_e2e_driver.cpp
+	content_mapnode.cpp
+	mapnode.cpp
+	nodedef.cpp
+	porting.cpp
+	translation.cpp
+)
+target_sources(factuanti_e2e_driver PRIVATE
+	$<TARGET_OBJECTS:EngineCommon>
+)
+# Headers-only IrrlichtMt usage (same pattern as the server target above).
+get_target_property(
+	IRRLICHT_INCLUDES_DRIVER IrrlichtMt::IrrlichtMt INTERFACE_INCLUDE_DIRECTORIES)
+target_include_directories(factuanti_e2e_driver PRIVATE ${IRRLICHT_INCLUDES_DRIVER})
+target_link_libraries(
+	factuanti_e2e_driver
+	${ZLIB_LIBRARIES}
+	${ZSTD_LIBRARY}
+	${SQLITE3_LIBRARY}
+	${JSON_LIBRARY}
+	${LUA_LIBRARY}
+	${LUA_BIT_LIBRARY}
+	lstrpack
+	sha256
+	${GMP_LIBRARY}
+	${PLATFORM_LIBS}
+)
+target_compile_definitions(factuanti_e2e_driver PRIVATE "MT_BUILDTARGET=2")
+
 # See issue #4638
 FILE(READ "${CMAKE_SOURCE_DIR}/src/unsupported_language_list.txt" GETTEXT_BLACKLISTED_LOCALES)
 STRING(REGEX REPLACE "\n" ";" GETTEXT_BLACKLISTED_LOCALES "${GETTEXT_BLACKLISTED_LOCALES}")

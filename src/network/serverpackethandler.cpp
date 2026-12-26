@@ -1263,6 +1263,16 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 		// native fallback below places them when this stays false.
 		bool lua_handled = false;
 
+		// Factuanti (F01, WP3 spike): native item registration does not sync
+		// core.registered_items, so the Lua callback lookup would fall
+		// through to the builtin default on_place (nodedef_default.on_place
+		// = core.item_place, builtin/game/item.lua) — which swallows the
+		// placement (it cannot see natively-registered defs) without placing
+		// anything. Route Factuanti placeable node items straight to the
+		// native fallback below, the documented design intent of this case.
+		const bool factuanti_native_item = selected_item.has_value() &&
+				factory_node_placeable(selected_item->name.c_str());
+
 		if (pointed.type == POINTEDTHING_OBJECT) {
 			// Right click object
 
@@ -1285,7 +1295,8 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 				return;
 
 			pointed_object->rightClick(playersao);
-		} else if (m_script->item_OnPlace(selected_item, playersao, pointed)) {
+		} else if (!factuanti_native_item &&
+				m_script->item_OnPlace(selected_item, playersao, pointed)) {
 			// Placement was handled in lua
 			lua_handled = true;
 

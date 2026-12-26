@@ -1,40 +1,53 @@
 #!/bin/bash
 # Factuanti — F09 Tier-2 stock-client end-to-end harness runner (guide 11a F09,
-# WP3 increment 3.6).
+# WP3 increment 3.6 + 0.1).
 #
 # Starts a REAL `factuantiserver` process on a throwaway world with the
 # `factuanti` game, waits for it to finish initialization (the server only
 # starts listening after Server::init() — which includes the Rust factory
 # core, the FactoryBridge and the NativePersistenceAdapter recovery — has
-# run), scans the log for Factuanti/server errors, records the result, and
-# shuts the server down cleanly.
+# run), seeds the test player's auth entry, scans the log for Factuanti/server
+# errors, runs the headless stock-protocol driver (`factuanti_e2e_driver`)
+# against the real server, records the results, and shuts the server down
+# cleanly.
 #
-# This is the Tier-2 foundation: a real server process + the real game running
-# together. The scripted STOCK-CLIENT scenarios (place a node through
-# INTERACT_PLACE, open a machine formspec, drag a transfer, restart at a crash
-# point) that flip the Tier-2 matrix rows are the remaining piece: they need a
-# headless/protocol client that can drive Factuanti input (the stock client
-# stays unmodified — 11a F01/F09 rule). See the "Remaining" note printed at the
-# end. The harness is structured so those scenarios plug in as additional
-# recorded steps without changing the server-side contract.
+# The driver is the Tier-2 client: it speaks the stock Luanti wire protocol
+# (handshake, SRP, join, INTERACT_PLACE, inventory observation) reusing the
+# engine's own network stack without IrrlichtMt/GUI, so the stock client
+# binary stays unmodified (11a F01/F09 rule). The spike scenario (connect +
+# join + place + authoritative confirmation) is increment 0.1; the remaining
+# 11a F09 acceptance scenarios (increments 1.1–1.3) plug in as additional
+# driver scenarios recorded in the same results log.
 #
 # Usage: util/test_factuanti_e2e.sh
-# Env:   FACTUANTI_SERVER (server binary), FACTUANTI_GAMEID (default: factuanti)
+# Env:   FACTUANTI_SERVER (server binary), FACTUANTI_DRIVER (driver binary),
+#        FACTUANTI_GAMEID (default: factuanti), FACTUANTI_PORT
 
 set -u
 
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$dir/.."
 server=${FACTUANTI_SERVER:-$root/bin/factuantiserver}
+driver=${FACTUANTI_DRIVER:-$root/bin/factuanti_e2e_driver}
 gameid=${FACTUANTI_GAMEID:-factuanti}
 # A free-ish port; the server binds it for the run.
 port=${FACTUANTI_PORT:-39253}
+# The stock-protocol test peer's identity. The auth entry is seeded with the
+# SAME password so the driver logs in through the real SRP path (the auth
+# database is opened at server start, so the seed must precede the server).
+# 'interact' gates INTERACT/inventory actions; 'give' gates the builtin's
+# /giveme chat command (builtin/game/chat.lua — it shadows the server's
+# native /giveme handler).
+driver_name=E2eDriver
+driver_password=e2e-secret
+driver_privs=interact,give,privs
 
 results="$root/tests/factuanti_e2e_results.log"
 log="$root/tests/factuanti_e2e_server.log"
 mkdir -p "$root/tests"
 
 [ -x "$server" ] || { echo "server binary not found or not executable: $server"; exit 1; }
+[ -x "$driver" ] || { echo "driver binary not found or not executable: $driver"; exit 1; }
 
 worldpath="$(mktemp -d "${TMPDIR:-/tmp}/factuanti_e2e_t2.XXXXXX")"
 cleanup() {
@@ -47,8 +60,20 @@ trap cleanup EXIT
 
 echo "== Factuanti F09 Tier-2 harness =="
 echo "server : $server"
+echo "driver : $driver"
 echo "gameid : $gameid"
 echo "world  : $worldpath"
+
+# Seed the test player's auth entry BEFORE the server starts (the auth
+# database is opened — and its entries cached — at startup). Fresh worlds use
+# the sqlite3 auth backend; the driver seeds <world>/auth.sqlite with the
+# engine's exact schema, leaving world.mt untouched so the F08 FreshStart
+# path (no world.mt = proven-new-world) stays intact.
+if ! "$driver" --seed-auth "$worldpath" "$driver_name" "$driver_password" \
+		"$driver_privs"; then
+	echo "auth seed failed"
+	exit 1
+fi
 
 # Start the real server. stdout+stderr are captured; the server runs in the
 # foreground of this subshell so we can wait on it and then terminate it.
@@ -77,6 +102,7 @@ while [ "$n" -gt 0 ]; do
 done
 
 status=FAIL
+driver_status=SKIP
 if [ "$ready" -eq 1 ]; then
 	# Initialization completed. Fail the run on any Factuanti/server error in
 	# the log (a Factuanti core/bridge/persistence failure logs at error level).
@@ -85,6 +111,22 @@ if [ "$ready" -eq 1 ]; then
 		echo "error detected during initialization"
 	else
 		status=PASS
+		# The headless stock-protocol client now drives the real server:
+		# handshake → SRP login → join → /giveme → INTERACT_PLACE → the
+		# authoritative TOCLIENT_ADDNODE confirmation + inventory consumption
+		# (WP3 increment 0.1 spike). The driver records its own run line in
+		# the results log (the harness contract: a row flips to EXECUTED only
+		# with a recorded run).
+		echo "== driver scenario: spike-place =="
+		if "$driver" --host 127.0.0.1 --port "$port" \
+				--name "$driver_name" --password "$driver_password" \
+				--scenario spike --results-log "$results"; then
+			driver_status=PASS
+		else
+			driver_status=FAIL
+			echo "driver scenario FAILED (see output above)"
+		fi
+		[ "$driver_status" = PASS ] || status=FAIL
 	fi
 else
 	echo "server did not reach the listening state within the timeout"
@@ -94,10 +136,10 @@ fi
 # its run is recorded here).
 {
 	echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) tier2 server-boot ==="
-	echo "gameid=$gameid port=$port result=$status"
+	echo "gameid=$gameid port=$port result=$status driver=$driver_status"
 } >>"$results"
 
-echo "result : $status"
+echo "result : $status (driver: $driver_status)"
 echo "log    : $log"
 echo "results: $results"
 
@@ -109,12 +151,15 @@ fi
 
 cat <<'EOF'
 
-NOTE (remaining Tier-2 work — WP3 increment 3.6):
-  The real server + game boot is proven above. The scripted STOCK-CLIENT
-  scenarios that flip the Tier-2 matrix rows (F01 client prediction, F04 step-2
-  capacity) still need a headless/protocol client that can drive Factuanti
-  input (INTERACT_PLACE placement, machine formspec submit, belt transfer
-  drag, restart-at-crash-point). The stock client stays UNMODIFIED (11a
-  F01/F09 rule); plug those scenarios in as additional recorded steps here.
+NOTE (Tier-2 status — WP3):
+  The headless stock-protocol client (bin/factuanti_e2e_driver) now runs the
+  full chain against the real server: Luanti handshake, SRP login, join,
+  /giveme, INTERACT_PLACE and the authoritative TOCLIENT_ADDNODE placement
+  confirmation (increment 0.1 spike — recorded in the results log above).
+  Remaining Tier-2 scenarios (increments 1.1–1.3): the 11a F09 stock-client
+  acceptance matrix (fill/hold cycle, drag mid-cycle, chest-through-belt,
+  edit-during-production), the F01 client-prediction row and the F04 step-2
+  capacity proofs plug in as additional driver scenarios recorded here — the
+  stock client stays UNMODIFIED (11a F01/F09 rule).
 EOF
 exit 0

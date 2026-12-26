@@ -1,0 +1,195 @@
+# WP3-T2 — F09 Tier-2 stock-client keystone + F08 hardening + real-path proofs
+
+**Goal (achievable, will not stop until reached):** unlock the next large
+autonomous block of Factuanti development by (1) building the F09 **Tier-2
+stock-client harness** — the keystone that unblocks F04 step 2 (real-bridge
+capacity proofs), the F01 "client prediction" row, and the real-path proofs
+the roadmap repeatedly marks "remains" for F01/F02/F03/F05; (2) hardening
+**F08 persistence** (engine-level crash-point suite, legacy-world migration
+importer, measured I/O targets); and (3) landing the **real-path proofs** that
+run on the now-complete Tier-1 fixture (F05 real `MEET_ADDNODE` fuel flow, F02
+legacy-path reconciliation). Every increment ends with its row EXECUTED
+(recorded run) or a concrete, source-cited reason it is genuinely intractable
+(then an honest placeholder).
+
+## Why this bundle (the unlock)
+
+- The roadmap records "real-path proof remains" for F01/F02/F03/F05 and
+  **F04 step 2 (real-bridge capacity proofs) is BLOCKED on the WP3 F09
+  Tier-2/3 harness** (`factuanti-wp2-f04-f02-hardening.md` increment 4.2).
+  Tier-2 is the single keystone that unblocks all of them at once.
+- The Tier-2 server-side foundation already exists (`util/test_factuanti_e2e.sh`,
+  increment 3.6: starts a real `factuantiserver` + the real game, scans the log,
+  records the result). The missing piece is the **headless/protocol client** that
+  drives Factuanti input; the protocol building blocks are separable from the GUI
+  (`NetworkPacket`, `clientopcodes.cpp`/`serveropcodes.cpp`, `PeerHandler`), so a
+  protocol-faithful test client can be built **without modifying the stock client**
+  (the 11a F01/F09 rule).
+- The F08 remainders (crash-point suite, legacy importer, I/O measurements) and
+  the Tier-1 real-path proofs are well-specified engineering on landed cores —
+  no game-design decisions, fully autonomous.
+- This is the acceptance foundation for the WP6 survival slice (the playable
+  milestone): a stock-client scenario has never run; this plan changes that.
+
+## Current state (audit)
+
+- **Tier-1 COMPLETE** (the just-landed WP3 Tier-1 matrix completion): 21 Tier-1
+  rows EXECUTED through the real `Server` handlers / map-event path / real
+  `ServerMap` + the F07 honest placeholder (injective deposit model). The e2e
+  fixture generates genuine flat-mapgen blocks and registers production players.
+- **Tier-2 foundation** (increment 3.6): `util/test_factuanti_e2e.sh` starts a
+  real server + game and records a result; NO stock-client scenario has run.
+- **F08 core** landed (WP1): journal writer/scanner/compaction, snapshot codec,
+  §6.1 recovery engine, migration chain (`migrate.rs`), manager, FFI batch
+  surface, C++ adapter + Server wiring; live-server lifecycle proven. Remain:
+  engine crash-point suite (one decision-table row executed), legacy importer,
+  measured I/O.
+- **F04 step 2** BLOCKED on Tier-2. **F05** real `MEET_ADDNODE` proof remains.
+  **F02** legacy-path deletion (step 7) DEFERRED — the batch must reconcile
+  native inventory into the mirrors first.
+
+## Increments (execute in order, persist through each)
+
+### Phase 0 — Tier-2 de-risk spike
+
+#### Increment 0.1 — headless protocol client spike
+- Build a minimal headless client tool (e.g. `src/test/factuanti_e2e_driver.cpp`
+  + a `util/` runner hook) that reuses the engine `NetworkPacket` + opcode
+  serialization + connection/`PeerHandler` code WITHOUT IrrlichtMt/GUI.
+- Prove the chain: connect to a real `factuantiserver` (temp world, `factuanti`
+  game), complete the Luanti handshake (TOSERVER_INIT/INIT2, hello, auth,
+  media-accept), join, send ONE `INTERACT_PLACE` (place a node), and receive the
+  server's placement confirmation.
+- **Decision gate:** if connect + join + place works → Phase 1 proceeds with the
+  protocol-faithful client (it speaks the stock protocol; the stock client's game
+  logic stays unmodified, satisfying the acceptance rule). If the handshake is
+  infeasible headlessly → evaluate the alternative (the real `bin/factuanti`
+  under a dummy video driver + scripted input) and record the decision; if both
+  are infeasible, Phases 2–3 proceed alone (still substantial) and Tier-2 stays
+  an honest placeholder with the cited blocker.
+- **Done:** the spike runs against a real server and records connect + join +
+  place; the Tier-2 client approach is decided and cited.
+
+### Phase 1 — Tier-2 stock-client scenarios (unblocks F04 step 2 + F01)
+
+#### Increment 1.1 — protocol client + stock acceptance scenarios
+- Complete the client (handshake, auth, media, gameplay packet send/receive).
+- Drive the guide 11a F09 stock-client acceptance scenarios (11a:552): fill an
+  output and hold a cycle; drag inputs mid-cycle; fill a chest through a belt;
+  edit inventories during production. Each asserts the authoritative result —
+  no item vanishes or duplicates, and the authoritative result is what the
+  client receives.
+- **Done:** the scenarios run against a real server via the client and are
+  recorded (the harness contract: a row flips to EXECUTED only with a recorded run).
+
+#### Increment 1.2 — F01 client-prediction row (Tier-2)
+- Execute "F01 client prediction matches server placement" (Tier-2): the client
+  places a node, predicts, and the prediction is verified against the server's
+  authoritative result. Plus a Tier-2 restart-at-journal-crash-point variant.
+- **Done:** the F01 Tier-2 row is EXECUTED with a recorded run.
+
+#### Increment 1.3 — F04 step 2 real-bridge capacity proofs (unblocks WP2 4.2)
+- Execute the WIP stack/output capacity proofs through the REAL `FactoryBridge`
+  + the Tier-2 harness (WP2 increment 4.2): stack limits, container capacities,
+  backpressure, id rules — proven against the stock-client contract.
+- **Done:** F04 step 2 is no longer BLOCKED; the capacity proofs are EXECUTED.
+
+### Phase 2 — F08 persistence hardening (parallel, low-risk)
+
+#### Increment 2.1 — engine-level crash-point suite
+- Extend the 3.4 fault-injection harness to engine-level crashes at EVERY save
+  point (11a:549): after baseline flush, after prepare, during the map-database
+  save, during the player-database save, before/during/uncertain commit append,
+  after commit append, during mirror/generation close + stock publication, during
+  checkpoint/truncation, and during recovery. Verify the §6.1 decision table, one
+  commit record/close, no in-memory mutation after an append failure, and
+  committed-record recovery without a second append/close after a post-commit
+  failure. Verify conservation for transfers, extraction, deposit decrement/output
+  and milestone delivery (11a:549).
+- **Done:** the crash-point suite is EXECUTED beyond the single prepared/commit
+  roll-forward row; the roadmap's "engine crash-point tests (one row executed)"
+  remainder closes.
+
+#### Increment 2.2 — legacy-world migration importer
+- Land the importer that migrates existing (pre-Rust) worlds — currently
+  quarantined read-only — onto the Rust persistence format, reusing the
+  `migrate.rs` typed `migrate_vN_to_vN+1` chain. Ambiguous native/Rust mismatch
+  follows the §6.1 recovery table or enters read-only quarantine; never guess
+  (11a:71).
+- **Done:** legacy worlds migrate (or conservatively quarantine) under test; the
+  roadmap's "legacy-world migration importer" remainder closes.
+
+#### Increment 2.3 — measured I/O targets
+- Benchmarks proving the roadmap §Bandwidth targets (11a:559): at most 20
+  ordinary durable commits/s at 20 TPS; ordinary commit p95 < 10 ms;
+  checkpoint/compaction p95 < 50 ms reported separately; no persistence-induced
+  tick over 50 ms.
+- **Done:** the targets are measured and met (or an honest, cited delta with the
+  bottleneck identified).
+
+### Phase 3 — real-path proofs on the Tier-1 fixture (parallel, low-risk)
+
+#### Increment 3.1 — F05 real MEET_ADDNODE fuel flow
+- Prove the fueled-generator/boiler path through REAL map events on the Tier-1
+  fixture: place the boiler/generator via the real `MEET_ADDNODE`, fuel it, and
+  verify the power/fluid output — the "real MEET_ADDNODE proof remains" for F05.
+- **Done:** the F05 real-path proof is EXECUTED.
+
+#### Increment 3.2 — F02 legacy-path reconciliation
+- Verify the batch reconciles native inventory into the mirrors so the deferred
+  F02 step 7 (legacy submit/mirror deletion) can proceed; land the reconciliation
+  proof or document the precise remainder.
+- **Done:** the reconciliation is proven (or the remainder is cited), unblocking
+  the F02 legacy-path deletion.
+
+## Dependencies
+
+- Phase 1 depends on Phase 0 (the spike decides the client approach).
+- Phase 2 is independent of Phases 0–1 (parallelizable).
+- Phase 3 depends only on the landed Tier-1 fixture (parallelizable).
+- F04 step 2 (1.3) depends on Phase 1 (the Tier-2 harness).
+- WP2 increment 2.3 (legacy submit/mirror deletion) should land AFTER 3.2
+  (reconciliation), per the stock-client-harness plan §4.
+
+## Out of scope (needs a production/design decision — NOT autonomous)
+
+- **F07 deposit-model** (shared deposits → the literal two-miner row) and
+  **node→stone transition** (needs engine content ids) + F16 visual-stage nodes.
+- **WP5** (F10 progression enforcement, F11 recipe capacity) — game design
+  (tech tree, unlocks, recipe chains).
+- Stock-client GUI automation as the PRIMARY path (the real client under a dummy
+  driver is a stretch ALTERNATIVE only if the 0.1 spike rules out the
+  protocol-faithful client).
+
+## Discipline
+
+- Do not revert a working increment to "clean up"; fix forward.
+- Each increment ends with its row EXECUTED (recorded run) or a concrete,
+  source-cited reason it is genuinely intractable (then an honest placeholder).
+- Commit per landed increment (Conventional Commit, `(WP3)` suffix,
+  `Co-authored-by: Qwen4-35B-A3B <noreply@local>`), preserving identity. Never push.
+
+## Verification (gates, per increment + at close)
+
+- **Rust:** `cargo fmt`, `cargo build --all-targets`, `cargo clippy`,
+  `cargo audit`, `cargo test` — zero warnings, all green.
+- **C++:** rebuild `factuantiserver`; `[factuanti]` + `[factuanti_e2e]` + the
+  full suite green; client target compiles.
+- **Tier-2:** `util/test_factuanti_e2e.sh` runs the driver/client against a real
+  server; scenarios are recorded (a row flips to EXECUTED only with a recorded run).
+- **I/O:** the 2.3 benchmarks report the p95/throughput targets.
+- **Close:** every Tier-2 row this plan targets is EXECUTED or an honest cited
+  placeholder; F04 step 2 is unblocked; the F08 remainders close; a stock-client
+  scenario has run for the first time.
+
+## Suggested execution order
+
+0.1 (spike) → Phase 1 (1.1 → 1.2 → 1.3) ∥ Phase 2 (2.1 → 2.2 → 2.3) ∥
+Phase 3 (3.1 → 3.2). Phase 0 first (it decides the riskiest, highest-unlock
+piece); Phases 2–3 can run in parallel with it since they need no Tier-2.
+
+## Status (proposed — not started)
+
+Newly proposed after the WP3 Tier-1 matrix completion landed (21 rows EXECUTED,
+all gates green). Awaiting go-ahead; Phase 0.1 (the de-risk spike) is the first
+action.
