@@ -188,8 +188,55 @@ legacy-path reconciliation). Every increment ends with its row EXECUTED
 Phase 3 (3.1 → 3.2). Phase 0 first (it decides the riskiest, highest-unlock
 piece); Phases 2–3 can run in parallel with it since they need no Tier-2.
 
-## Status (proposed — not started)
+## Status (in progress — Phase 0 + Phase 1 machinery landed)
 
-Newly proposed after the WP3 Tier-1 matrix completion landed (21 rows EXECUTED,
-all gates green). Awaiting go-ahead; Phase 0.1 (the de-risk spike) is the first
-action.
+**Decision gate (increment 0.1) — RESOLVED: protocol-faithful client.** The
+headless driver (`bin/factuanti_e2e_driver`, `src/test/factuanti_e2e_driver.cpp`)
+reuses the engine `NetworkPacket`/MTP `Connection`/opcode serialization/SRP
+stack with NO IrrlichtMt runtime and NO GUI; the stock client binary stays
+unmodified (11a F01/F09 rule). It connects to a real `factuantiserver`,
+completes the Luanti handshake (INIT/HELLO → SRP login → AUTH_ACCEPT/INIT2 →
+definitions → CLIENT_READY), joins, and drives Factuanti input. Phase 1
+proceeds with this client.
+
+**Increment 0.1 — EXECUTED (recorded run).** `util/test_factuanti_e2e.sh`
+seeds the sqlite3 auth DB (SRP verifier + `interact,give,privs`), boots a real
+server, and the driver runs the spike: join → `/giveme` → `INTERACT_PLACE` →
+the authoritative `TOCLIENT_ADDNODE` confirmation + inventory consumption.
+Recorded PASS in `tests/factuanti_e2e_results.log`. Also fixed the live-server
+F01 gap: `item_OnPlace` is now gated for Factuanti placeable items
+(`serverpackethandler.cpp`) so the native placement fallback runs (the builtin
+default `on_place` previously swallowed placements of natively-registered
+items). Commit `2bbf967ac`.
+
+**Increment 1.1 — machinery EXECUTED; production sub-row a cited placeholder.**
+The client now does name-based inventory tracking, `TOSERVER_INVENTORY_ACTION`
+moves (`MoveSomewhere` for auto-slot — a plain `Move` with `to_i<0` is rejected
+by `IMoveAction::apply`), machine formspec open/submit (`recipe_list=CHG:1`),
+and `NODEMETA_CHANGED` observation. The F09 cycle scenario (generator+furnace,
+feed, recipe submit, mid-cycle drag, inventory edit) asserts the OBSERVABLE
+contract: placement confirmations, player-side conservation of every move, and
+the live machine-formspec stream. Recorded PASS. Commit `e22ba9298`.
+
+**Tier-2 findings (defects surfaced by the harness — F04/F05 core, outside this
+WP3 harness scope; the production/output row stays an honest placeholder until
+they land):**
+1. **Generator fuel is not delta-applied.** `factory_rust/src/sim/mod.rs`
+   `update_coal_generators()` consumes fuel from the Rust mirror via
+   `consume_fuel()` WITHOUT emitting an `InventoryTake` delta, so the burn never
+   reaches the native nodemeta; the ~2 Hz native→Rust sync
+   (`sync_machine_inventories`) rolls the mirror back. The generator never
+   establishes a trusted power output (the furnace formspec reads
+   `State: No Power!`), so the smelt cycle cannot complete over the protocol.
+2. **Machine nodemeta inventories are not client-broadcast.** Inventory-action
+   edits to a machine nodemeta are not sent as `TOCLIENT_NODEMETA_CHANGED`, so
+   the client cannot authoritatively observe a machine input/output list (this
+   run observed `gen_in=0`, `furn_in_ore=0` despite the moves landing).
+3. **`stack_max` mismatch.** The engine registers node items with
+   `stack_max=99` (`src/factuanti/node_registration.cpp`), while the Rust
+   registry declares 999 (`factory_rust/src/content/items.rs`) — the native
+   inventory enforces 99, so a 500-coal move only partially lands.
+
+Remaining: 1.2 (F01 prediction row + restart-at-crash-point variant), 1.3 (F04
+step-2 capacity proofs), Phase 2 (F08 crash-point suite / legacy importer / I/O
+targets), Phase 3 (F05 real `MEET_ADDNODE` fuel flow, F02 reconciliation).
