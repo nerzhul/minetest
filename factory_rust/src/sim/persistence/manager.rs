@@ -1080,6 +1080,51 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_crash_recovers_from_checkpointed_state() {
+        // WP3 increment 2.1 (crash-point suite): crash AFTER a checkpoint /
+        // compaction — maybe_checkpoint wrote the new snapshot AND replaced
+        // the journal with a compacted image bound to it. Recovery must load
+        // the checkpointed state (the new snapshot + compacted journal),
+        // never a fresh start and never a quarantine (§6.1
+        // checkpoint/truncation row).
+        let world = TempWorld::new("checkpoint_crash");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        {
+            let mut manager = PersistenceManager::new(world.path());
+            manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+            // Force the checkpoint deadline and run the checkpoint.
+            manager.force_checkpoint_deadline_for_test();
+            let ran = manager
+                .maybe_checkpoint(Vec::new(), &DurableHashManifest::new(), Instant::now())
+                .unwrap();
+            assert!(ran, "the forced deadline checkpoints");
+            // Crash: drop the manager after the checkpoint is durable.
+        }
+
+        let mut manager = PersistenceManager::new(world.path());
+        let outcome = manager.recover(WorldOrigin::Existing, &probe).unwrap();
+        match outcome.status {
+            RecoveryStatus::Loaded {
+                snapshot, deltas, ..
+            } => {
+                assert!(
+                    deltas.is_empty(),
+                    "the compacted journal carries no records above the \
+                     snapshot"
+                );
+                let snap = snapshot.expect("the checkpointed snapshot loads");
+                assert_eq!(snap.snapshot_id, 1);
+            }
+            other => panic!("expected Loaded from the checkpoint, got {other:?}"),
+        }
+        assert!(
+            !manager.is_read_only(),
+            "a valid checkpoint never quarantines"
+        );
+    }
+
+    #[test]
     fn retention_accounting_covers_all_three_files() {
         let world = TempWorld::new("retention");
         let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
