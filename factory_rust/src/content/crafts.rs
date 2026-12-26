@@ -51,10 +51,18 @@ fn craft(output: &str, output_count: u16, inputs: &[(&str, u16)]) -> CraftDef {
 pub fn load_all_crafts() -> Vec<CraftDef> {
     vec![
         // --- Tier-1 stone bootstrap (F06). Guide ×10/×12 capped at the grid. ---
+        // The engine resolves shapeless recipes by LAST registration when two
+        // recipes share an input multiset (CraftDefManager::getCraftResult
+        // walks the hash collisions back-to-front at equal priority), so every
+        // recipe needs a UNIQUE input multiset or the earlier one is
+        // uncraftable. The guide's ×8/×8 and ×9/×9 pairs collided; the counts
+        // below are tuned unique (chest is the simplest container, the
+        // purifier sits on the first-ingot critical path, the generator stays
+        // the grid-max power source).
         craft("factuanti:furnace_mk1", 1, &[("factuanti:stone", 8)]),
-        craft("factuanti:chest", 1, &[("factuanti:stone", 8)]),
+        craft("factuanti:chest", 1, &[("factuanti:stone", 4)]),
         craft("factuanti:generator_coal", 1, &[("factuanti:stone", 9)]),
-        craft("factuanti:purifier_mk1", 1, &[("factuanti:stone", 9)]),
+        craft("factuanti:purifier_mk1", 1, &[("factuanti:stone", 6)]),
         // --- Component hand-crafts (break the assembler<->electronics cycle:
         // gear/wire come from plates, never from a machine output). ---
         craft("factuanti:gear", 2, &[("factuanti:iron_plate", 1)]),
@@ -89,7 +97,10 @@ pub fn load_all_crafts() -> Vec<CraftDef> {
                 ("factuanti:copper_plate", 2),
             ],
         ),
-        craft("factuanti:pipe", 2, &[("factuanti:iron_plate", 1)]),
+        // Unique multiset: the hand-craft gear owns iron_plate×1; the pipe
+        // costs two plates (same last-registered-wins ambiguity as the
+        // Tier-1 pairs above).
+        craft("factuanti:pipe", 2, &[("factuanti:iron_plate", 2)]),
         craft(
             "factuanti:steam_turbine",
             1,
@@ -281,6 +292,41 @@ mod tests {
             assert_eq!(c.inputs.len(), 1, "{name} is single-input stone");
             assert_eq!(c.inputs[0].0, "factuanti:stone");
             assert!(c.inputs[0].1 >= 1 && c.inputs[0].1 <= MAX_CRAFT_INPUTS);
+        }
+    }
+
+    #[test]
+    fn early_game_recipes_have_unique_input_multisets() {
+        // The engine resolves shapeless recipes by LAST registration when two
+        // recipes share an input multiset (CraftDefManager::getCraftResult
+        // walks the hash collisions back-to-front at equal priority), so an
+        // ambiguous pair makes the earlier recipe uncraftable through the
+        // craft grid. The early-game acquisition set (Tier-1 bootstrap +
+        // component hand-crafts + the first automation machine) must be
+        // unambiguous.
+        let crafts = load_all_crafts();
+        let mut seen: Vec<(Vec<(String, u16)>, String)> = Vec::new();
+        for name in [
+            "factuanti:furnace_mk1",
+            "factuanti:chest",
+            "factuanti:generator_coal",
+            "factuanti:purifier_mk1",
+            "factuanti:gear",
+            "factuanti:wire",
+            "factuanti:belt_mk1",
+            "factuanti:pipe",
+            "factuanti:miner_mk1",
+        ] {
+            let c = crafts.iter().find(|c| c.output == name).expect(name);
+            let mut sig = c.inputs.clone();
+            sig.sort();
+            for (other_sig, other_name) in &seen {
+                assert_ne!(
+                    &sig, other_sig,
+                    "{name} collides with {other_name} (same input multiset)"
+                );
+            }
+            seen.push((sig, name.to_string()));
         }
     }
 

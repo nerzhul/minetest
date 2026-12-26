@@ -30,6 +30,7 @@
 #include "serverenvironment.h"
 #include "servermap.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace factuanti {
@@ -197,14 +198,28 @@ uint8_t NativePersistenceAdapter::captureMapBlock(const uint8_t *key,
 				}
 				std::vector<uint8_t> prefix;
 				posKeyPrefix(p, prefix);
-				// String fields.
+				// String fields. Sorted by name: the Rust store's canonical
+				// encoding sorts the metadata keys (MapBlockStore::
+				// canonical_bytes), so the provider must encode them in the
+				// same order — otherwise a batch that ADDS deposit fields
+				// (F07 first-use init) predicts a postimage hash the
+				// readback can never match and the dig never commits.
 				const StringMap &fields = meta->getStrings(nullptr);
-				for (const auto &field : fields) {
+				std::vector<const StringMap::value_type *> sorted_fields;
+				sorted_fields.reserve(fields.size());
+				for (const auto &field : fields)
+					sorted_fields.push_back(&field);
+				std::sort(sorted_fields.begin(), sorted_fields.end(),
+						[](const StringMap::value_type *a,
+								const StringMap::value_type *b) {
+							return a->first < b->first;
+						});
+				for (const auto *field : sorted_fields) {
 					std::vector<uint8_t> meta_key = prefix;
 					meta_key.insert(meta_key.end(),
-							field.first.begin(), field.first.end());
-					const std::vector<uint8_t> value(field.second.begin(),
-							field.second.end());
+							field->first.begin(), field->first.end());
+					const std::vector<uint8_t> value(field->second.begin(),
+							field->second.end());
 					m_meta_keys.push_back(std::move(meta_key));
 					m_meta_values.push_back(value);
 				}
@@ -949,7 +964,13 @@ uint32_t NativePersistenceAdapter::applyMetaWrites(const FactoryMetaWritePod *wr
 		}
 		NodeMetadata *meta = map.getNodeMetadata(pos);
 		if (!meta) {
-			continue;
+			// F07: a freshly generated deposit has NO metadata until the
+			// first batch writes the deposit counter — create it (the
+			// machine-inventory path does the same). Silently skipping the
+			// write here would leave the node uninitialized, fail the
+			// readback verification and never commit the dig.
+			meta = new NodeMetadata(m_env->getGameDef()->getItemDefManager());
+			map.setNodeMetadata(pos, meta);
 		}
 		// The value is the NUL-terminated field value; value_len bytes are
 		// the intended payload (the decimal deposit counter), clamped to the

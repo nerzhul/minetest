@@ -4991,7 +4991,12 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                         String::from_utf8_lossy(&mw.key[..end]).into_owned()
                     };
                     let meta_key = block_store_list_name(mpos, &field_name);
-                    let n = (mw.value_len as usize).min(16);
+                    // The value buffer is 32 bytes (FactoryMetaWritePod);
+                    // clamping at 16 would truncate longer values (e.g. the
+                    // 17-byte "factuanti:ore_coal" ore_type) and the
+                    // predicted postimage would never match the applied
+                    // native write (the readback verification would fail).
+                    let n = (mw.value_len as usize).min(32);
                     let value_bytes = mw.value[..n].to_vec();
                     match store.metadata.iter_mut().find(|(k, _)| *k == meta_key) {
                         Some((_, v)) => *v = value_bytes,

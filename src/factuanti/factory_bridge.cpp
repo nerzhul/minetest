@@ -268,14 +268,26 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 	case DTP_BELT_VISUAL_UPDATE: {
 		// Phase 3 : représentation visuelle simple — le nombre d'items
 		// est stocké dans la meta du node (la texture du belt pourra
-		// être changée en fonction, phase 4). Pas d'événement/dirty flag :
-		// les items vit dans le core Rust (pas de persistance phase 3).
+		// être changée en fonction, phase 4). La meta est créée à la
+		// volée (un belt neuf n'en a pas) et un événement de changement
+		// n'est émis que lorsque le compte change — le client (et les
+		// scenarii Tier-2) peuvent ainsi observer l'occupation du belt.
 		const BeltVisualPayloadPod &p = delta.payload.belt_visual;
 		NodeMetadata *meta = map.getNodeMetadata(pos);
-		if (meta) {
-			meta->setString("belt_items", itos(p.item_count));
-			meta->setString("belt_first_item", itos(p.first_item_id));
+		if (!meta) {
+			meta = new NodeMetadata(
+					env->getGameDef()->getItemDefManager());
+			map.setNodeMetadata(pos, meta);
 		}
+		const std::string items = itos(p.item_count);
+		if (meta->getString("belt_items") != items) {
+			meta->setString("belt_items", items);
+			MapEditEvent event;
+			event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
+			event.setPositionModified(pos);
+			map.dispatchEvent(event);
+		}
+		meta->setString("belt_first_item", itos(p.first_item_id));
 		break;
 	}
 	case DTP_FLUID_STATE_CHANGE: {

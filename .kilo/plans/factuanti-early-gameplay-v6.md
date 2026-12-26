@@ -1,6 +1,9 @@
-# Factuanti — Early-game gameplay slice (mapgen v6): PROPOSED
+# Factuanti — Early-game gameplay slice (mapgen v6): IMPLEMENTED (increments 0–3)
 
-**Status:** PROPOSED — for review. Not started.
+**Status:** IMPLEMENTED — increments 0–3 landed (driver scenarios `survival_bootstrap` +
+`survival_automation` in `src/test/factuanti_e2e_driver.cpp`, harness wiring in
+`util/test_factuanti_e2e.sh`, `games/factuanti/SURVIVAL.md` rewritten). Increment 4 (the
+human Tier-3 run) is the user's manual acceptance — the guide is ready.
 **Goal:** a *playable early-game survival loop* on the v6 world that the user tests
 themselves with the stock client, building on the landed factory slice. The player
 spawns, gathers stone/coal/iron by hand, crafts the Tier-1 bootstrap (furnace,
@@ -136,3 +139,70 @@ Milestones the user can play with the stock client on `make factuanti-testworld`
   short prospecting walk? (Decided by the increment-0 spike.)
 - **Driver vs hand:** should the acceptance be the Tier-2 driver scenario (automated,
   reproducible) or the hand run (the real Tier-3 test)? The plan does both.
+## 7. Implementation results (increments 0–3 landed)
+
+**Increment 0 (spike):** the `survival_bootstrap` Tier-2 scenario reproduces the survival
+path end-to-end on a fresh v6 world (no `/give`, no creative, no direct FFI). The spike
+found and the following increments fixed, in order:
+
+1. **Dig routing (F05/F07):** the builtin `nodedef_default.on_dig`/`on_punch` fallback
+   (`core.node_dig`) intercepted every dig of a native Factuanti node — removing ore nodes
+   and dropping the node item, so the F07 drained-batch codec never ran. `INTERACT_DIGGING_*`
+   and `INTERACT_START_DIGGING` now route native nodes past the Lua fallback to the native
+   dig (`src/network/serverpackethandler.cpp`), mirroring the INTERACT_PLACE native
+   fallback.
+2. **Deposit metadata creation (F07):** `applyMetaWrites` skipped nodes without metadata —
+   a fresh deposit never got its counter, the readback verification failed and no batch
+   committed (and the unresolved prepared record then poisoned the journal for the session).
+   Metadata is now created on demand (`src/factuanti/persistence.cpp`).
+3. **Meta value truncation:** the Rust postimage fold clamped metadata values at 16 bytes;
+   `ore_type` ("factuanti:ore_coal" = 17 bytes) truncated → predicted postimage never
+   matched the applied native write → readback failure. The fold now uses the full 32-byte
+   buffer (`factory_rust/src/ffi.rs`).
+4. **Craft-grid registration:** the F06 set had input-multiset collisions (furnace/chest
+   both 8 stone; generator/purifier both 9 stone; gear/pipe both 1 plate). The engine
+   resolves shapeless ties by LAST registration (`src/craftdef.cpp` `getCraftResult`), so
+   the earlier recipes were uncraftable. Tier-1 counts are now unique (chest 4, purifier 6,
+   pipe 2 plates; furnace 8 / generator 9 unchanged) with a regression test
+   (`early_game_recipes_have_unique_input_multisets`). WP5-era collisions (sorter/
+   merger/splitter, mixer/wind_turbine) remain — tracked as a follow-up.
+5. **Ore reachability (open question 2 — decided):** the scatter is dense enough in-zone
+   (~3% of nodes); the bootstrap prospectes by descending a shaft (coal zone y ≥ -200..-5,
+   iron y ≥ -300..-10). No surface starter deposit added; the scenario descends and scans
+   parsed blocks for reachable ore, probing grades (purity is per-position) and committing
+   to the best.
+6. **Machine-stack placement:** a kept ore node (F07) blocks the vertical stack column —
+   the scenario searches a clear 4-node layout (vertical or horizontal) and verifies every
+   position is clearable before committing.
+7. **Formspec submit order:** the server validates a submit against the peer's LAST-SHOWN
+   formspec (`handleCommand_InventoryFields`), so each machine's formspec is re-opened
+   right before its recipe submit.
+
+**Increment 1:** the fixes above — `survival_bootstrap` PASSes on fresh v6 worlds (multiple
+seeds recorded): 27 stone hand-mined, 4 machines crafted through the engine craft grid,
+generator fuelled with mined raw coal, purifier batch + furnace smelt → iron ingot,
+conservation asserted at every phase.
+
+**Increment 2:** `survival_automation` PASSes: miner placed over a deposit (auto-targeted
+by the placement adapter), generator ABOVE the miner (a horizontal generator neighbour
+would burn the extracted ore as fuel — machine ejection prefers the first accepting
+neighbour, `EJECT_OFFSETS` order), belt line → chest; transport conservation asserted
+(chest received == deposit-counter decrement, pipeline drained). Belt occupancy became
+client-observable (metadata + change event, `factory_bridge.cpp`).
+
+**Increment 3:** `games/factuanti/SURVIVAL.md` rewritten as the v6 early-game guide
+(quick start, milestones 1–5 with grounding, machine reference, known limits, Tier-3
+checklist marked against what is playable now). Dangling cites to the deleted
+`factuanti-wp3-f09-stock-client-harness.md` removed.
+
+**Increment 4 (pending — user acceptance):** the human Tier-3 run follows SURVIVAL.md §1–§2
+on `make factuanti-testworld`. Known rough edge recorded in the guide §5: an unclean
+server shutdown (SIGTERM) right after a session was observed to quarantine the world
+read-only on the next boot (journal/snapshot resync) — stop the server with Ctrl-C and let
+the shutdown complete; the Tier-2 harness is unaffected (fresh world per run).
+
+**Verification (gates):** `cargo fmt` / `build --all-targets` / `clippy` (0 warnings) /
+`test` (348 lib tests) / `audit` green; C++ `factuantiserver` + `factuanti_e2e_driver`
+build clean (the pre-existing engine-header warnings are unchanged); `util/test_factuanti_e2e.sh`
+runs spike + cycle (flat world) then survival_bootstrap + survival_automation (fresh v6
+world, one server instance) and records every run.

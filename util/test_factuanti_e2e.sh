@@ -21,7 +21,10 @@
 #
 # Usage: util/test_factuanti_e2e.sh
 # Env:   FACTUANTI_SERVER (server binary), FACTUANTI_DRIVER (driver binary),
-#        FACTUANTI_GAMEID (default: factuanti), FACTUANTI_PORT
+#        FACTUANTI_GAMEID (default: factuanti), FACTUANTI_PORT,
+#        FACTUANTI_MAPGEN (survival world mapgen, default: v6),
+#        FACTUANTI_SKIP_SURVIVAL (set to 1 to skip the survival scenarios —
+#        they dig hundreds of nodes and take minutes)
 
 set -u
 
@@ -50,11 +53,16 @@ mkdir -p "$root/tests"
 [ -x "$driver" ] || { echo "driver binary not found or not executable: $driver"; exit 1; }
 
 worldpath="$(mktemp -d "${TMPDIR:-/tmp}/factuanti_e2e_t2.XXXXXX")"
+survival_world=""
+survival_pid=""
 cleanup() {
-	# Shut the server down (SIGTERM), then remove the throwaway world.
+	# Shut the servers down (SIGTERM), then remove the throwaway worlds.
 	[ -n "${server_pid:-}" ] && kill "$server_pid" 2>/dev/null
 	wait "$server_pid" 2>/dev/null
+	[ -n "${survival_pid:-}" ] && kill "$survival_pid" 2>/dev/null
+	wait "$survival_pid" 2>/dev/null
 	rm -rf "$worldpath"
+	[ -n "$survival_world" ] && rm -rf "$survival_world"
 }
 trap cleanup EXIT
 
@@ -146,34 +154,125 @@ else
 	echo "server did not reach the listening state within the timeout"
 fi
 
+# --- Survival scenarios (early-gameplay plan): a SECOND server on a fresh
+# v6 world. The survival contract is "no /give, no creative, no direct FFI"
+# — the cycle run above pollutes the player store with /give items, so the
+# survival scenarios get their own world (and their own server instance).
+# The v6 world carries the terrain + the Factuanti ore scatter the bootstrap
+# hand-mines (stone, coal, iron). Skippable for fast iteration.
+survival_status=SKIP
+if [ "${FACTUANTI_SKIP_SURVIVAL:-0}" != 1 ]; then
+	survival_world="$(mktemp -d "${TMPDIR:-/tmp}/factuanti_e2e_survival.XXXXXX")"
+	survival_port=$((port + 1))
+	survival_log="$root/tests/factuanti_e2e_survival_server.log"
+	echo "== survival world: $survival_world (mapgen ${FACTUANTI_MAPGEN:-v6}) =="
+	if ! "$driver" --seed-auth "$survival_world" "$driver_name" \
+			"$driver_password" "$driver_privs" >/dev/null; then
+		echo "survival auth seed failed"
+		survival_status=FAIL
+	else
+		# A random seed keeps each survival world fresh (the scenario's
+		# honest guards cover ore-luck; DEPTH_FLOOR bounds the shaft).
+		cat >"$survival_world/map_meta.txt" <<EOF
+mg_name = ${FACTUANTI_MAPGEN:-v6}
+seed = $((RANDOM * RANDOM + RANDOM))
+
+[end_of_params]
+EOF
+		: >"$survival_log"
+		"$server" --gameid "$gameid" --world "$survival_world" \
+				--port "$survival_port" >>"$survival_log" 2>&1 &
+		survival_pid=$!
+		s_ready=0
+		n=60
+		while [ "$n" -gt 0 ]; do
+			if grep -q "listening on" "$survival_log" 2>/dev/null; then
+				s_ready=1
+				break
+			fi
+			if ! kill -0 "$survival_pid" 2>/dev/null; then
+				break
+			fi
+			sleep 0.5
+			((n-=1))
+		done
+		if [ "$s_ready" -ne 1 ]; then
+			echo "survival server did not reach the listening state"
+			survival_status=FAIL
+			tail -n 20 "$survival_log"
+		elif grep -Eq "Factuanti:.*(returned null|failed|error)|ServerException|ACTIVE OBJ" \
+				"$survival_log"; then
+			echo "error detected during survival initialization"
+			survival_status=FAIL
+		else
+			# The early-game survival loop (plan increments 0/1): hand-dig
+			# stone/coal/iron on a fresh v6 world, craft the Tier-1 bootstrap
+			# through the engine craft grid, power the furnace with mined raw
+			# coal, purify + smelt iron to ingots — conservation asserted at
+			# every phase, no /give.
+			echo "== driver scenario: survival_bootstrap =="
+			if "$driver" --host 127.0.0.1 --port "$survival_port" \
+					--name "$driver_name" --password "$driver_password" \
+					--scenario survival_bootstrap --results-log "$results"; then
+				:
+			else
+				survival_status=FAIL
+				echo "driver survival_bootstrap scenario FAILED (see output above)"
+			fi
+			# The stretch automation (plan increment 2): same server instance
+			# (the bootstrap's world state carries over — the miner train is
+			# built around a reachable deposit of the shaft).
+			if [ "$survival_status" != FAIL ]; then
+				echo "== driver scenario: survival_automation =="
+				if "$driver" --host 127.0.0.1 --port "$survival_port" \
+						--name "$driver_name" --password "$driver_password" \
+						--scenario survival_automation --results-log "$results"; then
+					:
+				else
+					survival_status=FAIL
+					echo "driver survival_automation scenario FAILED (see output above)"
+				fi
+			fi
+			[ "$survival_status" = FAIL ] || survival_status=PASS
+		fi
+	fi
+fi
+
 # Record the run (the harness contract: a Tier-2 row flips to EXECUTED only when
 # its run is recorded here).
 {
 	echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) tier2 server-boot ==="
-	echo "gameid=$gameid port=$port result=$status driver=$driver_status"
+	echo "gameid=$gameid port=$port result=$status driver=$driver_status survival=$survival_status"
 } >>"$results"
 
-echo "result : $status (driver: $driver_status)"
+echo "result : $status (driver: $driver_status, survival: $survival_status)"
 echo "log    : $log"
 echo "results: $results"
 
-if [ "$status" != "PASS" ]; then
+if [ "$status" != "PASS" ] || [ "$survival_status" = FAIL ]; then
 	echo "----- server log (tail) -----"
 	tail -n 30 "$log"
+	if [ -n "$survival_log" ] && [ -f "$survival_log" ]; then
+		echo "----- survival server log (tail) -----"
+		tail -n 20 "$survival_log"
+	fi
 	exit 1
 fi
 
 cat <<'EOF'
 
-NOTE (Tier-2 status — WP3):
+NOTE (Tier-2 status — WP3 + early-gameplay plan):
   The headless stock-protocol client (bin/factuanti_e2e_driver) now runs the
   full chain against the real server: Luanti handshake, SRP login, join,
   /giveme, INTERACT_PLACE and the authoritative TOCLIENT_ADDNODE placement
   confirmation (increment 0.1 spike — recorded in the results log above).
-  Remaining Tier-2 scenarios (increments 1.1–1.3): the 11a F09 stock-client
-  acceptance matrix (fill/hold cycle, drag mid-cycle, chest-through-belt,
-  edit-during-production), the F01 client-prediction row and the F04 step-2
-  capacity proofs plug in as additional driver scenarios recorded here — the
-  stock client stays UNMODIFIED (11a F01/F09 rule).
+  The early-game survival scenarios (survival_bootstrap: hand-dig + craft +
+  smelt on a fresh v6 world, no /give) run against a SECOND server instance
+  (FACTUANTI_SKIP_SURVIVAL=1 skips them). Remaining Tier-2 scenarios
+  (increments 1.1–1.3): the 11a F09 stock-client acceptance matrix
+  (fill/hold cycle, drag mid-cycle, chest-through-belt, edit-during-
+  production), the F01 client-prediction row and the F04 step-2 capacity
+  proofs plug in as additional driver scenarios recorded here — the stock
+  client stays UNMODIFIED (11a F01/F09 rule).
 EOF
 exit 0

@@ -26,6 +26,16 @@
 //       confirmation + the inventory consumption. A row flips to EXECUTED
 //       only through a recorded run (the harness contract).
 //
+//       Scenarios beyond the spike (early-gameplay plan, F09 Tier-2):
+//       - cycle: the furnace production chain with /give inputs (landed).
+//       - survival_bootstrap: the early-game survival loop with NO /give,
+//         NO creative and NO direct FFI — hand-dig stone/ore on a v6 world,
+//         craft the Tier-1 bootstrap through the engine craft grid, power
+//         the furnace with mined raw coal, purify + smelt iron to ingots,
+//         conservation asserted at every phase.
+//       - survival_automation: the stretch loop — craft miner + belt, place
+//         the miner over an ore deposit, belt the extracted ore to a chest.
+//
 // Exit code: 0 = scenario PASS, 1 = FAIL, 2 = usage error.
 
 #include "constants.h"
@@ -51,6 +61,7 @@
 #include "util/pointedthing.h"
 #include "util/srp.h"
 #include "util/string.h"
+#include "util/stream.h"
 
 #include <sqlite3.h>
 
@@ -103,20 +114,36 @@ public:
 
 	/// A machine's recorded native inventory lists (input/output), updated
 	/// from TOCLIENT_NODEMETA_CHANGED — the authoritative machine state the
-	/// stock client receives.
+	/// stock client receives. The `*_slots` views carry the slot index of
+	/// every non-empty entry (the machine-to-machine moves need it).
 	struct MachineInvSnapshot {
 		std::vector<std::pair<std::string, u16>> input;
 		std::vector<std::pair<std::string, u16>> output;
+		std::vector<std::pair<std::string, u32>> input_slots;
+		std::vector<std::pair<std::string, u32>> output_slots;
 	};
 
 	int run()
 	{
-		if (m_opts.scenario == "spike")
+		if (m_opts.scenario == "spike") {
+			m_record_scenario = "spike-place";
 			return runSpike();
-		if (m_opts.scenario == "cycle")
+		}
+		if (m_opts.scenario == "cycle") {
+			m_record_scenario = "cycle";
 			return runFurnaceCycle();
+		}
+		if (m_opts.scenario == "survival_bootstrap") {
+			m_record_scenario = "survival-bootstrap";
+			return runSurvivalBootstrap();
+		}
+		if (m_opts.scenario == "survival_automation") {
+			m_record_scenario = "survival-automation";
+			return runSurvivalAutomation();
+		}
 		std::cerr << "driver: unknown scenario '" << m_opts.scenario
-				<< "' (this build implements 'spike' and 'cycle')"
+				<< "' (this build implements 'spike', 'cycle', "
+				<< "'survival_bootstrap' and 'survival_automation')"
 				<< std::endl;
 		return 2;
 	}
@@ -322,12 +349,15 @@ private:
 
 	/// The movement blob shared by TOSERVER_PLAYERPOS and TOSERVER_INTERACT
 	/// (mirror of Client::writePlayerPos). The driver stands still: speed 0,
-	/// the position echoed from the server's own TOCLIENT_MOVE_PLAYER.
+	/// the position echoed from the driver's own claimed position m_pos (the
+	/// spawn position until the scenario moves it — the server is
+	/// non-physical for players, so the driver predicts falls/moves exactly
+	/// like the stock client and declares them through this blob).
 	std::string movementBlob() const
 	{
-		const v3f position = m_spawn_pos;
+		const v3f position = m_pos;
 		const v3f speed(0, 0, 0);
-		const s32 pitch = 0;
+		const s32 pitch = m_pitch;
 		const s32 yaw = 0;
 		const u32 key_pressed = 0;
 		const u8 fov = static_cast<u8>(
@@ -521,6 +551,519 @@ private:
 	}
 
 	// ------------------------------------------------------------------
+	// survival helpers (world observation, digging, crafting, movement)
+	// ------------------------------------------------------------------
+	//
+	// The survival scenarios play the early-game loop through the stock
+	// protocol only (no /give, no creative, no direct FFI): they parse the
+	// received mapblocks to SEE the world, dig through INTERACT packets,
+	// craft through the engine craft grid and predict falls/moves exactly
+	// like the stock client (the server is non-physical for players — it
+	// only validates the declared positions).
+
+	/// Content id of a node name (CONTENT_IGNORE when unregistered).
+	content_t contentId(const std::string &name) const
+	{
+		const auto it = m_content_ids.find(name);
+		return it == m_content_ids.end() ? CONTENT_IGNORE : it->second;
+	}
+
+	/// Parse a received TOCLIENT_BLOCKDATA payload into m_block_nodes.
+	/// Wire format (mirror of Client::handleCommand_BlockData →
+	/// MapBlock::deSerialize, ser_ver >= 29): a zstd-compressed stream of
+	/// flags(u8) + lighting(u16) + content_width(u8) + params_width(u8) +
+	/// the bulk node data (nodecount*(cw+2) bytes: ALL contents, then ALL
+	/// param1, then ALL param2 — MapNode::deSerializeBulk) + node metadata
+	/// (not needed by the scenarios). The server writes content_width=2.
+	void parseBlockNodes(const v3s16 &block_pos, NetworkPacket &pkt)
+	{
+		try {
+			my_istringstream compressed(pkt.getRemainingNoCopy());
+			std::stringstream plain(std::ios::binary | std::ios::in |
+					std::ios::out);
+			if (m_ser_ver >= 29)
+				decompressZstd(compressed, plain);
+			else
+				decompressZlib(compressed, plain);
+
+			u8 flags = 0;
+			u16 lighting = 0;
+			u8 content_width = 0;
+			u8 params_width = 0;
+			plain.read(reinterpret_cast<char *>(&flags), 1);
+			plain.read(reinterpret_cast<char *>(&lighting), 2);
+			plain.read(reinterpret_cast<char *>(&content_width), 1);
+			plain.read(reinterpret_cast<char *>(&params_width), 1);
+			if (!plain || (content_width != 1 && content_width != 2) ||
+					params_width != 2) {
+				log("warning: malformed BLOCKDATA payload at block (" +
+						std::to_string(block_pos.X) + "," +
+						std::to_string(block_pos.Y) + "," +
+						std::to_string(block_pos.Z) + ")");
+				return;
+			}
+
+			const u32 nodecount = MAP_BLOCKSIZE * MAP_BLOCKSIZE *
+					MAP_BLOCKSIZE;
+			const u32 len = nodecount * (content_width + params_width);
+			std::vector<u8> buf(len);
+			plain.read(reinterpret_cast<char *>(buf.data()), len);
+			if (!plain) {
+				log("warning: truncated BLOCKDATA bulk at block (" +
+						std::to_string(block_pos.X) + "," +
+						std::to_string(block_pos.Y) + "," +
+						std::to_string(block_pos.Z) + ")");
+				return;
+			}
+
+			std::vector<u16> contents(nodecount, 0);
+			if (content_width == 1) {
+				for (u32 i = 0; i < nodecount; i++)
+					contents[i] = buf[i];
+				// The high content bits ride in the param2 high nibble
+				// (MapNode::deSerializeBulk unpacks them the same way).
+				const u32 p2_start = 2 * nodecount;
+				for (u32 i = 0; i < nodecount; i++) {
+					if (contents[i] > 0x7F) {
+						contents[i] <<= 4;
+						contents[i] |=
+								(buf[p2_start + i] & 0xF0) >> 4;
+					}
+				}
+			} else {
+				// The engine's writeU16/readU16 are BIG-endian
+				// (htobe16/be16toh) — the bulk contents are BE u16.
+				for (u32 i = 0; i < nodecount; i++) {
+					contents[i] = static_cast<u16>(
+							(static_cast<u32>(buf[i * 2]) << 8) |
+							buf[i * 2 + 1]);
+				}
+			}
+			m_block_nodes[block_pos] = std::move(contents);
+			m_blocks_parsed++;
+			if (m_opts.verbose && m_blocks_parsed <= 3) {
+				// Debug: the decoded head of the first blocks + the most
+				// frequent content (a phantom-air parse shows up here).
+				const std::vector<u16> &decoded =
+						m_block_nodes[block_pos];
+				std::map<u16, u32> hist;
+				for (const u16 c : decoded)
+					hist[c]++;
+				std::string head;
+				for (u32 i = 0; i < 8 && i < decoded.size(); i++)
+					head += std::to_string(decoded[i]) + " ";
+				u16 top = 0;
+				u32 top_n = 0;
+				for (const auto &entry : hist)
+					if (entry.second > top_n) {
+						top = entry.first;
+						top_n = entry.second;
+					}
+				log("BLOCKDEBUG cw=" + std::to_string(content_width) +
+						" pw=" + std::to_string(params_width) +
+						" head=[" + head + "] top=" +
+						std::to_string(top) + " x" +
+						std::to_string(top_n));
+			}
+			// Diagnostic: count the ore nodes the received map actually
+			// carries (the survival scenarios depend on the ore scatter).
+			const content_t coal_id = contentId("factuanti:ore_coal");
+			const content_t iron_id = contentId("factuanti:ore_iron");
+			for (const u16 c : contents) {
+				if (c == coal_id)
+					m_ore_coal_seen++;
+				else if (c == iron_id)
+					m_ore_iron_seen++;
+			}
+			if (m_opts.verbose && m_blocks_parsed % 25 == 0)
+				log("BLOCKNODES: " + std::to_string(m_blocks_parsed) +
+						" blocks parsed; ore seen: coal=" +
+						std::to_string(m_ore_coal_seen) + " iron=" +
+						std::to_string(m_ore_iron_seen));
+			if (m_opts.verbose)
+				log("BLOCKNODES: parsed block (" +
+						std::to_string(block_pos.X) + "," +
+						std::to_string(block_pos.Y) + "," +
+						std::to_string(block_pos.Z) + ")");
+		} catch (const std::exception &e) {
+			log("warning: BLOCKDATA parse error: " +
+					std::string(e.what()));
+		}
+	}
+
+	/// Content id at a world position: the position-level overlay first
+	/// (server events + optimistic dig predictions — authoritative even for
+	/// blocks the driver has not parsed yet), then the parsed blocks.
+	content_t nodeContentAt(const v3s16 &pos) const
+	{
+		const auto overlay = m_node_overlays.find(pos);
+		if (overlay != m_node_overlays.end())
+			return overlay->second;
+		v3s16 block, offset;
+		getContainerPosWithOffset(pos, MAP_BLOCKSIZE, block, offset);
+		const auto it = m_block_nodes.find(block);
+		if (it == m_block_nodes.end())
+			return CONTENT_IGNORE;
+		const u32 i = static_cast<u32>(offset.Z) * MAP_BLOCKSIZE *
+						MAP_BLOCKSIZE +
+				static_cast<u32>(offset.Y) * MAP_BLOCKSIZE +
+				static_cast<u32>(offset.X);
+		if (i >= it->second.size())
+			return CONTENT_IGNORE;
+		return it->second[i];
+	}
+
+	/// Mirror a server node change (ADDNODE / REMOVENODE) or an optimistic
+	/// dig prediction into the position-level overlay — the mirror works at
+	/// node granularity even for blocks the driver has not parsed yet (the
+	/// fixup corrections keep it honest).
+	void applyNodeAt(const v3s16 &pos, content_t content)
+	{
+		m_node_overlays[pos] = static_cast<u16>(content);
+	}
+
+	/// True when the player can occupy the node (the stock client's fall
+	/// prediction falls through non-walkable nodes: air and liquids).
+	/// Unknown content is NEVER assumed passable (honest prediction).
+	bool isPassableContent(content_t c) const
+	{
+		if (c == CONTENT_IGNORE || !m_nodedef)
+			return false;
+		const ContentFeatures &cf = m_nodedef->get(MapNode(c));
+		return !cf.walkable;
+	}
+
+	/// True for the Factuanti ore deposit nodes: the F07 manual-dig path
+	/// KEEPS them (a dig yields raw material and never removes the node),
+	/// so the descent must step around them instead of retrying the dig.
+	/// v6 scatters eight ore types — not just the coal/iron the scenario
+	/// mines — and every one of them blocks the shaft the same way.
+	bool isOreContent(content_t c) const
+	{
+		if (c == CONTENT_IGNORE || !m_nodedef)
+			return false;
+		const std::string &name = m_nodedef->get(MapNode(c)).name;
+		return name.rfind("factuanti:ore_", 0) == 0;
+	}
+
+	/// The stock reach rule (Server::checkInteractDistance): the target
+	/// node's min corner must lie within the hand tool range (4 nodes) plus
+	/// the node-extent tolerance (2.6 nodes) of the eye position (feet +
+	/// (0.5, 1.625, 0.5)). A small safety margin keeps the approximation
+	/// conservative: d^2 <= 42 node^2 (the exact bound is 43.56).
+	bool reachableFromFeet(const v3s16 &feet, const v3s16 &pos) const
+	{
+		const f32 dx = pos.X - feet.X - 0.5f;
+		const f32 dy = pos.Y - feet.Y - 1.625f;
+		const f32 dz = pos.Z - feet.Z - 0.5f;
+		return dx * dx + dy * dy + dz * dz <= 42.0f;
+	}
+
+	/// The node position the driver currently stands in (the feet node of
+	/// the claimed position).
+	v3s16 feetNode() const
+	{
+		return floatToInt(m_pos, BS);
+	}
+
+	/// Pump the connection for `ms` (dispatching packets and re-announcing
+	/// blocks like waitFor) without waiting for a predicate.
+	void pumpFor(u32 ms)
+	{
+		const auto deadline = std::chrono::steady_clock::now() +
+				std::chrono::milliseconds(ms);
+		NetworkPacket pkt;
+		while (std::chrono::steady_clock::now() < deadline) {
+			pkt.clear();
+			if (!m_con->ReceiveTimeoutMs(&pkt, 50)) {
+				if (!m_con->Connected()) {
+					m_failure = "connection lost while pumping";
+					log(m_failure);
+					return;
+				}
+				continue;
+			}
+			++m_packets_received;
+			++m_command_counts[pkt.getCommand()];
+			dispatch(pkt);
+			if (!m_blocks_received.empty()) {
+				const auto now = std::chrono::steady_clock::now();
+				if (now - m_last_gotblocks >=
+						std::chrono::milliseconds(200)) {
+					sendGotBlocks();
+					m_last_gotblocks = now;
+				}
+			}
+		}
+	}
+
+	/// Mirror of Client::interact with a digging action (the pointed node
+	/// rides in the packet; the server anti-cheat pairs START and
+	/// COMPLETED on the same position).
+	void sendInteractDig(u8 action, const PointedThing &pointed)
+	{
+		NetworkPacket pkt(TOSERVER_INTERACT, 1 + 2 + 0);
+		pkt << action;
+		pkt << (u16) 0 /* wield index: the empty-hand slot */;
+
+		std::ostringstream pointed_os(std::ios::binary);
+		pointed.serialize(pointed_os);
+		pkt.putLongString(pointed_os.str());
+
+		pkt.putRawString(movementBlob());
+		send(TOSERVER_INTERACT, /*channel=*/0, /*reliable=*/true, pkt);
+	}
+
+	/// The authoritative outcome of a dig (the stock client predicts the
+	/// removal; the server corrects it when the dig was refused or the node
+	/// is KEPT — the F07 ore path).
+	enum class DigOutcome {
+		/// The node was removed (terrain drop) — the prediction stood.
+		Removed,
+		/// The node was kept (ore yield / refused dig) — the mirror shows
+		/// the server truth again.
+		Kept,
+		/// No yield observed and no correction seen (rare: a refused dig
+		/// without fixup). The mirror may be optimistic; the next dig at
+		/// the position self-heals against the server.
+		Uncertain,
+	};
+
+	/// Dig a node through the stock protocol: INTERACT_START_DIGGING (the
+	/// anti-cheat records the start position + time), a paced pump (the dig
+	/// LagPool must hold the 0.5 s dig_immediate time), then
+	/// INTERACT_DIGGING_COMPLETED — followed by the SAME optimistic removal
+	/// prediction the stock client applies, corrected by the server's
+	/// ADDNODE fixup when the dig was refused or the node is kept (F07).
+	DigOutcome digNodeAt(const v3s16 &pos, u32 pacing_ms = 560,
+			std::map<std::string, u32> *delta_out = nullptr)
+	{
+		const PointedThing pointed(pos, pos + v3s16(0, 1, 0), pos,
+				v3f(0, 0, 0), v3f(0, 1, 0), /*box_id=*/0, /*distSq=*/0.0f,
+				PointabilityType::POINTABLE_NOT);
+		m_digs_sent++;
+		sendInteractDig(INTERACT_START_DIGGING, pointed);
+		pumpFor(pacing_ms);
+		const std::map<std::string, u32> before = mainListTotals();
+		const content_t content_before = nodeContentAt(pos);
+		sendInteractDig(INTERACT_DIGGING_COMPLETED, pointed);
+		// Optimistic prediction (stock-client behaviour): the node is air
+		// until the server corrects it.
+		applyNodeAt(pos, CONTENT_AIR);
+		// The correction (if any) arrives as a TOCLIENT_ADDNODE fixup within
+		// a server step; the yield delta arrives with the inventory resync.
+		pumpFor(150);
+		const std::map<std::string, u32> delta =
+				waitForMainDelta(before, 350);
+		if (delta_out)
+			*delta_out = delta;
+		// Stone accounting: EVERY dig's observed stone delta feeds the one
+		// counter (phase-1 descent, layout clearing, escapes alike) so the
+		// scenario's stone conservation invariant sees the whole picture.
+		const auto stone_it = delta.find("factuanti:stone");
+		if (stone_it != delta.end())
+			m_stone_dug += stone_it->second;
+		bool raw_yield = false;
+		for (const auto &entry : delta)
+			if (entry.first.rfind("factuanti:raw_", 0) == 0)
+				raw_yield = true;
+		const content_t content_after = nodeContentAt(pos);
+		if (raw_yield) {
+			// The F07 ore path kept the node: the fixup restored it (the
+			// mirror shows the ore again).
+			if (content_after == CONTENT_AIR)
+				applyNodeAt(pos, content_before);
+			return DigOutcome::Kept;
+		}
+		if (content_after != CONTENT_AIR && content_after != CONTENT_IGNORE) {
+			// A fixup restored a solid node: the dig was refused.
+			return DigOutcome::Kept;
+		}
+		if (content_after == CONTENT_IGNORE) {
+			// No correction and no yield: uncertain (a refused dig without
+			// fixup, or air). Restore the pre-dig mirror honestly.
+			if (content_before != CONTENT_IGNORE)
+				applyNodeAt(pos, content_before);
+			return DigOutcome::Uncertain;
+		}
+		return DigOutcome::Removed;
+	}
+
+	/// TOSERVER_INVENTORY_ACTION with the Craft action (ICraftAction:
+	/// "Craft <count> <location>").
+	void sendInventoryActionCraft(u16 count)
+	{
+		const std::string serialized =
+				"Craft " + std::to_string(count) + " " + playerLocation();
+		NetworkPacket pkt(TOSERVER_INVENTORY_ACTION,
+				static_cast<u32>(serialized.size()));
+		pkt.putRawString(serialized.data(),
+				static_cast<u32>(serialized.size()));
+		send(TOSERVER_INVENTORY_ACTION, /*channel=*/0, /*reliable=*/true,
+				pkt);
+	}
+
+	u32 listCount(const std::string &list, u32 slot) const
+	{
+		const InventoryList *l = m_inventory.getList(list.c_str());
+		if (!l || l->getSize() <= slot)
+			return 0;
+		return l->getItem(slot).count;
+	}
+
+	std::string listItemName(const std::string &list, u32 slot) const
+	{
+		const InventoryList *l = m_inventory.getList(list.c_str());
+		if (!l || l->getSize() <= slot)
+			return "";
+		return l->getItem(slot).name;
+	}
+
+	u32 listTotal(const std::string &list) const
+	{
+		const InventoryList *l = m_inventory.getList(list.c_str());
+		if (!l)
+			return 0;
+		u32 total = 0;
+		for (u32 i = 0; i < l->getSize(); i++)
+			total += l->getItem(i).count;
+		return total;
+	}
+
+	/// Craft one item through the engine craft grid (the stock protocol
+	/// path): move `input_count` units of `input_item` from the main list
+	/// into craft-grid slots 0..input_count-1 (the Factuanti crafts are
+	/// shapeless and Luanti matches shapeless recipes PER SLOT — one unit
+	/// per slot), submit the Craft action, wait for `result_item` in the
+	/// craftresult list and move it into the main list.
+	bool craftItem(const std::string &result_item,
+			const std::string &input_item, u16 input_count,
+			u32 timeout_ms = 15000)
+	{
+		const s16 src = mainSlotOf(input_item);
+		if (src < 0) {
+			log("craft: input '" + input_item + "' is not in the main list");
+			return false;
+		}
+		const u32 main_before = mainItemCount(input_item);
+		if (main_before < input_count) {
+			log("craft: not enough '" + input_item + "' (" +
+					std::to_string(main_before) + " < " +
+					std::to_string(input_count) + ")");
+			return false;
+		}
+		log("craft: '" + result_item + "' from " +
+				std::to_string(input_count) + "x '" + input_item +
+				"' (main slot " + std::to_string(src) + ", " +
+				std::to_string(main_before) + " held)");
+
+		// 1. Fill the craft grid: one unit per slot.
+		for (u16 i = 0; i < input_count; i++) {
+			sendInventoryActionMove(playerLocation(), "main", src,
+					playerLocation(), "craft", static_cast<s16>(i), 1);
+			const s16 slot = static_cast<s16>(i);
+			if (!waitFor([this, slot] {
+					return listCount("craft", slot) >= 1;
+				}, 5000, "craft grid fill " + std::to_string(i))) {
+				log("craft: grid fill " + std::to_string(i) +
+						" timed out — craft total=" +
+						std::to_string(listTotal("craft")) +
+						" main='" + input_item + "' x" +
+						std::to_string(mainItemCount(input_item)));
+				return false;
+			}
+		}
+
+		// 2. Submit the craft.
+		sendInventoryActionCraft(1);
+
+		// 3. Wait for the result in the craftresult list.
+		if (!waitFor([this, result_item] {
+				return listCount("craftresult", 0) >= 1 &&
+						listItemName("craftresult", 0) == result_item;
+			}, timeout_ms, "craft result '" + result_item + "'")) {
+			log("craft: result wait timed out — craftresult[0]='" +
+					listItemName("craftresult", 0) + "' x" +
+					std::to_string(listCount("craftresult", 0)) +
+					" craft total=" + std::to_string(listTotal("craft")));
+			return false;
+		}
+
+		// 4. Take the result into the main list.
+		sendInventoryActionMove(playerLocation(), "craftresult", 0,
+				playerLocation(), "main", -1, 1);
+		if (!waitFor([this, result_item] {
+				return mainItemCount(result_item) >= 1;
+			}, 10000, "craft result moved to main")) {
+			log("craft: result move timed out — main '" + result_item +
+					"' x" + std::to_string(mainItemCount(result_item)));
+			return false;
+		}
+
+		// 5. The grid must be empty again (the inputs were consumed).
+		return waitFor([this] {
+				return listTotal("craft") == 0;
+			}, 5000, "craft grid cleared");
+	}
+
+	/// Move `count` units of `item` from the player's main list into a
+	/// machine's auto-slot (MoveSomewhere, to_i = -1).
+	bool moveToMachine(const std::string &item, u32 count,
+			const v3s16 &machine_pos)
+	{
+		const s16 src = mainSlotOf(item);
+		if (src < 0 || mainItemCount(item) < count) {
+			log("move: not enough '" + item + "' for the machine");
+			return false;
+		}
+		const u32 before = mainItemCount(item);
+		sendInventoryActionMove(playerLocation(), "main", src,
+				nodeMetaLocation(machine_pos), "input", -1,
+				static_cast<s16>(count));
+		return waitFor([this, item, before, count] {
+				return mainItemCount(item) <= before - count;
+			}, 10000, "move " + std::to_string(count) + " '" + item +
+					"' to the machine");
+	}
+
+	/// Move items from one machine list to another machine list (e.g. the
+	/// purifier concentrate -> the furnace input). Fire-and-forget: the
+	/// caller waits for the effect it cares about (the destination count).
+	void moveMachineList(const v3s16 &from_pos,
+			const std::string &from_list, u16 from_slot,
+			const v3s16 &to_pos, const std::string &to_list, u32 count)
+	{
+		sendInventoryActionMove(nodeMetaLocation(from_pos), from_list,
+				static_cast<s16>(from_slot), nodeMetaLocation(to_pos),
+				to_list, -1, static_cast<s16>(count));
+		pumpFor(150);
+	}
+
+	/// Count of a named item across BOTH machine lists of a position
+	/// (input + output), from the client-observed nodemeta mirror.
+	u32 machineItemCount(const v3s16 &pos, const std::string &item) const
+	{
+		const MachineInvSnapshot &inv = machineInv(pos);
+		u32 total = snapshotCount(inv.input, item) +
+				snapshotCount(inv.output, item);
+		return total;
+	}
+
+	/// Slot index of a named item in a machine list ("input"/"output"),
+	/// from the client-observed nodemeta mirror (u32(-1) when absent).
+	u32 machineSlotOf(const v3s16 &pos, const std::string &list_name,
+			const std::string &item) const
+	{
+		const MachineInvSnapshot &inv = machineInv(pos);
+		const auto &slots = list_name == "output" ? inv.output_slots :
+				inv.input_slots;
+		for (const auto &entry : slots)
+			if (entry.first == item)
+				return entry.second;
+		return static_cast<u32>(-1);
+	}
+
+	// ------------------------------------------------------------------
 	// incoming dispatch (parse mirrors of clientpackethandler.cpp)
 	// ------------------------------------------------------------------
 
@@ -616,13 +1159,23 @@ private:
 				decompressZstd(compressed, plain);
 			else
 				decompressZlib(compressed, plain);
-			NodeDefManager nodedef;
-			nodedef.deSerialize(plain, m_proto_ver);
-			m_chest_content = nodedef.getId("factuanti:chest");
+			// Keep the manager: the survival scenarios query ContentFeatures
+			// (walkability for fall prediction, groups) by content id.
+			m_nodedef = std::make_unique<NodeDefManager>();
+			m_nodedef->deSerialize(plain, m_proto_ver);
+			m_chest_content = m_nodedef->getId("factuanti:chest");
 			// Record the content ids the scenarios assert on.
 			for (const char *name : {"factuanti:chest",
-					"factuanti:generator_coal", "factuanti:furnace_mk1"})
-				m_content_ids[name] = nodedef.getId(name);
+					"factuanti:generator_coal", "factuanti:furnace_mk1",
+					"factuanti:purifier_mk1", "factuanti:miner_mk1",
+					"factuanti:belt_mk1", "factuanti:stone",
+					"factuanti:dirt", "factuanti:dirt_with_grass",
+					"factuanti:cobble", "factuanti:sand",
+					"factuanti:ore_coal", "factuanti:ore_iron",
+					"factuanti:ore_copper", "factuanti:water_source",
+					"factuanti:river_water_source", "factuanti:lava_source",
+					"air"})
+				m_content_ids[name] = m_nodedef->getId(name);
 			m_got_nodedef = true;
 			log("NODEDEF: factuanti:chest content id=" +
 					std::to_string(m_chest_content));
@@ -657,6 +1210,10 @@ private:
 			f32 pitch, yaw;
 			pkt >> pos >> pitch >> yaw;
 			m_spawn_pos = pos;
+			// The server's MOVE_PLAYER is authoritative (spawn + cheat
+			// corrections): adopt it as the driver's claimed position so a
+			// rejected move recovers honestly.
+			m_pos = pos;
 			m_got_move_player = true;
 			log("MOVE_PLAYER: spawn pos=(" + std::to_string(pos.X) + "," +
 					std::to_string(pos.Y) + "," + std::to_string(pos.Z) + ")");
@@ -736,12 +1293,20 @@ private:
 						") content=" + std::to_string(node.getContent()) +
 						" param2=" + std::to_string(node.getParam2()));
 			}
+			// Keep the parsed-block mirror authoritative for the positions
+			// we interact with (the survival fall prediction reads it): an
+			// ADDNODE re-states the server truth (e.g. the prediction fixup
+			// reverting a wrongly predicted dig removal keeps the ore node).
+			applyNodeAt(p, node.getContent());
 			break;
 		}
 		case TOCLIENT_REMOVENODE: {
 			v3s16 p;
 			pkt >> p;
 			m_removenode_count++;
+			// The node was removed server-side without a client prediction
+			// packet: mirror it as air so the fall prediction stays honest.
+			applyNodeAt(p, CONTENT_AIR);
 			break;
 		}
 		case TOCLIENT_NODEMETA_CHANGED: {
@@ -762,12 +1327,47 @@ private:
 				NodeMetadata *meta = it->second;
 				MachineInvSnapshot snapshot;
 				if (Inventory *inv = meta->getInventory()) {
-					if (const InventoryList *l = inv->getList("input"))
+					if (const InventoryList *l = inv->getList("input")) {
 						snapshot.input = readList(l);
-					if (const InventoryList *l = inv->getList("output"))
+						snapshot.input_slots = readListSlots(l);
+					}
+					if (const InventoryList *l = inv->getList("output")) {
 						snapshot.output = readList(l);
+						snapshot.output_slots = readListSlots(l);
+					}
 				}
 				m_machine_invs[pos] = snapshot;
+				// Ore deposit state (F07): after the first manual dig the
+				// drained batch journals the deposit counter into the node
+				// metadata — record the ore identity/purity so the scenario
+				// can read the deposit state authoritatively.
+				std::string value;
+				bool has_ore = false;
+				OreMeta ore;
+				if (meta->getStringToRef("ore_type", value)) {
+					ore.ore_type = value;
+					has_ore = true;
+				}
+				if (meta->getStringToRef("ore_purity", value)) {
+					ore.purity = value;
+					has_ore = true;
+				}
+				if (meta->getStringToRef("ore_remaining", value)) {
+					ore.remaining = value;
+					has_ore = true;
+				}
+				if (meta->getStringToRef("ore_max", value)) {
+					ore.max = value;
+					has_ore = true;
+				}
+				if (has_ore)
+					m_ore_meta[pos] = ore;
+				// Belt occupancy (the Rust belt visual delta journals the
+				// item count into the belt node metadata — the automation
+				// scenario reads it to prove the transport conservation).
+				if (meta->getStringToRef("belt_items", value))
+					m_belt_items[pos] =
+							static_cast<u32>(strtoul(value.c_str(), nullptr, 10));
 				m_got_nodemeta = true;
 			}
 			break;
@@ -790,6 +1390,11 @@ private:
 			pkt >> p;
 			m_blocks_received.push_back(p);
 			m_got_blockdata = true;
+			// Parse the block's node contents (the survival scenarios scan
+			// the received map for stone/ore nodes within reach). The
+			// payload mirrors Client::handleCommand_BlockData: a
+			// serialized MapBlock (zstd for ser_ver >= 29).
+			parseBlockNodes(p, pkt);
 			break;
 		}
 		case TOCLIENT_UPDATE_PLAYER_LIST: {
@@ -804,7 +1409,18 @@ private:
 			m_got_player_list = true;
 			break;
 		}
-		case TOCLIENT_HP:
+		case TOCLIENT_HP: {
+			u16 value;
+			pkt >> value;
+			m_hp = value;
+			m_got_hp = true;
+			// Death ends the run honestly: a dead player cannot interact.
+			if (value == 0 && !m_hp_zero_seen) {
+				m_hp_zero_seen = true;
+				log("player HP reached 0 (died)");
+			}
+			break;
+		}
 		case TOCLIENT_BREATH: {
 			u16 value;
 			pkt >> value;
@@ -1279,6 +1895,1469 @@ private:
 	}
 
 	// ------------------------------------------------------------------
+	// survival movement / mining mechanics (early-gameplay scenarios)
+	// ------------------------------------------------------------------
+
+	/// Fall prediction, stock-client style: from the current feet, descend
+	/// through the KNOWN passable nodes (air/liquid — never through unknown
+	/// content) and declare the landing position. The server is
+	/// non-physical for players (it validates declared positions against
+	/// the movement LagPool; downward movement is free), so the driver
+	/// predicts its own falls exactly like the stock client. Returns the
+	/// new feet node (== the old feet when no fall happened).
+	v3s16 fallPredictAndDeclare()
+	{
+		const v3s16 feet = feetNode();
+		v3s16 next = feet;
+		for (int guard = 0; guard < 24; guard++) {
+			const v3s16 below = next + v3s16(0, -1, 0);
+			const content_t c = nodeContentAt(below);
+			if (c != CONTENT_IGNORE && isPassableContent(c)) {
+				next = below;
+				continue;
+			}
+			break;
+		}
+		if (next == feet)
+			return feet;
+		// Declare the fall: keep X/Z, Y moves to the landing node. The
+		// engine's floatToInt rounds (nodes are centred on N*BS), so the
+		// declaration must be the node CENTRE — the half-block boundary
+		// would round into the node above.
+		m_pos.Y = static_cast<f32>(next.Y) * BS;
+		if (m_opts.verbose)
+			log("fall: declare feet=(" + std::to_string(next.X) + "," +
+					std::to_string(next.Y) + "," +
+					std::to_string(next.Z) + ") m_pos.Y=" +
+					std::to_string(m_pos.Y));
+		// PLAYERPOS rides the unreliable channel (like the stock client),
+		// so declare twice: a lost declaration would desynchronise the
+		// server position from the mirror and every later dig would fail
+		// the reach check.
+		sendPlayerPos();
+		pumpFor(120);
+		sendPlayerPos();
+		pumpFor(120);
+		return next;
+	}
+
+	/// Escape a KEPT ore node blocking the shaft below the feet (F07 keeps
+	/// mined ore nodes): dig the side wall at feet level and the node below
+	/// it, declare the horizontal move into the side column (the movement
+	/// LagPool covers one node), then fall-predict into it. The player ends
+	/// up in the side column one node below the old feet; the kept ore node
+	/// stays in the main shaft. Returns false when both sides are blocked
+	/// (an honest blocker, never a silent teleport).
+	bool escapeSideways()
+	{
+		const v3s16 feet = feetNode();
+		for (const s16 side : {1, -1}) {
+			const v3s16 wall = feet + v3s16(side, 0, 0);
+			const v3s16 below_wall = feet + v3s16(side, -1, 0);
+
+			// The adjacent blocks are within the emergence range; pump once
+			// for stragglers before deciding a node is invisible.
+			if ((nodeContentAt(wall) == CONTENT_IGNORE ||
+					nodeContentAt(below_wall) == CONTENT_IGNORE))
+				pumpFor(800);
+
+			bool cleared = true;
+			for (const v3s16 &p : {wall, below_wall}) {
+				const content_t c = nodeContentAt(p);
+				if (c != CONTENT_IGNORE && isPassableContent(c))
+					continue; // already air
+				const DigOutcome outcome = digNodeAt(p);
+				// The dig must have REMOVED the node: a kept ore node (or a
+				// refused dig) would block the side column.
+				if (outcome != DigOutcome::Removed) {
+					cleared = false;
+					break;
+				}
+			}
+			if (!cleared)
+				continue; // try the other side
+
+			// Node centres: floatToInt rounds, so the declaration must sit
+			// on the target node centre (N*BS). Declared twice — PLAYERPOS
+			// rides the unreliable channel.
+			m_pos.X = static_cast<f32>(feet.X + side) * BS;
+			sendPlayerPos();
+			pumpFor(120);
+			sendPlayerPos();
+			pumpFor(130);
+			fallPredictAndDeclare();
+			log("escape: sidestepped to (" + std::to_string(feetNode().X) +
+					"," + std::to_string(feetNode().Y) + "," +
+					std::to_string(feetNode().Z) + ")");
+			return true;
+		}
+		log("escape: both sides blocked — stuck on a kept ore node");
+		return false;
+	}
+
+	/// Collect the reachable node positions of a content id near the feet
+	/// (parsed blocks within one block of the feet), nearest first.
+	std::vector<v3s16> scanReachable(const v3s16 &feet, content_t id,
+			u32 max_results = 12) const
+	{
+		std::vector<std::pair<f32, v3s16>> candidates;
+		const v3s16 feet_block = getContainerPos(feet, MAP_BLOCKSIZE);
+		for (const auto &entry : m_block_nodes) {
+			const v3s16 &block = entry.first;
+			// Only blocks adjacent to the feet block can hold reachable
+			// nodes (the hand reach is well under one block).
+			if (std::abs(block.X - feet_block.X) > 1 ||
+					std::abs(block.Y - feet_block.Y) > 1 ||
+					std::abs(block.Z - feet_block.Z) > 1)
+				continue;
+			const std::vector<u16> &contents = entry.second;
+			for (u32 i = 0; i < contents.size(); i++) {
+				if (contents[i] != id)
+					continue;
+				const u32 lz = i / (MAP_BLOCKSIZE * MAP_BLOCKSIZE);
+				const u32 ly = (i / MAP_BLOCKSIZE) % MAP_BLOCKSIZE;
+				const u32 lx = i % MAP_BLOCKSIZE;
+				const v3s16 pos(block.X * MAP_BLOCKSIZE +
+								static_cast<s16>(lx),
+						block.Y * MAP_BLOCKSIZE +
+								static_cast<s16>(ly),
+						block.Z * MAP_BLOCKSIZE +
+								static_cast<s16>(lz));
+				if (!reachableFromFeet(feet, pos))
+					continue;
+				const f32 dx = pos.X - feet.X - 0.5f;
+				const f32 dy = pos.Y - feet.Y - 1.625f;
+				const f32 dz = pos.Z - feet.Z - 0.5f;
+				candidates.push_back({dx * dx + dy * dy + dz * dz, pos});
+			}
+		}
+		std::sort(candidates.begin(), candidates.end(),
+				[](const auto &a, const auto &b) {
+					return a.first < b.first;
+				});
+		std::vector<v3s16> out;
+		for (const auto &cand : candidates) {
+			out.push_back(cand.second);
+			if (out.size() >= max_results)
+				break;
+		}
+		return out;
+	}
+
+	/// Main-list totals by item name (the dig-yield diff basis).
+	std::map<std::string, u32> mainListTotals() const
+	{
+		std::map<std::string, u32> totals;
+		const InventoryList *main = m_inventory.getList("main");
+		if (!main)
+			return totals;
+		for (u32 i = 0; i < main->getSize(); i++) {
+			const ItemStack &stack = main->getItem(i);
+			if (stack.count == 0)
+				continue;
+			totals[stack.name] += stack.count;
+		}
+		return totals;
+	}
+
+	/// The items that grew between two main-list snapshots.
+	static std::map<std::string, u32> diffIncreased(
+			const std::map<std::string, u32> &before,
+			const std::map<std::string, u32> &after)
+	{
+		std::map<std::string, u32> out;
+		for (const auto &entry : after) {
+			const auto it = before.find(entry.first);
+			const u32 was = it == before.end() ? 0 : it->second;
+			if (entry.second > was)
+				out[entry.first] = entry.second - was;
+		}
+		return out;
+	}
+
+	/// Wait until the main list grew relative to `before` (the server
+	/// resyncs modified player inventories every step), returning the diff
+	/// (empty on timeout — e.g. a dig that yielded nothing).
+	std::map<std::string, u32> waitForMainDelta(
+			const std::map<std::string, u32> &before, u32 timeout_ms)
+	{
+		const auto deadline = std::chrono::steady_clock::now() +
+				std::chrono::milliseconds(timeout_ms);
+		std::map<std::string, u32> delta;
+		while (std::chrono::steady_clock::now() < deadline) {
+			delta = diffIncreased(before, mainListTotals());
+			if (!delta.empty())
+				return delta;
+			pumpFor(80);
+		}
+		return delta;
+	}
+
+	/// Mine a KEPT ore node `digs` times (F07: the node persists; every dig
+	/// yields one raw unit through the drained batch + an inventory resync).
+	/// The first dig's inventory delta reveals the raw grade item
+	/// (e.g. factuanti:raw_coal_normal). Returns the observed raw item name
+	/// ("" when no yield was observed).
+	std::string mineOreNode(const v3s16 &pos, u32 digs)
+	{
+		std::string yield_item;
+		for (u32 i = 0; i < digs; i++) {
+			std::map<std::string, u32> delta;
+			const DigOutcome outcome = digNodeAt(pos, 560, &delta);
+			if (outcome != DigOutcome::Kept) {
+				// The node did not stay (removed or uncertain): the deposit
+				// node is gone — stop mining it.
+				log("warning: ore dig at (" + std::to_string(pos.X) + "," +
+						std::to_string(pos.Y) + "," +
+						std::to_string(pos.Z) + ") outcome=" +
+						(outcome == DigOutcome::Removed ? "Removed" :
+								"Uncertain"));
+				break;
+			}
+			// The first dig's delta reveals the raw grade item
+			// (e.g. factuanti:raw_coal_normal).
+			for (const auto &entry : delta) {
+				if (entry.first.rfind("factuanti:raw_", 0) == 0)
+					yield_item = entry.first;
+			}
+			if (i == 0 && yield_item.empty()) {
+				log("warning: the first ore dig at (" +
+						std::to_string(pos.X) + "," +
+						std::to_string(pos.Y) + "," +
+						std::to_string(pos.Z) + ") yielded no raw item" +
+						" (content=" +
+						std::to_string(nodeContentAt(pos)) +
+						", outcome=" +
+						(outcome == DigOutcome::Removed ? "Removed" :
+							outcome == DigOutcome::Kept ? "Kept" :
+							"Uncertain") + ")");
+				const auto om = m_ore_meta.find(pos);
+				if (om != m_ore_meta.end())
+					log("  deposit meta: type='" + om->second.ore_type +
+							"' purity='" + om->second.purity +
+							"' max='" + om->second.max +
+							"' remaining='" + om->second.remaining + "'");
+				else
+					log("  deposit meta: (none observed)");
+				for (const auto &entry : delta)
+					log("  delta: " + entry.first + " x" +
+							std::to_string(entry.second));
+				break;
+			}
+		}
+		return yield_item;
+	}
+
+	/// The fuel heat of a raw coal grade (the Rust fuel_heat table:
+	/// impure 1, normal 2, rich 3, pure 4; purified coal 4).
+	static u32 coalHeatOf(const std::string &raw_item)
+	{
+		if (raw_item == "factuanti:raw_coal_pure")
+			return 4;
+		if (raw_item == "factuanti:raw_coal_rich")
+			return 3;
+		if (raw_item == "factuanti:raw_coal_normal")
+			return 2;
+		if (raw_item == "factuanti:raw_coal_impure")
+			return 1;
+		return 0;
+	}
+
+	/// The purifier recipe index (1-based, into the machine-compatible
+	/// recipe list) of a raw iron grade. The purifier recipes are
+	/// registration-ordered: coal(4 grades), iron(4), copper(4), ... — the
+	/// iron grades are CHG:5..CHG:8 (impure/normal/rich/pure).
+	static u16 purifierRecipeIndexOfIron(const std::string &raw_item)
+	{
+		if (raw_item == "factuanti:raw_iron_ore_impure")
+			return 5;
+		if (raw_item == "factuanti:raw_iron_ore_normal")
+			return 6;
+		if (raw_item == "factuanti:raw_iron_ore_rich")
+			return 7;
+		if (raw_item == "factuanti:raw_iron_ore_pure")
+			return 8;
+		return 6; // normal (the fallback batch)
+	}
+
+	// ------------------------------------------------------------------
+	// survival bootstrap scenario (early-gameplay plan increments 0/1)
+	// ------------------------------------------------------------------
+
+	/// F09 Tier-2 survival acquisition scenario: the early-game loop with
+	/// NO /give, NO creative and NO direct FFI — the stock client's
+	/// survival path on a v6 world:
+	///   1. hand-dig stone/terrain while descending a shaft (the dig drop
+	///      path) and fall-predict like the stock client;
+	///   2. find + mine the coal/iron deposits (F07 manual-dig yield through
+	///      the drained batch; the ore nodes are KEPT);
+	///   3. craft the Tier-1 bootstrap through the engine craft grid
+	///      (furnace + generator + purifier + chest from 27 stone) and place
+	///      the machine stack;
+	///   4. power the furnace with MINED raw coal, purify the raw iron and
+	///      smelt the concentrate -> ingot;
+	///   5. conservation asserted at every phase.
+	int runSurvivalBootstrap()
+	{
+		const auto t_start = std::chrono::steady_clock::now();
+		// Generous wall-clock budget: the scenario digs hundreds of nodes
+		// (each paced by the anti-cheat dig LagPool) and runs two 60-tick
+		// machine cycles. An impure coal deposit weighs 3-4x the digs of a
+		// rich one, so the budget covers the worst plausible grade.
+		const auto t_deadline = t_start + std::chrono::minutes(20);
+
+		if (!connectAndJoin())
+			return 1;
+
+		m_pos = m_spawn_pos; // claim the spawn position
+		// Look straight down while working (pitch in degrees×100, like
+		// the stock client; positive = down through the server's
+		// rotateYZBy): the server culls block sends outside the camera's
+		// sight cone, and the descent needs the blocks under the feet.
+		m_pitch = 9000;
+
+		// --- content ids the scenario keys on ---------------------------
+		const content_t stone_id = contentId("factuanti:stone");
+		const content_t coal_ore_id = contentId("factuanti:ore_coal");
+		const content_t iron_ore_id = contentId("factuanti:ore_iron");
+		const content_t gen_id = contentId("factuanti:generator_coal");
+		const content_t furn_id = contentId("factuanti:furnace_mk1");
+		const content_t purif_id = contentId("factuanti:purifier_mk1");
+		const content_t chest_id = contentId("factuanti:chest");
+		if (stone_id == CONTENT_IGNORE || coal_ore_id == CONTENT_IGNORE ||
+				iron_ore_id == CONTENT_IGNORE || gen_id == CONTENT_IGNORE ||
+				furn_id == CONTENT_IGNORE || purif_id == CONTENT_IGNORE ||
+				chest_id == CONTENT_IGNORE)
+			return fail("survival: required node ids missing from nodedef");
+
+		if (m_opts.verbose)
+			log("survival: content ids stone=" +
+					std::to_string(stone_id) + " coal_ore=" +
+					std::to_string(coal_ore_id) + " iron_ore=" +
+					std::to_string(iron_ore_id) + " gen=" +
+					std::to_string(gen_id) + " furn=" +
+					std::to_string(furn_id) + " purif=" +
+					std::to_string(purif_id) + " chest=" +
+					std::to_string(chest_id));
+
+		log("survival: spawn claimed at (" + std::to_string(m_pos.X) + "," +
+				std::to_string(m_pos.Y) + "," + std::to_string(m_pos.Z) +
+				") feet=(" + std::to_string(feetNode().X) + "," +
+				std::to_string(feetNode().Y) + "," +
+				std::to_string(feetNode().Z) + ")");
+
+		// --- Phase 1: descent + acquisition ------------------------------
+		// Targets: 27 stone (furnace 8 + generator 9 + purifier 6 + chest
+		// 4 — the unique-multiset Tier-1 craft set), one purifier batch of
+		// raw iron (4) and a coal fuel budget.
+		// The generator burns 4 heat/tick (the Rust fuel_heat table: raw
+		// coal grades weigh 1..4 heat), so the budget in raw units depends
+		// on the deposit grade. Purity is per-position, so the scenario
+		// probes reachable coal nodes (one dig each; the grade is read from
+		// the inventory delta) and commits to the BEST grade found — mining
+		// an impure deposit to the budget would take 3-4x the digs of a
+		// rich/pure one. A 25% reserve stays in the main list as the refuel
+		// safety net should the generator run dry before the ingot.
+		const u32 STONE_TARGET = 27;
+		const u32 IRON_BATCH = 4;
+		const u32 COAL_BUDGET_HEAT = 600; // 120 machine ticks + idle burn
+		const u32 MAX_DIGS = 1200;
+		const s16 DEPTH_FLOOR = -60; // honest stop: no infinite shaft
+
+		// Stone held at join (the conservation invariant's baseline; a
+		// resumed run may carry stock from an earlier session).
+		const u32 stone_at_join = mainItemCount("factuanti:stone");
+		u32 stone_mined = 0;
+		u32 digs = 0;
+		u32 coal_need = 0; // feed budget in raw units (0 = grade unknown)
+		u32 coal_target = 0; // feed budget + reserve (mining target)
+		std::string coal_grade_item;
+		u32 coal_heat = 0;
+		v3s16 coal_best_pos{0, 0, 0};
+		bool coal_best_found = false;
+		std::vector<v3s16> coal_probed; // coal node positions already probed
+		std::string coal_sig; // last logged (grade, need) signature
+		u32 iron_mined = 0;
+		std::string iron_grade_item;
+		bool phase1_ok = true;
+		std::string phase1_reason = "targets met";
+
+		auto coalProbed = [&](const v3s16 &pos) {
+			return std::find(coal_probed.begin(), coal_probed.end(), pos) !=
+					coal_probed.end();
+		};
+		// Coal bookkeeping: units of the chosen grade mined so far.
+		auto coalGradeUnits = [&]() -> u32 {
+			return coal_grade_item.empty() ? 0 :
+					mainItemCount(coal_grade_item);
+		};
+		auto coalMined = [&]() {
+			return coal_target > 0 && coalGradeUnits() >= coal_target;
+		};
+		auto ironReady = [&]() {
+			return iron_mined >= IRON_BATCH && !iron_grade_item.empty();
+		};
+		auto stoneDone = [&]() {
+			return mainItemCount("factuanti:stone") >= STONE_TARGET;
+		};
+
+		while (phase1_ok) {
+			if (m_hp_zero_seen) {
+				phase1_ok = false;
+				phase1_reason = "player died during the descent";
+				break;
+			}
+			if (std::chrono::steady_clock::now() > t_deadline) {
+				phase1_ok = false;
+				phase1_reason = "wall-clock budget exhausted";
+				break;
+			}
+			if (digs >= MAX_DIGS) {
+				phase1_ok = false;
+				phase1_reason = "dig budget exhausted";
+				break;
+			}
+			if (stoneDone() && ironReady() && coalMined())
+				break;
+
+			const v3s16 feet = feetNode();
+			if (feet.Y <= DEPTH_FLOOR) {
+				phase1_ok = false;
+				phase1_reason = "depth floor reached with targets missing";
+				break;
+			}
+
+			// (a) Acquisition scan: reachable ore is mined in place whether
+			//     or not it blocks the descent (the kept ore node stays put;
+			//     the digger stands on it while its deposit is mined).
+			if (!coalMined()) {
+				std::vector<v3s16> coal_nodes =
+						scanReachable(feet, coal_ore_id, 8);
+				bool progressed = false;
+				for (const v3s16 &pos : coal_nodes) {
+					if (coalProbed(pos))
+						continue;
+					coal_probed.push_back(pos);
+					const std::string yielded = mineOreNode(pos, 1);
+					digs++;
+					progressed = true;
+					if (yielded.empty())
+						continue;
+					const u32 heat = coalHeatOf(yielded);
+					if (heat == 0)
+						continue;
+					if (!coal_best_found || heat > coal_heat) {
+						coal_best_found = true;
+						coal_best_pos = pos;
+						coal_grade_item = yielded;
+						coal_heat = heat;
+					}
+					if (coal_heat >= 3)
+						break; // rich or better: probing can not pay off more
+				}
+				if (coal_best_found &&
+						!reachableFromFeet(feet, coal_best_pos)) {
+					// The committed node drifted out of reach (an escape or
+					// a fall moved the digger): re-probe from here, keeping
+					// the probed set fresh.
+					coal_best_found = false;
+					coal_probed.clear();
+					continue;
+				}
+				if (coal_best_found) {
+					coal_need = (COAL_BUDGET_HEAT + coal_heat - 1) /
+							coal_heat;
+					coal_target = coal_need + coal_need / 4; // 25% reserve
+					const std::string sig = coal_grade_item + ":" +
+							std::to_string(coal_need);
+					if (sig != coal_sig) {
+						coal_sig = sig;
+						log("survival: coal grade '" + coal_grade_item +
+								"' heat=" + std::to_string(coal_heat) +
+								" need=" + std::to_string(coal_need) +
+								" target=" + std::to_string(coal_target));
+					}
+					const u32 have = coalGradeUnits();
+					if (have < coal_target) {
+						const u32 more = coal_target - have;
+						mineOreNode(coal_best_pos, more);
+						digs += more;
+					}
+					progressed = true;
+				}
+				if (progressed)
+					continue;
+			}
+			if (!ironReady()) {
+				std::vector<v3s16> iron_nodes =
+						scanReachable(feet, iron_ore_id, 4);
+				if (!iron_nodes.empty()) {
+					const u32 batch = IRON_BATCH - iron_mined;
+					const std::string yielded =
+							mineOreNode(iron_nodes[0], batch);
+					digs += batch;
+					if (!yielded.empty()) {
+						iron_grade_item = yielded;
+						iron_mined += batch;
+						log("survival: iron grade '" + iron_grade_item +
+								"' batch mined");
+						continue;
+					}
+				}
+			}
+
+			// (b) Movement: the node below the feet decides the next move.
+			const v3s16 below = feet + v3s16(0, -1, 0);
+			const content_t c_below = nodeContentAt(below);
+
+			if (c_below != CONTENT_IGNORE && isPassableContent(c_below)) {
+				// Air/liquid below: fall-predict, no dig.
+				if (m_opts.verbose)
+					log("loop: feet=(" + std::to_string(feet.X) + "," +
+							std::to_string(feet.Y) + "," +
+							std::to_string(feet.Z) + ") below content=" +
+							std::to_string(c_below) + " — falling");
+				fallPredictAndDeclare();
+				continue;
+			}
+
+			if (c_below == CONTENT_IGNORE) {
+				// Unknown: pump for the block, then (still unknown) blind-dig
+				// — the server decides and the ADDNODE/REMOVENODE mirror
+				// keeps the prediction honest.
+				pumpFor(1200);
+				const content_t c2 = nodeContentAt(below);
+				if (c2 != CONTENT_IGNORE && isPassableContent(c2)) {
+					fallPredictAndDeclare();
+					continue;
+				}
+				digNodeAt(below);
+				digs++;
+				fallPredictAndDeclare();
+				continue;
+			}
+
+			// Solid below: terrain or a kept ore node (ANY of the eight
+			// v6 deposit types — F07 keeps every one of them).
+			const bool below_is_ore = isOreContent(c_below);
+			if (below_is_ore) {
+				// A kept ore node blocks the descent (F07 keeps the node).
+				// The acquisition scan (a) mines reachable ore — including
+				// this node when it is the committed candidate — in place;
+				// here we only step around it when the descent must go on.
+				const bool descent_needed =
+						!stoneDone() || !ironReady() || !coalMined();
+				if (descent_needed) {
+					if (!escapeSideways()) {
+						phase1_ok = false;
+						phase1_reason =
+								"stuck on a kept ore node, both sides blocked";
+						break;
+					}
+				}
+				continue;
+			}
+
+			// Terrain below: dig it (the drop lands in the inventory), then
+			// fall-predict into the hole.
+			{
+				const std::map<std::string, u32> before = mainListTotals();
+				std::map<std::string, u32> delta;
+				const DigOutcome outcome = digNodeAt(below, 560, &delta);
+				digs++;
+				if (delta.empty())
+					delta = waitForMainDelta(before, 1500);
+				const auto stone_it = delta.find("factuanti:stone");
+				if (stone_it != delta.end())
+					stone_mined += stone_it->second;
+				if (outcome == DigOutcome::Removed) {
+					fallPredictAndDeclare();
+				} else {
+					std::string node_name = "?";
+					const content_t c_now = nodeContentAt(below);
+					if (m_nodedef && c_now != CONTENT_IGNORE)
+						node_name = m_nodedef->get(MapNode(c_now)).name;
+					log("warning: terrain dig at (" +
+							std::to_string(below.X) + "," +
+							std::to_string(below.Y) + "," +
+							std::to_string(below.Z) + ") [" + node_name +
+							"] kept/uncertain — retrying");
+				}
+			}
+		}
+
+		if (!phase1_ok) {
+			const std::string detail =
+					"phase=acquisition stone_mined=" +
+					std::to_string(stone_mined) +
+					" stone_inv=" +
+					std::to_string(mainItemCount("factuanti:stone")) +
+					" coal_grade='" + coal_grade_item + "'" +
+					" coal_need=" + std::to_string(coal_need) +
+					" iron_mined=" + std::to_string(iron_mined) +
+					" digs=" + std::to_string(digs) +
+					" depth=" + std::to_string(feetNode().Y);
+			log("survival: phase 1 failed: " + phase1_reason);
+			record(false, elapsedMsSince(t_start), "survival-bootstrap",
+					detail + " failure=\"" + phase1_reason + "\"");
+			if (m_srp_user)
+				srp_user_delete(static_cast<SRPUser *>(m_srp_user));
+			if (m_con)
+				m_con->Disconnect();
+			return 1;
+		}
+
+		log("survival: phase 1 done — stone=" +
+				std::to_string(mainItemCount("factuanti:stone")) +
+				" coal('" + coal_grade_item + "')=" +
+				std::to_string(coalGradeUnits()) +
+				" iron='" + iron_grade_item + "'=" +
+				std::to_string(iron_mined) + " digs=" +
+				std::to_string(digs));
+
+		// --- Phase 2: craft the Tier-1 bootstrap -------------------------
+		struct CraftSpec {
+			const char *item;
+			u16 inputs;
+		};
+		const CraftSpec crafts[] = {
+			{"factuanti:furnace_mk1", 8},
+			{"factuanti:generator_coal", 9},
+			{"factuanti:purifier_mk1", 6},
+			{"factuanti:chest", 4},
+		};
+		const u32 stone_at_phase2 = mainItemCount("factuanti:stone");
+		u32 stone_consumed = 0;
+		for (const CraftSpec &spec : crafts) {
+			// Idempotent: a resumed run may already carry the crafted item
+			// (the player store persists across driver runs).
+			if (mainItemCount(spec.item) >= 1) {
+				log("survival: " + std::string(spec.item) +
+						" already crafted — skipping");
+				continue;
+			}
+			if (!craftItem(spec.item, "factuanti:stone", spec.inputs)) {
+				const std::string detail =
+						"phase=craft failed_item=" +
+						std::string(spec.item) +
+						" stone=" + std::to_string(stone_at_phase2);
+				record(false, elapsedMsSince(t_start), "survival-bootstrap",
+						detail);
+				return fail("survival: craft of " +
+						std::string(spec.item) + " failed");
+			}
+			stone_consumed += spec.inputs;
+			log("survival: crafted " + std::string(spec.item));
+		}
+
+		// --- Phase 3: place the machine stack -----------------------------
+		// The stack (generator + furnace + purifier + chest) needs a CLEAR
+		// line of four positions starting at the feet (the power grid chains
+		// 6-adjacent machines). A kept ore node (F07) blocks any line through
+		// it, so the layout search tries the vertical column above the feet
+		// and the four horizontal directions, verifying every position can be
+		// cleared (dig -> Removed) before committing to it.
+		const v3s16 feet = feetNode();
+		const v3s16 steps[5] = {
+			v3s16(0, 1, 0), // vertical up (the classic stack)
+			v3s16(1, 0, 0), v3s16(-1, 0, 0), v3s16(0, 0, 1), v3s16(0, 0, -1),
+		};
+		v3s16 gen_pos{0, 0, 0}, furn_pos{0, 0, 0}, purif_pos{0, 0, 0},
+				chest_pos{0, 0, 0};
+		bool layout_found = false;
+		for (const v3s16 &step : steps) {
+			v3s16 pos[4];
+			pos[0] = feet; // the air node the digger stands in
+			for (int i = 1; i < 4; i++)
+				pos[i] = pos[i - 1] + step;
+			bool ok = true;
+			for (int i = 1; i < 4 && ok; i++) {
+				if (!reachableFromFeet(feet, pos[i])) {
+					ok = false;
+					break;
+				}
+				const content_t c = nodeContentAt(pos[i]);
+				if (c != CONTENT_IGNORE && isPassableContent(c))
+					continue; // already air
+				if (c != CONTENT_IGNORE && isOreContent(c)) {
+					ok = false; // a kept ore node blocks the line
+					break;
+				}
+				// Solid terrain: clear it and verify the dig removed it.
+				const DigOutcome outcome = digNodeAt(pos[i]);
+				digs++;
+				if (outcome != DigOutcome::Removed) {
+					ok = false;
+					break;
+				}
+				pumpFor(120);
+			}
+			if (!ok)
+				continue;
+			gen_pos = pos[0];
+			furn_pos = pos[1];
+			purif_pos = pos[2];
+			chest_pos = pos[3];
+			layout_found = true;
+			break;
+		}
+		if (!layout_found)
+			return fail("survival: no clear machine-stack layout around "
+					"the feet");
+		log("survival: stack layout found — gen=(" +
+				std::to_string(gen_pos.X) + "," +
+				std::to_string(gen_pos.Y) + "," +
+				std::to_string(gen_pos.Z) + ")");
+
+		const s16 gen_slot = mainSlotOf("factuanti:generator_coal");
+		const s16 furn_slot = mainSlotOf("factuanti:furnace_mk1");
+		const s16 purif_slot = mainSlotOf("factuanti:purifier_mk1");
+		const s16 chest_slot = mainSlotOf("factuanti:chest");
+		if (gen_slot < 0 || furn_slot < 0 || purif_slot < 0 ||
+				chest_slot < 0)
+			return fail("survival: a crafted machine vanished from the "
+					"inventory");
+		// Place the stack along the found layout: every position is the
+		// cleared air node the layout search verified (under is buildable,
+		// so the engine places exactly there).
+		if (!placeNode(static_cast<u16>(gen_slot), gen_pos,
+					gen_pos + v3s16(0, 1, 0), gen_id, 15000, "generator",
+					&gen_pos))
+			return fail("survival: generator placement not confirmed");
+		if (!placeNode(static_cast<u16>(furn_slot), furn_pos,
+					furn_pos + v3s16(0, 1, 0), furn_id, 15000, "furnace",
+					&furn_pos))
+			return fail("survival: furnace placement not confirmed");
+		if (!placeNode(static_cast<u16>(purif_slot), purif_pos,
+					purif_pos + v3s16(0, 1, 0), purif_id, 15000, "purifier",
+					&purif_pos))
+			return fail("survival: purifier placement not confirmed");
+		if (!placeNode(static_cast<u16>(chest_slot), chest_pos,
+					chest_pos + v3s16(0, 1, 0), chest_id, 15000, "chest",
+					&chest_pos))
+			return fail("survival: chest placement not confirmed");
+		log("survival: machines placed gen=(" + std::to_string(gen_pos.X) +
+				"," + std::to_string(gen_pos.Y) + "," +
+				std::to_string(gen_pos.Z) + ") furn=(" +
+				std::to_string(furn_pos.X) + "," +
+				std::to_string(furn_pos.Y) + "," +
+				std::to_string(furn_pos.Z) + ") purif=(" +
+				std::to_string(purif_pos.X) + "," +
+				std::to_string(purif_pos.Y) + "," +
+				std::to_string(purif_pos.Z) + ") chest=(" +
+				std::to_string(chest_pos.X) + "," +
+				std::to_string(chest_pos.Y) + "," +
+				std::to_string(chest_pos.Z) + ")");
+
+		// --- Phase 4: run the smelt loop ----------------------------------
+		// Open all three machine formspecs: the bridge syncs the open
+		// formspec inventories to the Rust core at ~2 Hz, which is how the
+		// moves below reach the simulation.
+		interactUseAt(gen_pos);
+		const std::string gen_form = formspecFormname(gen_pos);
+		if (!waitFor([this, gen_form] {
+				return m_formspec_names_seen.count(gen_form) > 0;
+			}, 10000, "generator formspec"))
+			return fail("survival: generator formspec never arrived");
+		interactUseAt(furn_pos);
+		const std::string furn_form = formspecFormname(furn_pos);
+		if (!waitFor([this, furn_form] {
+				return m_formspec_names_seen.count(furn_form) > 0;
+			}, 10000, "furnace formspec"))
+			return fail("survival: furnace formspec never arrived");
+		interactUseAt(purif_pos);
+		const std::string purif_form = formspecFormname(purif_pos);
+		if (!waitFor([this, purif_form] {
+				return m_formspec_names_seen.count(purif_form) > 0;
+			}, 10000, "purifier formspec"))
+			return fail("survival: purifier formspec never arrived");
+
+		// Select the furnace recipe 0 (iron_ore -> iron_ingot, CHG:1) and
+		// the purifier recipe of the observed iron grade. The server
+		// validates a submit against the LAST-SHOWN formspec of the peer
+		// (handleCommand_InventoryFields), so each machine's formspec is
+		// (re)opened right before its submit — the USE and the submit ride
+		// the same reliable channel, so the server sees them in order.
+		interactUseAt(furn_pos);
+		pumpFor(100);
+		sendFormspecSubmit(furn_form, {{"recipe_list", "CHG:1"}});
+		pumpFor(100);
+		const u16 purif_recipe = purifierRecipeIndexOfIron(iron_grade_item);
+		interactUseAt(purif_pos);
+		pumpFor(100);
+		sendFormspecSubmit(purif_form,
+				{{"recipe_list", "CHG:" + std::to_string(purif_recipe)}});
+		pumpFor(100);
+		log("survival: recipes selected furnace=CHG:1 purifier=CHG:" +
+				std::to_string(purif_recipe));
+
+		// Load the purifier: one batch of 4 raw iron.
+		if (!moveToMachine(iron_grade_item, IRON_BATCH, purif_pos))
+			return fail("survival: raw iron load into the purifier failed");
+
+		// Load the generator: the coal fuel budget (the grade read in
+		// phase 1). The generator burns 4 heat/tick from this moment. The
+		// reserve stays in the main list as the refuel safety net.
+		const u32 coal_have = coalGradeUnits();
+		const u32 coal_feed = coal_need < coal_have ? coal_need : coal_have;
+		if (!moveToMachine(coal_grade_item, coal_feed, gen_pos))
+			return fail("survival: raw coal load into the generator failed");
+		u32 coal_fed_total = coal_feed;
+		log("survival: fed " + std::to_string(coal_feed) + " '" +
+				coal_grade_item + "' to the generator (reserve=" +
+				std::to_string(coal_have - coal_feed) + ")");
+
+		// Refuel helper: top the generator up from the main-list reserve.
+		auto refuel = [&]() -> bool {
+			const u32 reserve = mainItemCount(coal_grade_item);
+			if (reserve == 0)
+				return false;
+			if (!moveToMachine(coal_grade_item, reserve, gen_pos))
+				return false;
+			coal_fed_total += reserve;
+			log("survival: refuelled " + std::to_string(reserve) +
+					" '" + coal_grade_item + "'");
+			return true;
+		};
+
+		// Production: the purifier runs one 60-tick batch (4 raw ->
+		// concentrate + gangue), the concentrate feeds the furnace (60
+		// ticks -> ingot). Refuel safety net: if the generator runs dry
+		// before the batch completes, top it up from the reserve.
+		bool concentrate_seen = waitFor([this, purif_pos] {
+				return snapshotCount(machineInv(purif_pos).output,
+						"factuanti:iron_ore") >= 1;
+			}, 45000, "purifier concentrate");
+		if (!concentrate_seen &&
+				snapshotTotal(machineInv(gen_pos).input) == 0) {
+			// The generator ran dry: refuel and keep waiting.
+			if (refuel()) {
+				concentrate_seen = waitFor([this, purif_pos] {
+						return snapshotCount(machineInv(purif_pos).output,
+								"factuanti:iron_ore") >= 1;
+					}, 90000, "purifier concentrate (refuel)");
+			}
+		}
+		if (!concentrate_seen)
+			return fail("survival: the purifier never produced the "
+					"concentrate");
+
+		// Snapshot the purifier output BEFORE moving (the conservation
+		// proof needs the full batch yield).
+		const MachineInvSnapshot purif_snapshot = machineInv(purif_pos);
+		const u32 concentrate_total =
+				snapshotCount(purif_snapshot.output, "factuanti:iron_ore");
+		const u32 gangue_total =
+				snapshotCount(purif_snapshot.output, "factuanti:gangue");
+
+		// Move ONE concentrate unit into the furnace.
+		const u32 conc_slot = machineSlotOf(purif_pos, "output",
+				"factuanti:iron_ore");
+		if (conc_slot == static_cast<u32>(-1))
+			return fail("survival: the concentrate slot vanished");
+		moveMachineList(purif_pos, "output",
+				static_cast<u16>(conc_slot), furn_pos, "input", 1);
+
+		// The furnace smelts the concentrate (60 ticks). Refuel safety net:
+		// if the generator ran dry mid-cycle, top it up and keep waiting.
+		bool ingot = waitFor([this, furn_pos] {
+				return snapshotCount(machineInv(furn_pos).output,
+						"factuanti:iron_ingot") >= 1;
+			}, 45000, "iron ingot");
+		if (!ingot && snapshotTotal(machineInv(gen_pos).input) == 0 &&
+				refuel()) {
+			ingot = waitFor([this, furn_pos] {
+					return snapshotCount(machineInv(furn_pos).output,
+							"factuanti:iron_ingot") >= 1;
+				}, 90000, "iron ingot (refuel)");
+		}
+		if (!ingot)
+			return fail("survival: the furnace never produced the ingot");
+
+		// --- Phase 5: conservation ----------------------------------------
+		const u32 stone_left = mainItemCount("factuanti:stone");
+		const u32 ingots = snapshotCount(machineInv(furn_pos).output,
+				"factuanti:iron_ingot");
+		const u32 gen_coal_left =
+				snapshotTotal(machineInv(gen_pos).input);
+		const u32 purif_input_left =
+				snapshotTotal(machineInv(purif_pos).input);
+
+		std::string conservation_error;
+		// Stone: everything the player holds was either there at join,
+		// dropped by a dig (counted by digNodeAt — descent, layout clearing
+		// and escapes alike) or consumed by the crafts — nothing vanished or
+		// duplicated player-side.
+		if (stone_left + stone_consumed != stone_at_join + m_stone_dug)
+			conservation_error = "stone conservation broken: join=" +
+					std::to_string(stone_at_join) + " dug=" +
+					std::to_string(m_stone_dug) + " left=" +
+					std::to_string(stone_left) + " consumed=" +
+					std::to_string(stone_consumed);
+		// Purifier batch: 4 raw -> concentrate + gangue (the grade yield
+		// table: impure 1+3, normal 2+2, rich 3+1, pure 4+0).
+		if (concentrate_total + gangue_total != IRON_BATCH)
+			conservation_error = "purifier batch conservation broken: "
+					"concentrate=" + std::to_string(concentrate_total) +
+					" gangue=" + std::to_string(gangue_total);
+		// Furnace: one concentrate in -> ingots out.
+		if (ingots < 1)
+			conservation_error = "no ingot produced";
+		// Generator fuel: the NATIVE coal decreased (the burn reached the
+		// authoritative store — no infinite fuel).
+		if (gen_coal_left >= coal_fed_total)
+			conservation_error = "generator fuel not consumed: left=" +
+					std::to_string(gen_coal_left) + " fed=" +
+					std::to_string(coal_fed_total);
+		// The purifier input must be empty (the whole batch was consumed).
+		if (purif_input_left != 0)
+			conservation_error = "purifier input not drained: " +
+					std::to_string(purif_input_left);
+
+		const u64 duration_ms = elapsedMsSince(t_start);
+		const std::string detail =
+				"stone_mined=" + std::to_string(stone_mined) +
+				" stone_dug=" + std::to_string(m_stone_dug) +
+				" stone_left=" + std::to_string(stone_left) +
+				" coal_grade='" + coal_grade_item + "'" +
+				" coal_fed=" + std::to_string(coal_fed_total) +
+				" coal_left=" + std::to_string(gen_coal_left) +
+				" iron_grade='" + iron_grade_item + "'" +
+				" concentrate=" + std::to_string(concentrate_total) +
+				" gangue=" + std::to_string(gangue_total) +
+				" ingots=" + std::to_string(ingots) +
+				" digs=" + std::to_string(digs) +
+				" depth=" + std::to_string(feetNode().Y) +
+				" production=EXECUTED";
+		const bool pass = conservation_error.empty();
+		record(pass, duration_ms, "survival-bootstrap",
+				pass ? detail : detail + " error=\"" + conservation_error +
+						"\"");
+
+		if (m_srp_user)
+			srp_user_delete(static_cast<SRPUser *>(m_srp_user));
+		m_con->Disconnect();
+
+		std::cout << "driver: scenario survival_bootstrap "
+				<< (pass ? "PASS" : "FAIL") << " in " << duration_ms
+				<< "ms (" << detail << ")" << std::endl;
+		if (!pass)
+			std::cerr << "driver: FAIL: " << conservation_error
+					<< std::endl;
+		return pass ? 0 : 1;
+	}
+
+	// ------------------------------------------------------------------
+	// survival automation scenario (early-gameplay plan increment 2)
+	// ------------------------------------------------------------------
+
+	/// The horizontal belt-direction offsets (param2 & 0x07: 0=North,
+	/// 1=East, 2=South, 3=West — BeltDirection::offset in the Rust belt).
+	static v3s16 beltDirectionOffset(u8 param2)
+	{
+		switch (param2 & 0x07) {
+		case 1:
+			return v3s16(1, 0, 0);
+		case 2:
+			return v3s16(0, 0, 1);
+		case 3:
+			return v3s16(-1, 0, 0);
+		default: // 0 (North) and the unused 4/5 fall back to North
+			return v3s16(0, 0, -1);
+		}
+	}
+
+	/// The facedir prediction mirror (placement.cpp placementParam2): the
+	/// belt direction the server computes from the player position to the
+	/// aimed `under` node — only the four horizontal cardinals.
+	static u8 predictBeltParam2(const v3s16 &under, const v3s16 &player)
+	{
+		const v3s16 dir = under - player;
+		if (std::abs(dir.X) > std::abs(dir.Z))
+			return dir.X < 0 ? 3 : 1;
+		return dir.Z < 0 ? 2 : 0;
+	}
+
+	/// F09 Tier-2 stretch scenario: the first automation. The bootstrap
+	/// scenario proved the no-/give acquisition loop; this one proves the
+	/// miner/belt mechanics end-to-end through the stock protocol:
+	///   1. find a reachable ore deposit (the shaft neighbourhood);
+	///   2. place a miner over the deposit (the placement adapter targets
+	///      it), a generator beside it (power) and a belt line into a chest;
+	///   3. fuel the generator, let the miner extract (drained-batch
+	///      OP_KIND_MINER_EXTRACT, native-wins) and the belt carry the raw
+	///      ore into the chest;
+	///   4. cut the power (reclaim the generator), let the pipeline drain
+	///      into the chest and assert the transport conservation: the chest
+	///      received exactly the deposit-counter decrement — nothing
+	///      duplicated, nothing lost.
+	/// The machine items themselves are /give inputs (the Tier-2 mechanics
+	/// convention — the cycle scenario does the same); proving the
+	/// ACQUISITION loop without /give is the bootstrap scenario's job.
+	int runSurvivalAutomation()
+	{
+		const auto t_start = std::chrono::steady_clock::now();
+		const auto t_deadline = t_start + std::chrono::minutes(8);
+
+		if (!connectAndJoin())
+			return 1;
+
+		m_pos = m_spawn_pos;
+		// Look straight down while prospecting (pitch in degrees×100, like
+		// the stock client; positive = down through the server's
+		// rotateYZBy): the server culls block sends outside the camera's
+		// sight cone, and the descent needs the blocks under the feet.
+		m_pitch = 9000;
+
+		// --- content ids ------------------------------------------------
+		const content_t coal_ore_id = contentId("factuanti:ore_coal");
+		const content_t iron_ore_id = contentId("factuanti:ore_iron");
+		const content_t miner_id = contentId("factuanti:miner_mk1");
+		const content_t belt_id = contentId("factuanti:belt_mk1");
+		const content_t chest_id = contentId("factuanti:chest");
+		const content_t gen_id = contentId("factuanti:generator_coal");
+		if (coal_ore_id == CONTENT_IGNORE || iron_ore_id == CONTENT_IGNORE ||
+				miner_id == CONTENT_IGNORE || belt_id == CONTENT_IGNORE ||
+				chest_id == CONTENT_IGNORE || gen_id == CONTENT_IGNORE)
+			return fail("automation: required node ids missing from nodedef");
+
+		log("automation: spawn claimed at (" + std::to_string(m_pos.X) +
+				"," + std::to_string(m_pos.Y) + "," +
+				std::to_string(m_pos.Z) + ")");
+
+		// --- Phase 1: find a reachable ore deposit ----------------------
+		// The bootstrap shaft neighbourhood carries mined deposits; if none
+		// is reachable (a standalone run), descend a bounded shaft and
+		// re-scan (the ore zones start at y=-5 / y=-10).
+		v3s16 ore_pos{0, 0, 0};
+		content_t ore_content = CONTENT_IGNORE;
+		u32 prospect_digs = 0;
+		const u32 MAX_PROSPECT_DIGS = 60;
+		while (ore_content == CONTENT_IGNORE) {
+			if (std::chrono::steady_clock::now() > t_deadline ||
+					prospect_digs >= MAX_PROSPECT_DIGS)
+				return fail("automation: no reachable ore deposit found");
+
+			const v3s16 feet = feetNode();
+			for (content_t id : {coal_ore_id, iron_ore_id}) {
+				for (const v3s16 &pos : scanReachable(feet, id, 8)) {
+					// The miner must sit ABOVE the deposit with room for the
+					// train around it — and the miner position itself must
+					// not be a kept ore node (F07 blocks placement).
+					const v3s16 miner_pos = pos + v3s16(0, 1, 0);
+					if (!reachableFromFeet(feet, miner_pos))
+						continue;
+					const content_t mc = nodeContentAt(miner_pos);
+					if (mc != CONTENT_IGNORE && isOreContent(mc))
+						continue;
+					ore_pos = pos;
+					ore_content = id;
+					break;
+				}
+				if (ore_content != CONTENT_IGNORE)
+					break;
+			}
+			if (ore_content != CONTENT_IGNORE)
+				break;
+
+			// No ore in reach: descend (dig the node below the feet, or step
+			// around a kept ore node) and re-scan.
+			const v3s16 feet2 = feetNode();
+			const v3s16 below = feet2 + v3s16(0, -1, 0);
+			const content_t c_below = nodeContentAt(below);
+			if (c_below != CONTENT_IGNORE && isPassableContent(c_below)) {
+				fallPredictAndDeclare();
+				continue;
+			}
+			if (c_below == CONTENT_IGNORE) {
+				pumpFor(1200);
+				const content_t c2 = nodeContentAt(below);
+				if (c2 != CONTENT_IGNORE && isPassableContent(c2)) {
+					fallPredictAndDeclare();
+					continue;
+				}
+				digNodeAt(below);
+				prospect_digs++;
+				fallPredictAndDeclare();
+				continue;
+			}
+			if (isOreContent(c_below)) {
+				// A kept ore node blocks the descent: step around it (the
+				// prospect scan above already checks reachability).
+				if (!escapeSideways())
+					return fail("automation: prospecting stuck on a kept "
+							"ore node");
+				continue;
+			}
+			// Terrain: dig it (the drop is junk for this scenario) and fall.
+			digNodeAt(below);
+			prospect_digs++;
+			fallPredictAndDeclare();
+		}
+
+		const v3s16 miner_pos = ore_pos + v3s16(0, 1, 0);
+		log("automation: ore at (" + std::to_string(ore_pos.X) + "," +
+				std::to_string(ore_pos.Y) + "," + std::to_string(ore_pos.Z) +
+				") miner at (" + std::to_string(miner_pos.X) + "," +
+				std::to_string(miner_pos.Y) + "," +
+				std::to_string(miner_pos.Z) + ")");
+
+		// --- Phase 2: the /give inputs (Tier-2 mechanics convention) ----
+		if (!giveItem("factuanti:miner_mk1", 1))
+			return fail("automation: miner give failed");
+		if (!giveItem("factuanti:belt_mk1", 4))
+			return fail("automation: belt give failed");
+		if (!giveItem("factuanti:chest", 1))
+			return fail("automation: chest give failed");
+		if (!giveItem("factuanti:generator_coal", 1))
+			return fail("automation: generator give failed");
+		// Purified coal fuel (heat 4 -> 1 unit/tick): 500 units cover the
+		// observation window; the remaining 100 stay in the main list as
+		// the refuel reserve.
+		if (!giveItem("factuanti:coal", 600))
+			return fail("automation: coal give failed");
+
+		// --- Phase 3: build the train ------------------------------------
+		// The miner goes over the deposit first (the placement adapter
+		// targets it automatically); then generator + belt + chest are
+		// searched and built around it. The belt's direction is the facedir
+		// the placement derives from the PLAYER position (placement.cpp
+		// placementParam2) — predicted here so the chest can be placed at
+		// the belt's target before the belt exists. Every candidate position
+		// must be KNOWN and clearable (a kept ore node blocks it — the
+		// combination is skipped, never blind-dug into).
+		const s16 miner_slot = mainSlotOf("factuanti:miner_mk1");
+		const s16 belt_slot = mainSlotOf("factuanti:belt_mk1");
+		const s16 chest_slot = mainSlotOf("factuanti:chest");
+		const s16 gen_slot = mainSlotOf("factuanti:generator_coal");
+		if (miner_slot < 0 || belt_slot < 0 || chest_slot < 0 ||
+				gen_slot < 0)
+			return fail("automation: a given machine vanished from the "
+					"inventory");
+
+		const v3s16 feet = feetNode();
+		const v3s16 horizontal_dirs[4] = {
+			v3s16(1, 0, 0), v3s16(-1, 0, 0), v3s16(0, 0, 1), v3s16(0, 0, -1)
+		};
+
+		// The miner position: wait for the block, then require known +
+		// clearable (air or solid terrain — never a kept ore node).
+		{
+			content_t mc = nodeContentAt(miner_pos);
+			if (mc == CONTENT_IGNORE) {
+				pumpFor(800);
+				mc = nodeContentAt(miner_pos);
+			}
+			if (mc == CONTENT_IGNORE)
+				return fail("automation: the miner position never became "
+						"visible");
+			if (isOreContent(mc))
+				return fail("automation: the miner position is a kept ore "
+						"node");
+			if (!isPassableContent(mc)) {
+				const DigOutcome outcome = digNodeAt(miner_pos);
+				if (outcome != DigOutcome::Removed)
+					return fail("automation: the miner position could not "
+							"be cleared");
+				pumpFor(150);
+			}
+			v3s16 confirmed{0, 0, 0};
+			if (!placeNode(static_cast<u16>(miner_slot), miner_pos,
+						miner_pos + v3s16(0, 1, 0), miner_id, 15000,
+						"miner", &confirmed))
+				return fail("automation: miner placement not confirmed");
+			log("automation: placed miner at (" +
+					std::to_string(confirmed.X) + "," +
+					std::to_string(confirmed.Y) + "," +
+					std::to_string(confirmed.Z) + ")");
+		}
+
+		// A position is buildable when it is KNOWN, reachable and not a kept
+		// ore node; solid terrain is cleared during the build attempt.
+		auto position_known_clear = [&](const v3s16 &pos) {
+			content_t c = nodeContentAt(pos);
+			if (c == CONTENT_IGNORE) {
+				pumpFor(600);
+				c = nodeContentAt(pos);
+			}
+			if (c == CONTENT_IGNORE)
+				return false; // never became visible — skip
+			return !isOreContent(c);
+		};
+
+		// The generator goes ABOVE the miner: the ejection order tries the
+		// horizontal neighbours first ([+X,-X,+Z,-Z,+Y,-Y] — belt.rs), and a
+		// machine neighbour that accepts the raw item as fuel would steal
+		// the extraction before the belt ever sees it (the generator burns
+		// it, native-wins). Above the miner the generator is the LAST
+		// ejection target, so a horizontal belt always receives the ore
+		// first (a same-tick generator intent then fails SOURCE_CHANGED
+		// against the emptied output slot — the batch sorts intents
+		// ascending and the belt commits first).
+		const v3s16 g_candidate = miner_pos + v3s16(0, 1, 0);
+		v3s16 gen_pos{0, 0, 0}, belt_pos{0, 0, 0}, chest_pos{0, 0, 0};
+		bool train_built = false;
+		if (reachableFromFeet(feet, g_candidate) &&
+				position_known_clear(g_candidate)) {
+			for (const v3s16 &db : horizontal_dirs) {
+				const v3s16 b_candidate = miner_pos + db;
+				if (b_candidate == g_candidate)
+					continue;
+				if (!reachableFromFeet(feet, b_candidate))
+					continue;
+				if (!position_known_clear(b_candidate))
+					continue;
+				const u8 param2 = predictBeltParam2(b_candidate, feet);
+				const v3s16 c_candidate =
+						b_candidate + beltDirectionOffset(param2);
+				if (c_candidate == miner_pos || c_candidate == ore_pos ||
+						c_candidate == g_candidate ||
+						c_candidate == b_candidate)
+					continue;
+				if (!reachableFromFeet(feet, c_candidate))
+					continue;
+				if (!position_known_clear(c_candidate))
+					continue;
+
+				// Build attempt: clear + place generator, belt, chest. A
+				// refused dig abandons the combination (the next one is
+				// tried; any already-placed node is harmless clutter).
+				struct TrainNode {
+					v3s16 pos;
+					content_t id;
+					s16 slot;
+					const char *what;
+				};
+				const TrainNode train[] = {
+					{g_candidate, gen_id, gen_slot, "generator"},
+					{b_candidate, belt_id, belt_slot, "belt"},
+					{c_candidate, chest_id, chest_slot, "chest"},
+				};
+				bool built = true;
+				for (const TrainNode &node : train) {
+					const content_t c = nodeContentAt(node.pos);
+					if (c != CONTENT_IGNORE && !isPassableContent(c)) {
+						const DigOutcome outcome = digNodeAt(node.pos);
+						if (outcome != DigOutcome::Removed) {
+							built = false;
+							break;
+						}
+						pumpFor(150);
+					}
+					v3s16 confirmed{0, 0, 0};
+					if (!placeNode(static_cast<u16>(node.slot), node.pos,
+								node.pos + v3s16(0, 1, 0), node.id,
+								15000, node.what, &confirmed)) {
+						built = false;
+						break;
+					}
+					log("automation: placed " + std::string(node.what) +
+							" at (" + std::to_string(confirmed.X) + "," +
+							std::to_string(confirmed.Y) + "," +
+							std::to_string(confirmed.Z) + ") param2=" +
+							std::to_string(m_place_node.getParam2()));
+				}
+				if (!built) {
+					log("warning: automation train combination at (" +
+							std::to_string(b_candidate.X) + "," +
+							std::to_string(b_candidate.Y) + "," +
+							std::to_string(b_candidate.Z) + ") refused — "
+									"trying the next");
+					continue;
+				}
+				gen_pos = g_candidate;
+				belt_pos = b_candidate;
+				chest_pos = c_candidate;
+				train_built = true;
+				break;
+			}
+		}
+		if (!train_built)
+			return fail("automation: no buildable train geometry around the "
+					"deposit from this position");
+
+		// --- Phase 4: power + run ----------------------------------------
+		// Open the generator formspec (the bridge syncs open-formspec
+		// inventories to the Rust core at ~2 Hz — the fuel move below
+		// reaches the simulation through it) and load the fuel.
+		interactUseAt(gen_pos);
+		const std::string gen_form = formspecFormname(gen_pos);
+		if (!waitFor([this, gen_form] {
+				return m_formspec_names_seen.count(gen_form) > 0;
+			}, 10000, "generator formspec"))
+			return fail("automation: generator formspec never arrived");
+		if (!moveToMachine("factuanti:coal", 500, gen_pos))
+			return fail("automation: coal load into the generator failed");
+
+		// The deposit counter before the run (the placement adapter reads
+		// the native counter; a fresh deposit starts at its initial amount).
+		u32 ore_initial = 0;
+		{
+			const auto it = m_ore_meta.find(ore_pos);
+			if (it != m_ore_meta.end() && !it->second.remaining.empty())
+				ore_initial = static_cast<u32>(
+						strtoul(it->second.remaining.c_str(), nullptr, 10));
+			else
+				ore_initial = ore_content == coal_ore_id ? 5000 : 3000;
+		}
+		log("automation: generator fuelled; ore deposit initial remaining=" +
+				std::to_string(ore_initial));
+
+		// Wait for the chest to receive the first extracted ore (miner
+		// cycle 60 ticks + belt traversal ~32 ticks at speed 8).
+		const std::string raw_item = ore_content == coal_ore_id ?
+				"factuanti:raw_coal" : "factuanti:raw_iron_ore";
+		bool chest_filled = waitFor([this, chest_pos, raw_item] {
+				const MachineInvSnapshot &inv = machineInv(chest_pos);
+				for (const auto &entry : inv.output)
+					if (entry.first.rfind(raw_item, 0) == 0 &&
+							entry.second >= 6)
+						return true;
+				return false;
+			}, 180000, "chest ore deliveries");
+		if (!chest_filled) {
+			// One refuel attempt: the generator may have run dry if the
+			// deposit purity slowed the pipeline.
+			if (snapshotTotal(machineInv(gen_pos).input) == 0 &&
+					mainItemCount("factuanti:coal") > 0) {
+				if (moveToMachine("factuanti:coal",
+							mainItemCount("factuanti:coal"), gen_pos)) {
+					chest_filled = waitFor([this, chest_pos, raw_item] {
+							const MachineInvSnapshot &inv =
+									machineInv(chest_pos);
+							for (const auto &entry : inv.output)
+								if (entry.first.rfind(raw_item, 0) == 0 &&
+										entry.second >= 6)
+									return true;
+							return false;
+						}, 180000, "chest ore deliveries (refuel)");
+				}
+			}
+		}
+		if (!chest_filled) {
+			// Diagnostic: where did the chain break? (client-observable via
+			// the nodemeta mirror: generator fuel, miner output, ore counter,
+			// chest deliveries)
+			const MachineInvSnapshot &ginv = machineInv(gen_pos);
+			const MachineInvSnapshot &minv = machineInv(miner_pos);
+			const MachineInvSnapshot &cinv = machineInv(chest_pos);
+			log("automation DIAG: gen_input=" +
+					std::to_string(snapshotTotal(ginv.input)) +
+					" miner_output=" +
+					std::to_string(snapshotTotal(minv.output)) +
+					" chest_output=" +
+					std::to_string(snapshotTotal(cinv.output)) +
+					" belt_items=" +
+					std::to_string(m_belt_items.count(belt_pos) ?
+							m_belt_items[belt_pos] : 0));
+			const auto om = m_ore_meta.find(ore_pos);
+			if (om != m_ore_meta.end())
+				log("automation DIAG: ore meta type='" +
+						om->second.ore_type + "' remaining='" +
+						om->second.remaining + "'");
+			// The machine formspec is the authoritative view (state +
+			// inventories): open the miner's and dump it.
+			interactUseAt(miner_pos);
+			pumpFor(600);
+			log("automation DIAG: miner formspec:\n" + m_last_formspec);
+			return fail("automation: the chest never received the extracted "
+					"ore");
+		}
+
+		// --- Phase 5: cut the power, drain, conserve ---------------------
+		// Reclaim the generator (the dig removes the machine from the
+		// simulation — the power network dies), then let the belt and the
+		// miner output drain into the chest until the chest is stable.
+		digNodeAt(gen_pos);
+		u32 chest_stable = 0;
+		u32 chest_last = 0;
+		bool drained = false;
+		const auto drain_deadline =
+				std::chrono::steady_clock::now() + std::chrono::minutes(2);
+		while (std::chrono::steady_clock::now() < drain_deadline) {
+			pumpFor(2000);
+			u32 chest_now = 0;
+			const MachineInvSnapshot &inv = machineInv(chest_pos);
+			for (const auto &entry : inv.output)
+				if (entry.first.rfind(raw_item, 0) == 0)
+					chest_now += entry.second;
+			if (chest_now == chest_last && chest_now >= 6) {
+				if (++chest_stable >= 3) {
+					drained = true;
+					break;
+				}
+			} else {
+				chest_stable = 0;
+			}
+			chest_last = chest_now;
+		}
+		if (!drained)
+			return fail("automation: the pipeline never drained into the "
+					"chest");
+
+		// The transport conservation: chest received == deposit-counter
+		// decrement (native-wins extraction, no duplication, no loss).
+		u32 ore_final = ore_initial;
+		{
+			const auto it = m_ore_meta.find(ore_pos);
+			if (it != m_ore_meta.end() && !it->second.remaining.empty())
+				ore_final = static_cast<u32>(
+						strtoul(it->second.remaining.c_str(), nullptr, 10));
+		}
+		const u32 extracted = ore_initial > ore_final ?
+				ore_initial - ore_final : 0;
+		u32 chest_total = 0;
+		{
+			const MachineInvSnapshot &inv = machineInv(chest_pos);
+			for (const auto &entry : inv.output)
+				if (entry.first.rfind(raw_item, 0) == 0)
+					chest_total += entry.second;
+		}
+		// The miner's own output list must be empty (everything ejected).
+		const u32 miner_out = snapshotTotal(machineInv(miner_pos).output);
+
+		std::string conservation_error;
+		if (chest_total != extracted)
+			conservation_error = "transport conservation broken: chest=" +
+					std::to_string(chest_total) + " extracted=" +
+					std::to_string(extracted);
+		else if (miner_out != 0)
+			conservation_error = "miner output not drained: " +
+					std::to_string(miner_out);
+		else if (extracted < 6)
+			conservation_error = "too few extractions to prove the loop: " +
+					std::to_string(extracted);
+
+		const u64 duration_ms = elapsedMsSince(t_start);
+		const std::string detail =
+				std::string("ore=") +
+				(ore_content == coal_ore_id ? "coal" : "iron") +
+				" initial=" + std::to_string(ore_initial) +
+				" final=" + std::to_string(ore_final) +
+				" extracted=" + std::to_string(extracted) +
+				" chest=" + std::to_string(chest_total) +
+				" miner_out=" + std::to_string(miner_out) +
+				" prospect_digs=" + std::to_string(prospect_digs) +
+				" production=EXECUTED";
+		const bool pass = conservation_error.empty();
+		record(pass, duration_ms, "survival-automation",
+				pass ? detail : detail + " error=\"" + conservation_error +
+						"\"");
+
+		if (m_srp_user)
+			srp_user_delete(static_cast<SRPUser *>(m_srp_user));
+		m_con->Disconnect();
+
+		std::cout << "driver: scenario survival_automation "
+				<< (pass ? "PASS" : "FAIL") << " in " << duration_ms
+				<< "ms (" << detail << ")" << std::endl;
+		if (!pass)
+			std::cerr << "driver: FAIL: " << conservation_error
+					<< std::endl;
+		return pass ? 0 : 1;
+	}
+
+	// ------------------------------------------------------------------
 	// helpers
 	// ------------------------------------------------------------------
 
@@ -1399,6 +3478,21 @@ private:
 		return out;
 	}
 
+	/// Read an inventory list into (item name, slot index) pairs
+	/// (non-empty only) — the machine-to-machine moves need the slot.
+	static std::vector<std::pair<std::string, u32>> readListSlots(
+			const InventoryList *list)
+	{
+		std::vector<std::pair<std::string, u32>> out;
+		for (u32 i = 0; i < list->getSize(); i++) {
+			const ItemStack &stack = list->getItem(i);
+			if (stack.count == 0)
+				continue;
+			out.push_back({stack.name, i});
+		}
+		return out;
+	}
+
 	/// Total item count across a recorded machine list snapshot.
 	static u32 snapshotTotal(const std::vector<std::pair<std::string, u16>> &l)
 	{
@@ -1436,13 +3530,25 @@ private:
 			items += stack.name + " x" + std::to_string(stack.count);
 		}
 		log("INVENTORY: " + (items.empty() ? std::string("(empty)") : items));
+		if (m_opts.verbose) {
+			// Diagnostic: every list the server sent (the survival scenarios
+			// craft through "craft"/"craftresult").
+			std::string lists;
+			for (const InventoryList *list : m_inventory.getLists()) {
+				if (!lists.empty())
+					lists += ", ";
+				lists += list->getName() + "[" +
+						std::to_string(list->getSize()) + "]";
+			}
+			log("INVENTORY LISTS: " + lists);
+		}
 	}
 
 	int fail(const std::string &reason)
 	{
 		m_failure = reason;
 		std::cerr << "driver: FAIL: " << reason << std::endl;
-		record(false, elapsedMsSince(m_start_time));
+		record(false, elapsedMsSince(m_start_time), m_record_scenario);
 		if (m_srp_user)
 			srp_user_delete(static_cast<SRPUser *>(m_srp_user));
 		if (m_con)
@@ -1561,6 +3667,16 @@ private:
 	content_t m_chest_content = CONTENT_IGNORE;
 	bool m_got_move_player = false;
 	v3f m_spawn_pos{0, 0, 0};
+	/// The driver's claimed position (the stock client predicts movement and
+	/// declares it; the server is non-physical for players). Initialized from
+	/// the spawn MOVE_PLAYER and moved by the survival scenarios (falls,
+	/// escapes). A server MOVE_PLAYER (correction) adopts over it.
+	v3f m_pos{0, 0, 0};
+	/// The declared camera pitch (rad×100, like the stock client): the
+	/// server culls block sends outside the camera's sight cone, so the
+	/// survival scenarios look DOWN while descending (a real digger does —
+	/// the blocks under the feet are otherwise never sent).
+	s32 m_pitch = 0;
 	bool m_got_privileges = false;
 	std::set<std::string> m_privileges;
 	Inventory m_inventory{nullptr};
@@ -1591,6 +3707,40 @@ private:
 	// machine observation (F09 Tier-2 scenarios)
 	std::map<v3s16, MachineInvSnapshot> m_machine_invs;
 	bool m_got_nodemeta = false;
+
+	// world observation (survival scenarios): the parsed node contents of
+	// every received mapblock (block pos -> 4096 content ids, indexed
+	// z*256 + y*16 + x like MapBlock's data array) and the ore-deposit
+	// metadata recorded from TOCLIENT_NODEMETA_CHANGED.
+	std::unique_ptr<NodeDefManager> m_nodedef;
+	std::map<v3s16, std::vector<u16>> m_block_nodes;
+	u32 m_blocks_parsed = 0;
+	u32 m_ore_coal_seen = 0;
+	u32 m_ore_iron_seen = 0;
+	/// Position-level node overlay (server events + optimistic dig
+	/// predictions) — consulted before the parsed blocks by nodeContentAt.
+	std::map<v3s16, u16> m_node_overlays;
+	struct OreMeta {
+		std::string ore_type;
+		std::string purity;
+		std::string remaining;
+		std::string max;
+	};
+	std::map<v3s16, OreMeta> m_ore_meta;
+	/// Belt occupancy (item count) from the belt visual delta metadata.
+	std::map<v3s16, u32> m_belt_items;
+
+	// survival-scenario diagnostics
+	u32 m_digs_sent = 0;
+	u32 m_digs_confirmed_removed = 0;
+	u32 m_digs_confirmed_kept = 0;
+	/// Stone units observed dropping from digs (the single accounting source
+	/// for the bootstrap scenario's stone conservation invariant).
+	u32 m_stone_dug = 0;
+	// player vitals (TOCLIENT_HP): death ends a survival run honestly.
+	u16 m_hp = 0;
+	bool m_got_hp = false;
+	bool m_hp_zero_seen = false;
 	bool m_got_formspec = false;
 	std::string m_last_formspec;
 	std::string m_last_formspec_name;
@@ -1616,6 +3766,8 @@ private:
 	std::chrono::steady_clock::time_point m_last_gotblocks = {};
 
 	std::string m_failure;
+	/// The results-log scenario name of the running scenario (set by run()).
+	std::string m_record_scenario = "spike-place";
 
 	// Command names for the verbose trace (a few of the interesting ones).
 	static const std::map<u16, std::string> toClientCommandNames;

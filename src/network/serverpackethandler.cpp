@@ -8,6 +8,7 @@
 #ifdef BUILD_FACTUANTI_RUST
 #include "factuanti/factory_bridge.h"
 #include "factuanti/formspec_bridge.h"
+#include "factuanti/node_registration.h"
 #include "factuanti/placement.h"
 #endif
 #include "log.h"
@@ -1076,8 +1077,20 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 					getNodeBlockPos(pointed.node_abovesurface), false);
 			}
 
-			if (n.getContent() != CONTENT_IGNORE)
-				m_script->node_on_punch(p_under, n, playersao, pointed);
+			if (n.getContent() != CONTENT_IGNORE) {
+				// Factuanti (F05): the native nodes have no Lua on_punch
+				// either — the builtin nodedef_default fallback would
+				// resolve the native name through the Lua item registry
+				// (error noise) and run the empty default hook. The native
+				// dig path owns the outcome (INTERACT_DIGGING_COMPLETED).
+				bool factuanti_native_node = false;
+#ifdef BUILD_FACTUANTI_RUST
+				factuanti_native_node = factuanti::getNodeFactuantiInfo(
+						m_nodedef->get(n).name) != nullptr;
+#endif
+				if (!factuanti_native_node)
+					m_script->node_on_punch(p_under, n, playersao, pointed);
+			}
 
 			// Cheat prevention
 			playersao->noCheatDigStart(p_under);
@@ -1200,7 +1213,19 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 		/* Actually dig node */
 
 		if (is_valid_dig && n.getContent() != CONTENT_IGNORE) {
-			const bool dig_handled =
+			// Factuanti (F05/F07): the native nodes have no Lua on_dig, and
+			// the builtin nodedef_default.on_dig fallback (core.node_dig)
+			// would remove the node and drop the node item itself —
+			// bypassing the drained-batch ore codec (F07), the factory
+			// drop path and the persistence journal. Route Factuanti nodes
+			// straight to the native dig below: the same design intent as
+			// the INTERACT_PLACE native fallback (factuanti_native_item).
+			bool factuanti_native_node = false;
+#ifdef BUILD_FACTUANTI_RUST
+			factuanti_native_node = factuanti::getNodeFactuantiInfo(
+					m_nodedef->get(n).name) != nullptr;
+#endif
+			const bool dig_handled = !factuanti_native_node &&
 					m_script->node_on_dig(p_under, n, playersao);
 #ifdef BUILD_FACTUANTI_RUST
 			// Factuanti: engine-side default dig for factory nodes. These
@@ -1336,6 +1361,16 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 							outcome.prediction_matches;
 				} else {
 					// Rejected: revert the client prediction.
+					infostream << "Factuanti: native place rejected at under=("
+							<< pointed.node_undersurface.X << ","
+							<< pointed.node_undersurface.Y << ","
+							<< pointed.node_undersurface.Z << ") above=("
+							<< pointed.node_abovesurface.X << ","
+							<< pointed.node_abovesurface.Y << ","
+							<< pointed.node_abovesurface.Z
+							<< ") reject=" << (int)outcome.reject
+							<< " item=" << selected_item->name
+							<< std::endl;
 					prediction_success = false;
 				}
 			}
