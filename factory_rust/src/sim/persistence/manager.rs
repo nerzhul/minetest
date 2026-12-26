@@ -1034,6 +1034,52 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_crash_recovers_from_baseline() {
+        // WP3 increment 2.1 (crash-point suite): crash AFTER a baseline
+        // flush — the snapshot is durable and the journal holds only its
+        // anchor (no committed records above it). Recovery must load the
+        // snapshot as the committed baseline (§6.1 row 1, LoadedSnapshot),
+        // never a fresh start and never a read-only quarantine.
+        let world = TempWorld::new("snapshot_crash");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        {
+            let mut manager = PersistenceManager::new(world.path());
+            manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+            // Baseline flush: one durable snapshot (empty sections here —
+            // the crash-point under test is the flush itself, not the
+            // section contents).
+            let (id, _) = manager
+                .save_snapshot(Vec::new(), &DurableHashManifest::new(), 0, 0)
+                .unwrap();
+            assert_eq!(id, 1);
+            // Crash: drop the manager after the snapshot is durable.
+        }
+
+        let mut manager = PersistenceManager::new(world.path());
+        let outcome = manager.recover(WorldOrigin::Existing, &probe).unwrap();
+        // The snapshot baseline loads; with no committed journal records
+        // above it, nothing replays.
+        match outcome.status {
+            RecoveryStatus::Loaded {
+                snapshot, deltas, ..
+            } => {
+                assert!(
+                    deltas.is_empty(),
+                    "no committed records above the snapshot baseline"
+                );
+                let snap = snapshot.expect("the durable snapshot is the recovered baseline");
+                assert_eq!(snap.snapshot_id, 1);
+            }
+            other => panic!("expected Loaded from the snapshot baseline, got {other:?}"),
+        }
+        assert!(
+            !manager.is_read_only(),
+            "a valid snapshot baseline never quarantines"
+        );
+    }
+
+    #[test]
     fn retention_accounting_covers_all_three_files() {
         let world = TempWorld::new("retention");
         let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
