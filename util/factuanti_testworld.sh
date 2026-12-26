@@ -10,10 +10,13 @@
 #   port  (default ${FACTUANTI_PORT:-30000})
 # Env:   FACTUANTI_SERVER (server binary), FACTUANTI_GAMEID (default factuanti)
 #
-# The world uses the game's mapgen (`games/factuanti/game.conf` mg_name = flat,
-# the test-phase placeholder). For a terrain mapgen (v7/v5/valleys) change
-# mg_name in game.conf once the phase-6 terrain content lands — the throwaway
-# world picks it up automatically.
+# Mapgen: the engine creates a world's map_meta.txt ONLY if it is absent
+# (subgames.cpp), so the script pre-writes it to pick the mapgen WITHOUT
+# touching the game's game.conf (mg_name = flat — kept for the deterministic
+# e2e tests). Default v6 (varied terrain); override with FACTUANTI_MAPGEN
+# (v7, valleys, flat, ...). A random seed keeps each world fresh ("map
+# vierge"); FACTUANTI_SEED pins it. The phase-6 Factuanti gangue terrain
+# (WP7/WP8) lands later.
 #
 # Connect with:  bin/factuanti --address 127.0.0.1 --port <port> --name <player>
 # Stop with:     Ctrl-C (the server shuts down and the temp world is removed).
@@ -25,6 +28,9 @@ root="$dir/.."
 server=${FACTUANTI_SERVER:-$root/bin/factuantiserver}
 gameid=${FACTUANTI_GAMEID:-factuanti}
 port=${1:-${FACTUANTI_PORT:-30000}}
+# Mapgen + seed for the throwaway world (written into its map_meta.txt below).
+mapgen=${FACTUANTI_MAPGEN:-v6}
+seed=${FACTUANTI_SEED:-$((RANDOM + 1))}
 
 [ -x "$server" ] || {
 	echo "server binary not found or not executable: $server" >&2
@@ -33,6 +39,17 @@ port=${1:-${FACTUANTI_PORT:-30000}}
 
 # A throwaway world in the temp dir (never inside the repo).
 worldpath="$(mktemp -d "${TMPDIR:-/tmp}/factuanti_testworld.XXXXXX")"
+
+# Pre-write the world's map_meta.txt (the engine only creates it when absent),
+# selecting the mapgen + seed for THIS throwaway world without touching the
+# game's game.conf. Format mirrors what production world creation writes
+# (subgames.cpp) and the e2e fixture: mg_name + seed + [end_of_params].
+cat >"$worldpath/map_meta.txt" <<EOF
+# Factuanti manual test world (throwaway) — mapgen override
+mg_name = $mapgen
+seed = $seed
+[end_of_params]
+EOF
 
 server_pid=""
 cleanup() {
@@ -48,7 +65,8 @@ trap cleanup EXIT INT TERM
 echo "== Factuanti manual test server =="
 echo "server : $server"
 echo "gameid : $gameid"
-echo "mapgen : flat (games/factuanti/game.conf mg_name)"
+echo "mapgen : $mapgen (throwaway-world override; game.conf stays flat)"
+echo "seed   : $seed"
 echo "world  : $worldpath  (throwaway — removed on exit)"
 echo "port   : $port"
 echo
