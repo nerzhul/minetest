@@ -1175,6 +1175,69 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_commit_p95_measured() {
+        // WP3 increment 2.3 (I/O targets): measure the ordinary durable
+        // commit latency (commit_batch -> append + fsync) and report p95
+        // against the roadmap's "ordinary commit p95 < 10 ms" target. Each
+        // iteration is a fresh prepare+commit pair (append_committed
+        // requires the prepared pairing). The poststate_manifest_hash is a
+        // dummy — commit_batch only appends; the hash is validated at
+        // recovery, not here. The assert is a loose regression bound; the
+        // 10 ms target is reported above, not hard-asserted, because fsync
+        // latency is hardware-dependent.
+        let world = TempWorld::new("commit_p95");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let mut manager = PersistenceManager::new(world.path());
+        manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+
+        let delta = sample_delta(0, 1, 2);
+        let images = StoreImageList {
+            images: vec![StoreImage::new(
+                super::super::manifest::STORE_CLASS_MAP_BLOCK,
+                super::super::native_store::STORE_VERSION,
+                b"bench-key".to_vec(),
+                b"pre-bytes".to_vec(),
+                b"post-bytes".to_vec(),
+            )
+            .unwrap()],
+        };
+        let payload = sample_prepared(&delta, &images);
+
+        const N: usize = 100;
+        let mut latencies_ms = Vec::with_capacity(N);
+        for _ in 0..N {
+            let batch = manager.allocate_batch_id();
+            let prepared_hash = manager.prepare_batch(batch, 1, 2, 0, &payload).unwrap();
+            let commit = CommitPayload {
+                batch_id: batch,
+                prepared_record_sha256: prepared_hash,
+                rust_delta_sha256: sha256(&delta),
+                next_intent_id: 2,
+                poststate_manifest_hash: [0; SHA256_LEN],
+            };
+            let start = Instant::now();
+            manager.commit_batch(&commit, 1, 0).unwrap();
+            latencies_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50 = latencies_ms[latencies_ms.len() / 2];
+        let p95 = latencies_ms[(latencies_ms.len() * 95) / 100];
+        eprintln!(
+            "ordinary durable-commit latency over {} prepare+commit pairs: \
+             p50={:.3} ms, p95={:.3} ms (roadmap target p95 < 10 ms)",
+            N, p50, p95
+        );
+        // Loose regression bound: a pathological commit (> 200 ms p95) would
+        // indicate a regression, not the hardware-dependent 10 ms target.
+        assert!(
+            p95 < 200.0,
+            "commit p95 {:.3} ms is pathological (> 200 ms)",
+            p95
+        );
+    }
+
+    #[test]
     fn retention_accounting_covers_all_three_files() {
         let world = TempWorld::new("retention");
         let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));

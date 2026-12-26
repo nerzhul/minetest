@@ -257,14 +257,16 @@ recovery's handling of corrupt/incomplete/uncertain journal tails is already
 proven by `recovery/tests.rs` (a partial commit marker after a valid prepared
 record -> `TruncateUnpreparedTail`). The *mid-operation* engine-level points
 (during append/save/recovery) need fault-injection hooks in the journal/manager
-and remain. The checkpoint/compaction p95 benchmark
-(`checkpoint_compaction_p95_measured`) measures p50=0.126 ms / p95=0.172 ms on
-an empty-section lower-bound baseline — far under the roadmap's 50 ms target;
-realistic-section latency and the integration targets (20 commits/s at 20 TPS,
-no persistence-induced tick over 50 ms) need the server harness and remain as
-follow-ups.
+ and remain. The 2.3 I/O-target benchmarks measure the append-path lower bound
+ on the temp-dir filesystem (real-disk fsync is deployment-dependent):
+ `ordinary_commit_p95_measured` records p50=0.021 ms / p95=0.031 ms over 100
+ prepare+commit pairs and `checkpoint_compaction_p95_measured` records
+ p50=0.126 ms / p95=0.172 ms on empty sections — both far under the roadmap
+ targets (commit p95 < 10 ms, checkpoint p95 < 50 ms). Realistic-section
+ latency, real-disk fsync cost, and the integration targets (20 commits/s at
+ 20 TPS, no tick over 50 ms) need the server harness and remain as follow-ups.
 
 Remaining: 2.1 mid-operation fault-injection points (+ the 1.2 restart variant),
-2.2 (legacy importer), 2.3 (commit p95 + the integration targets: 20 commits/s
-at 20 TPS, no tick over 50 ms), 1.3 (F04 step-2 capacity proofs), Phase 3 (F05
+2.2 (legacy importer), 2.3 (real-disk + integration targets: 20 commits/s at
+20 TPS, no tick over 50 ms), 1.3 (F04 step-2 capacity proofs), Phase 3 (F05
 real `MEET_ADDNODE` fuel flow, F02 reconciliation).
