@@ -41,7 +41,10 @@ if(GETTEXTLIB_FOUND)
 	endif()
 	set(GETTEXT_MO_DEST_PATH ${LOCALEDIR}/<locale>/LC_MESSAGES)
 	file(GLOB GETTEXT_AVAILABLE_LOCALES RELATIVE ${GETTEXT_PO_PATH} "${GETTEXT_PO_PATH}/*")
+	# The translation template keeps the upstream basename (TRANSLATION_SOURCE_BASENAME),
+	# which does not have to match PROJECT_NAME in forks — drop both spellings.
 	list(REMOVE_ITEM GETTEXT_AVAILABLE_LOCALES ${PROJECT_NAME}.pot)
+	list(REMOVE_ITEM GETTEXT_AVAILABLE_LOCALES ${TRANSLATION_SOURCE_BASENAME}.pot)
 	list(REMOVE_ITEM GETTEXT_AVAILABLE_LOCALES timestamp)
 	macro(SET_MO_PATHS _buildvar _destvar _locale)
 		string(REPLACE "<locale>" ${_locale} ${_buildvar} ${GETTEXT_MO_BUILD_PATH})
