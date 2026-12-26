@@ -106,6 +106,10 @@ pub enum FaultPoint {
     /// recovery rolls it forward (§6.1 "no in-memory mutation after an
     /// append failure").
     CommitAppendFails,
+    /// The checkpoint/compaction fails: `maybe_checkpoint` errors out before
+    /// the snapshot write / journal replacement, so the previous snapshot
+    /// stays the recovered baseline and no state advances.
+    CheckpointFails,
 }
 
 pub struct PersistenceManager {
@@ -528,6 +532,15 @@ impl PersistenceManager {
         };
         if (!trigger && !deadline_ok) || unresolved {
             return Ok(false);
+        }
+        // WP3 2.1 fault injection (test-only seam; `fault` is None in
+        // production): simulate the checkpoint failing — the snapshot write /
+        // journal replacement errors out and NO state advances, so the
+        // previous snapshot stays the recovered baseline.
+        if self.fault == Some(FaultPoint::CheckpointFails) {
+            return Err(PersistenceError::Io(
+                "fault injection: checkpoint failed".to_string(),
+            ));
         }
         // 1. The new snapshot (durable before the journal replacement).
         let (snapshot_id, record_sha256) = self.save_snapshot(
@@ -1347,6 +1360,57 @@ mod tests {
             },
             other => panic!("expected Prepared after a failed commit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn failed_checkpoint_leaves_no_mutation_and_recovers() {
+        // WP3 increment 2.1 (crash-point suite): the checkpoint/truncation
+        // FAILURE path (engine-level, via the test-only fault seam). A
+        // successful checkpoint first (snapshot 1), then a faulted checkpoint
+        // must fail WITHOUT advancing the snapshot — recovery still loads
+        // snapshot 1 as the baseline (§6.1 checkpoint/truncation row).
+        let world = TempWorld::new("checkpoint_fail");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let mut manager = PersistenceManager::new(world.path());
+        manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+        manager.force_checkpoint_deadline_for_test();
+        let ran = manager
+            .maybe_checkpoint(Vec::new(), &DurableHashManifest::new(), Instant::now())
+            .unwrap();
+        assert!(ran, "the first checkpoint runs");
+
+        // Arm the fault: the next checkpoint fails.
+        manager.set_fault_for_test(FaultPoint::CheckpointFails);
+        manager.force_checkpoint_deadline_for_test();
+        let result =
+            manager.maybe_checkpoint(Vec::new(), &DurableHashManifest::new(), Instant::now());
+        assert!(result.is_err(), "the faulted checkpoint must fail");
+
+        // Recovery: the failed checkpoint left no mutation — snapshot 1 is
+        // still the recovered baseline (it did not advance to snapshot 2).
+        let mut manager2 = PersistenceManager::new(world.path());
+        let outcome = manager2.recover(WorldOrigin::Existing, &probe).unwrap();
+        match outcome.status {
+            RecoveryStatus::Loaded {
+                snapshot, deltas, ..
+            } => {
+                assert!(
+                    deltas.is_empty(),
+                    "the compacted journal carries no records above the snapshot"
+                );
+                let snap = snapshot.expect("the checkpointed snapshot loads");
+                assert_eq!(
+                    snap.snapshot_id, 1,
+                    "the failed checkpoint did not advance the snapshot"
+                );
+            }
+            other => panic!("expected Loaded after a failed checkpoint, got {other:?}"),
+        }
+        assert!(
+            !manager2.is_read_only(),
+            "a failed checkpoint never quarantines"
+        );
     }
 
     #[test]

@@ -255,14 +255,17 @@ baseline-flush (`27a51f3c3`), checkpoint/truncation (`549a0c057`), plus the
 existing after-prepare (roll-forward) and after-commit (replay-once) tests;
 recovery's handling of corrupt/incomplete/uncertain journal tails is already
 proven by `recovery/tests.rs` (a partial commit marker after a valid prepared
- record -> `TruncateUnpreparedTail`). The first *mid-operation* engine-level
- fault-injection point landed: a test-only fault seam
- (`PersistenceManager::set_fault_for_test` / `FaultPoint::CommitAppendFails`,
- `None` in production) drives the commit-append failure path, and
- `failed_commit_append_leaves_no_mutation_and_recovers` proves a failed commit
- leaves no in-memory mutation (§6.1) and the unresolved prepared batch rolls
- forward on recovery. The remaining mid-operation points (during map/player
- DB save, mirror/generation close, checkpoint, recovery) extend this seam.
+ record -> `TruncateUnpreparedTail`). The first two *mid-operation*
+ engine-level fault-injection points landed: a test-only fault seam
+ (`PersistenceManager::set_fault_for_test` / `FaultPoint`, `None` in
+ production) drives the failure paths — `CommitAppendFails`
+ (`failed_commit_append_leaves_no_mutation_and_recovers`: a failed commit
+ leaves no in-memory mutation, §6.1, and the unresolved prepared batch rolls
+ forward) and `CheckpointFails`
+ (`failed_checkpoint_leaves_no_mutation_and_recovers`: a failed checkpoint
+ does not advance the snapshot; recovery still loads the prior baseline). The
+ remaining mid-operation points (during map/player DB save, mirror/generation
+ close, recovery) extend this seam.
  The 2.3 I/O-target benchmarks measure the append-path lower bound
  on the temp-dir filesystem (real-disk fsync is deployment-dependent):
  `ordinary_commit_p95_measured` records p50=0.021 ms / p95=0.031 ms over 100
