@@ -20,15 +20,27 @@
 #include "factuanti/factory_bridge.h"
 #include "factuanti/factory_persistence.h"
 #include "factuanti/formspec_bridge.h"
+#include "factuanti/persistence.h"
 #include "factuanti_e2e_fixture.h"
+#include "inventory.h"
 #include "inventorymanager.h"
 #include "itemdef.h"
+#include "mapnode.h"
+#include "network/networkpacket.h"
+#include "network/networkprotocol.h"
 #include "nodedef.h"
+#include "nodemetadata.h"
+#include "remoteplayer.h"
+#include "server/player_sao.h"
+#include "serverenvironment.h"
+#include "servermap.h"
+#include "util/string.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -208,29 +220,30 @@ const ScenarioRow SCENARIO_MATRIX[] = {
 	{"F01", "client prediction matches server placement", "2", false},
 	// F02 — formspec/command security.
 	{"F02", "node-form submit revalidated (privilege/distance/existence)",
-			"1", false}, // UNEXECUTED: the real-Server fixture (3.1) is in
-	                       // place; the row still needs a RemotePlayer +
-	                       // PlayerSAO + a TOSERVER_INVENTORY_FIELDS packet
-	                       // (increment 3.2) on top of it
+			"1", true}, // executed: the registered-player row drives the real
+ 	                       // handleCommand_InventoryFields — a hostile submit
+ 	                       // (no interact priv / node out of reach / node
+ 	                       // absent) is a no-op before any Rust prepare, while
+ 	                       // a legitimate submit routes through the batch
 	{"F02", "v1 stamp on every emitted form", "1", true},
 	{"F02", "inventory-edit veto denies before a->apply (output writes)",
 			"1", true},
 	{"F02", "veto allow path applies exactly once (actual result)", "1",
-			false}, // UNEXECUTED: needs a real InventoryAction apply — a
-	               // player + PlayerSAO + inventory manager + action packet
-	               // (increment 3.2) on the 3.1 fixture
+ 			true}, // executed: the registered-player row moves ore player →
+ 	               // machine-input through the real handleCommand_InventoryAction
+ 	               // — the typed veto allows the input write and the move is
+ 	               // applied exactly once
 	{"F02", "hostile formspec fields rejected without panic", "1",
 			true}, // executed: the hostile-input row below
 	// F03 — sparse item IDs / unified registry.
 	{"F03", "every node-backed ID round-trips through the real adapter",
 			"1", true}, // executed: the full-registry round-trip row below
 	// F04 — batch/generation integrity.
-	{"F04", "drained batch: one adapter transaction per batch", "1", false},
-	// UNEXECUTED: the batch boundary is proven through the real adapter with
-	// the synthetic store (the retention/decision-table rows) and in the Rust
-	// suite; the real-Server-map version needs the furnace nodemeta seeded
-	// (item name -> sim id) + the mirror synced + runDrainedBatch under the
-	// env lock (increment 3.3) on the 3.1 fixture.
+	{"F04", "drained batch: one adapter transaction per batch", "1", true},
+	// executed: the real-Server-map row below places the furnace on a
+	// genuine generated block, seeds it natively + syncs the mirror, and
+	// runs the FULL durable cycle (prepare → CAS → apply → grouped save →
+	// readback → sole commit) through the real adapter as ONE transaction.
 	{"F04", "stale results+deltas dropped together on generation bump",
 			"1", true}, // proven in the Rust suite; C++ handler proof pending
 	{"F04", "CAS mismatch after prepared -> read-only recovery", "1",
@@ -754,6 +767,303 @@ TEST_CASE("Factuanti: F09 Tier-1 — real-Server fixture smoke + F01 placement "
 	// Removal through the real MEET_REMOVENODE path deregisters the machine.
 	fixture.removeNode(furnace_pos);
 	CHECK(!factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
+			furnace_pos.Z, 0));
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — F04 drained batch through the real "
+		"ServerMap: one adapter transaction per batch (executed row)",
+		"[factuanti_e2e]")
+{
+	// Row: the F04 "drained batch: one adapter transaction per batch" row
+	// through the REAL ServerMap. A machine placed on a GENUINE generated
+	// block (the game's flat mapgen), seeded natively the way the player's
+	// inventory edit does, synced into the sim mirror, then run through the
+	// real adapter's runDrainedBatch — prepare → CAS → apply → grouped save
+	// → readback → sole commit — as ONE transaction (the F04 guard
+	// discipline). This is the increment-3.3 row the 3.1 fixture unblocked.
+	E2EWorld world("realbatch");
+	FactuantiE2ETestServer fixture(world.path);
+	REQUIRE(fixture.server() != nullptr);
+	REQUIRE(fixture.bridge() != nullptr);
+	FactoryHandle *handle = fixture.bridge()->getHandle();
+	REQUIRE(handle != nullptr);
+
+	const v3s16 furnace_pos(11, 70, -17);
+
+	// Place the furnace through the real map-event path: the block is
+	// generated (flat mapgen), the hook registers the machine and creates
+	// its nodemeta — the input/output lists at the registered 4/4 sizes
+	// (aligned with the sim's durable 4×4 machine-inventory model).
+	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
+	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
+			furnace_pos.Z, 0));
+
+	NodeMetadata *meta = fixture.env()->getServerMap()
+			.getNodeMetadata(furnace_pos);
+	REQUIRE(meta != nullptr);
+	Inventory *inv = meta->getInventory();
+	REQUIRE(inv != nullptr);
+	InventoryList *input = inv->getList("input");
+	REQUIRE(input != nullptr);
+	CHECK(input->getSize() == 4); // the aligned registered size
+	InventoryList *output = inv->getList("output");
+	REQUIRE(output != nullptr);
+	CHECK(output->getSize() == 4);
+
+	// Seed the native input the way the player's inventory edit does
+	// (TOSERVER_INVENTORY_ACTION writes the nodemeta list natively), then
+	// sync native → mirror (the F04 step 12 seed path: put_input is gone).
+	input->changeItem(0,
+			ItemStack("factuanti:iron_ore", 1, 0, fixture.itemdef()));
+	CHECK(factuanti::syncMachineInventories(fixture.bridge(),
+			fixture.env(), furnace_pos));
+
+	// Run the drained batch through the real adapter, under the env lock
+	// (the production tick path: hints → ONE adapter transaction).
+	std::vector<FactoryBatchOpPod> hints;
+	FactoryBatchOpPod op{};
+	op.kind = 1; // OP_KIND_CYCLE_COMPLETE
+	op.x = furnace_pos.X;
+	op.y = furnace_pos.Y;
+	op.z = furnace_pos.Z;
+	hints.push_back(op);
+
+	Server::EnvAutoLock envlock(fixture.server());
+	factuanti::DrainedBatchOutcome outcome;
+	const bool committed =
+			fixture.persistence()->runDrainedBatch(hints, &outcome);
+	CHECK(committed);
+	CHECK(outcome.committed);
+	CHECK(outcome.prepare_status == 0);
+
+	// The committed cycle: the smelted ingot landed in the native output
+	// list and the input stack was consumed — written by the batch's single
+	// field-scoped apply, read back and committed once.
+	const ItemStack out_stack = output->getItem(0);
+	CHECK(out_stack.name == "factuanti:iron_ingot");
+	CHECK(out_stack.count == 1);
+	CHECK(input->getItem(0).empty());
+
+	// The journal records the batch as committed (the sole commit of the
+	// transaction).
+	FactoryPersistenceStatusPod status;
+	std::memset(&status, 0, sizeof(status));
+	CHECK(factory_persistence_status(handle, &status) == 0);
+	CHECK(status.initialized == 1);
+	CHECK(status.read_only == 0);
+	CHECK(status.committed_through_batch >= 1);
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — F02 veto allow path applies exactly once "
+		"(actual result) (executed row)",
+		"[factuanti_e2e]")
+{
+	// Row: a Move player → machine-input passes the typed Rust veto (input
+	// writes are allowed; only machine-output writes are refused) and is
+	// applied EXACTLY ONCE by the real InventoryAction handler: the ore
+	// leaves the player's main list and lands in the machine's nodemeta
+	// input. The registered SAO (production player flow) is what makes the
+	// apply's Lua callbacks resolve — a merely-constructed SAO aborts with
+	// "Pushing orphan ObjectRef" (the F02 step-4 blocker this row clears).
+	E2EWorld world("f02allow");
+	FactuantiE2ETestServer fixture(world.path);
+	REQUIRE(fixture.server() != nullptr);
+	FactoryHandle *handle = fixture.bridge()->getHandle();
+	REQUIRE(handle != nullptr);
+
+	const v3s16 furnace_pos(11, 70, -17);
+	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
+	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
+			furnace_pos.Z, 0));
+
+	// A test player registered through the production flow (interact
+	// privilege, standing next to the machine).
+	const session_t peer_id = 201;
+	PlayerSAO *sao = fixture.addTestPlayer("allowplayer", peer_id,
+			{"interact"},
+			v3f(furnace_pos.X + 1, furnace_pos.Y, furnace_pos.Z));
+	REQUIRE(sao != nullptr);
+
+	// The player holds one iron ore in main[0].
+	Inventory *player_inv = sao->getInventory();
+	REQUIRE(player_inv != nullptr);
+	InventoryList *main = player_inv->getList("main");
+	REQUIRE(main != nullptr);
+	main->changeItem(0,
+			ItemStack("factuanti:iron_ore", 1, 0, fixture.itemdef()));
+
+	// The machine's nodemeta input list is empty before the move.
+	NodeMetadata *meta = fixture.env()->getServerMap()
+			.getNodeMetadata(furnace_pos);
+	REQUIRE(meta != nullptr);
+	InventoryList *machine_input = meta->getInventory()->getList("input");
+	REQUIRE(machine_input != nullptr);
+	CHECK(machine_input->getItem(0).empty());
+
+	// A real TOSERVER_INVENTORY_ACTION packet: Move player main[0] →
+	// machine nodemeta input[0], count 1 (the same bytes a stock client
+	// sends; the handler deSerialize's them).
+	IMoveAction action;
+	action.from_inv.setPlayer("allowplayer");
+	action.from_list = "main";
+	action.from_i = 0;
+	action.to_inv.setNodeMeta(furnace_pos);
+	action.to_list = "input";
+	action.to_i = 0;
+	action.count = 1;
+	action.move_somewhere = false;
+
+	std::ostringstream os(std::ios_base::binary);
+	action.serialize(os);
+	const std::string body = os.str();
+	NetworkPacket pkt(TOSERVER_INVENTORY_ACTION, body.size(), peer_id);
+	pkt.putRawString(body.data(), body.size());
+	// A written packet's offset sits at the end (write position); a received
+	// packet is read from offset 0 (putRawPacket). Reset so the handler reads
+	// the action bytes.
+	pkt.seek(0);
+
+	// The handler runs the veto (allow for the input list) and then applies
+	// the move exactly once. Production runs packet handlers under the env
+	// lock (Server::handleCommand); the test holds it across the call.
+	{
+		Server::EnvAutoLock envlock(fixture.server());
+		fixture.server()->handleCommand_InventoryAction(&pkt);
+	}
+
+	// Applied exactly once: the ore left the player and landed in the
+	// machine input — conservation holds (neither duplicated nor lost).
+	CHECK(main->getItem(0).empty());
+	const ItemStack moved = machine_input->getItem(0);
+	CHECK(moved.name == "factuanti:iron_ore");
+	CHECK(moved.count == 1);
+}
+
+TEST_CASE("Factuanti: F09 Tier-1 — F02 node-form submit revalidated "
+		"(privilege/distance/existence) (executed row)",
+		"[factuanti_e2e]")
+{
+	// Row: a hostile handleCommand_InventoryFields submit against a factory
+	// node form is revalidated by the engine security checks (interact
+	// privilege, eye-to-node distance, node existence) BEFORE any Rust
+	// prepare — a refused submit is a no-op (no batch record, machine
+	// unchanged). A legitimate submit from a privileged, in-range player
+	// passes the revalidation and IS routed through the canonical drained
+	// batch (the recipe change commits exactly once).
+	E2EWorld world("f02forms");
+	FactuantiE2ETestServer fixture(world.path);
+	REQUIRE(fixture.server() != nullptr);
+	FactoryHandle *handle = fixture.bridge()->getHandle();
+	REQUIRE(handle != nullptr);
+
+	const v3s16 furnace_pos(11, 70, -17);
+	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
+	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
+			furnace_pos.Z, 0));
+
+	const std::string formname =
+			"factuanti " + std::to_string(furnace_pos.X) + " " +
+			std::to_string(furnace_pos.Y) + " " +
+			std::to_string(furnace_pos.Z);
+
+	// A privileged player standing next to the machine, a player WITHOUT the
+	// interact privilege (no auth entry → no privs), and a privileged player
+	// far from the generated region (for the node-absent case).
+	const session_t peer_ok = 211;
+	PlayerSAO *sao_ok = fixture.addTestPlayer("formplayer", peer_ok,
+			{"interact"},
+			v3f(furnace_pos.X + 1, furnace_pos.Y, furnace_pos.Z));
+	REQUIRE(sao_ok != nullptr);
+	const session_t peer_nopriv = 212;
+	PlayerSAO *sao_nopriv = fixture.addTestPlayer("noprivplayer", peer_nopriv,
+			{},
+			v3f(furnace_pos.X + 1, furnace_pos.Y, furnace_pos.Z));
+	REQUIRE(sao_nopriv != nullptr);
+	// Far from the furnace's generated region (the fixture generates the
+	// furnace block + its 1-block emerge border only): a block this far was
+	// never emerged, so its nodes read back CONTENT_IGNORE.
+	const v3s16 absent_far_pos(100, furnace_pos.Y, furnace_pos.Z);
+	const session_t peer_absent = 213;
+	PlayerSAO *sao_absent = fixture.addTestPlayer("absentplayer", peer_absent,
+			{"interact"}, v3f(absent_far_pos.X, absent_far_pos.Y,
+					absent_far_pos.Z));
+	REQUIRE(sao_absent != nullptr);
+
+	// The server "displayed" the machine form to the near peers (the
+	// last-shown form name the handler trusts as the only client position).
+	fixture.setFormspecState(peer_ok, formname);
+	fixture.setFormspecState(peer_nopriv, formname);
+
+	auto submit = [&](session_t peer, const std::string &fn,
+			const StringMap &fields) {
+		NetworkPacket pkt(TOSERVER_INVENTORY_FIELDS, 0, peer);
+		pkt << fn;
+		pkt << (u16) fields.size();
+		for (const auto &kv : fields) {
+			pkt << kv.first;
+			pkt.putLongString(kv.second);
+		}
+		// A written packet's offset sits at the end (write position); a
+		// received packet is read from offset 0. Reset so the handler reads
+		// the formname + fields.
+		pkt.seek(0);
+		// Production runs packet handlers under the env lock; the test holds
+		// it across the call (the accepted submit's drained batch requires it).
+		Server::EnvAutoLock envlock(fixture.server());
+		fixture.server()->handleCommand_InventoryFields(&pkt);
+	};
+
+	auto committed_batches = [&]() {
+		FactoryPersistenceStatusPod status;
+		std::memset(&status, 0, sizeof(status));
+		CHECK(factory_persistence_status(handle, &status) == 0);
+		return status.committed_through_batch;
+	};
+
+	// Baseline: no batch committed yet (the fresh recovery wrote no record).
+	const uint64_t base = committed_batches();
+	CHECK(base == 0);
+
+	// (a) No interact privilege → refused before any Rust prepare (no-op):
+	// the valid recipe-change submit would commit if it reached the batch.
+	submit(peer_nopriv, formname, {{"recipe_list", "CHG:2"}});
+	CHECK(committed_batches() == base);
+
+	// (b) Node out of reach → refused (no-op). A form name 100 nodes away
+	// fails the eye-to-node distance check before the existence check.
+	const v3s16 far_pos(furnace_pos.X + 100, furnace_pos.Y, furnace_pos.Z);
+	const std::string far_formname =
+			"factuanti " + std::to_string(far_pos.X) + " " +
+			std::to_string(far_pos.Y) + " " + std::to_string(far_pos.Z);
+	fixture.setFormspecState(peer_ok, far_formname);
+	submit(peer_ok, far_formname, {{"recipe_list", "CHG:2"}});
+	CHECK(committed_batches() == base);
+
+	// (c) Node absent (CONTENT_IGNORE) → refused (no-op). The engine never
+	// stores CONTENT_IGNORE via setNode, so the faithful "node absent" state
+	// is a block that was never emerged: it reads back CONTENT_IGNORE. The
+	// far peer stands one node from such a position (privilege + distance
+	// pass), so the EXISTENCE check — not the distance check — is what
+	// refuses the submit.
+	const v3s16 absent_pos(absent_far_pos.X + 1, absent_far_pos.Y,
+			absent_far_pos.Z);
+	const std::string absent_formname =
+			"factuanti " + std::to_string(absent_pos.X) + " " +
+			std::to_string(absent_pos.Y) + " " + std::to_string(absent_pos.Z);
+	CHECK(fixture.env()->getMap().getNode(absent_pos).getContent()
+			== CONTENT_IGNORE);
+	fixture.setFormspecState(peer_absent, absent_formname);
+	submit(peer_absent, absent_formname, {{"recipe_list", "CHG:2"}});
+	CHECK(committed_batches() == base);
+
+	// (d) Legitimate submit from a privileged, in-range player passes the
+	// revalidation and IS routed through the canonical drained batch (the
+	// recipe change commits exactly once).
+	fixture.setFormspecState(peer_ok, formname);
+	submit(peer_ok, formname, {{"recipe_list", "CHG:2"}});
+	CHECK(committed_batches() > base);
+	// The machine still exists (the submit was applied, not refused).
+	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
 			furnace_pos.Z, 0));
 }
 

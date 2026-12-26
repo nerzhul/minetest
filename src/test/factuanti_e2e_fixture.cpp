@@ -8,15 +8,22 @@
 
 #include "content/subgames.h"
 #include "craftdef.h"
+#include "database/database.h"
 #include "emerge.h"
+#include "filesys.h"
 #include "itemdef.h"
 #include "map.h"
+#include "mapblock.h"
 #include "mapnode.h"
 #include "nodedef.h"
+#include "remoteplayer.h"
 #include "scripting_server.h"
 #include "server/mods.h"
+#include "server/player_sao.h"
 #include "serverenvironment.h"
+#include "server/serverinventorymgr.h"
 #include "servermap.h"
+#include "settings.h"
 
 #include "factuanti/craft_registration.h"
 #include "factuanti/factory_bridge.h"
@@ -24,6 +31,11 @@
 #include "factuanti/node_registration.h"
 
 #include "constants.h"
+
+#include <chrono>
+#include <fstream>
+#include <stdexcept>
+#include <thread>
 
 FactuantiE2ETestServer::FactuantiE2ETestServer(const std::string &world_path):
 	m_world_path(world_path)
@@ -50,19 +62,30 @@ FactuantiE2ETestServer::~FactuantiE2ETestServer()
 	// fixture creates one (loadBuiltin); here we close it in the same order
 	// ~Server uses (Lua before the map before the emerge manager).
 	Server *s = m_server.get();
-	if (s) {
+	if (s && m_env) {
+		// Join the emerge threads first: they borrow the server/environment.
+		if (m_emerge)
+			m_emerge->stopThreads();
+		// The environment owns the test players and their SAOs: unlink them
+		// through the production cleanup path (SAO removed + saved + deleted,
+		// player unlinked + deleted) BEFORE the environment is destroyed, so
+		// nothing dangles.
+		while (!m_test_players.empty())
+			removeTestPlayer(m_test_players.back());
+		// The inventory manager holds the environment pointer; drop it while
+		// the environment is still alive.
+		s->m_inventory_mgr.reset();
 		s->m_persistence.reset();
 		s->m_factory_bridge.reset();
 		s->m_script.reset();   // close the Lua state first (matches ~Server)
 		s->m_env = nullptr;    // detach so ~Server skips its scripted block
 	}
 	// Dependency order (mirrors ~Server): env/map (the map borrows the emerge
-	// manager), then the emerge manager, then the Server (which destroys the
-	// def managers the emerge manager referenced).
+	// manager), then the Server — which owns and resets the emerge manager
+	// (and destroys the def managers the emerge manager referenced).
 	m_env.reset();
 	if (m_emerge)
-		m_emerge->stopThreads();
-	m_emerge.reset();
+		m_emerge->stopThreads(); // idempotent; joined before ~Server resets it
 	m_server.reset();
 }
 
@@ -95,12 +118,43 @@ void FactuantiE2ETestServer::setup()
 	m_server->m_nodedef->resolveCrossrefs();
 	m_server->m_craftdef->initHashes(m_server.get());
 
+	// Server::init(): pack the Lua globals for transfer — the emerge
+	// threads' EmergeScripting unpacks Server::m_lua_globals_data (a null
+	// there aborts the emerge thread), so the fixture populates it exactly
+	// like init() does.
+	m_server->m_script->saveGlobals();
+
+	// --- Mapgen: mirror Server::init's mapgen steps so the fixture world
+	// generates GENUINE blocks (the game's flat mapgen, games/factuanti/
+	// game.conf mg_name = flat), not blank CONTENT_IGNORE ones. The fresh
+	// world's map_meta.txt is what production world creation writes (the
+	// game's mg_name + the seed, subgames.cpp); the ServerMap constructor
+	// reads it back. ---
+	{
+		std::ofstream meta(m_world_path + DIR_DELIM "map_meta.txt");
+		meta << "# Factuanti e2e fixture world (mirrors production world creation)\n"
+			 << "mg_name = flat\n"
+			 << "seed = 24521\n"
+			 << "[end_of_params]\n";
+	}
+
 	// --- Real emerge manager + map + environment. ---
 	MetricsBackend *metrics = m_server->m_metrics_backend.get();
-	m_emerge = std::make_unique<EmergeManager>(m_server.get(), metrics);
+	// The Server owns the emerge manager (the production wiring): the emerge
+	// threads read it through Server::getEmergeManager().
+	m_server->m_emerge = std::make_unique<EmergeManager>(m_server.get(), metrics);
+	m_emerge = m_server->m_emerge.get();
 
 	ServerMap *map = new ServerMap(m_world_path, m_server.get(),
-			m_emerge.get(), metrics);
+			m_emerge, metrics);
+
+	// Server::init: finalize the mapgen params (flat, from map_meta.txt) and
+	// initialize the mapgens. Map::getSeed() (the F07 world-seed step of the
+	// drained batch) and the emerge/generation path consume these.
+	if (!map->settings_mgr.makeMapgenParams())
+		throw std::runtime_error("Factuanti e2e fixture: mapgen params creation failed");
+	m_emerge->initMapgens(map->getMapgenParams());
+
 	m_env = std::make_unique<ServerEnvironment>(
 			std::unique_ptr<ServerMap>(map), m_server.get(), metrics);
 	m_env->init();
@@ -108,6 +162,16 @@ void FactuantiE2ETestServer::setup()
 
 	// Inject the environment into the Server (private member; friend access).
 	m_server->m_env = m_env.get();
+
+	// The inventory manager (the F02 InventoryAction apply path): the same
+	// Server::init wiring (create + setEnv).
+	m_server->m_inventory_mgr = std::make_unique<ServerInventoryManager>();
+	m_server->m_inventory_mgr->setEnv(m_env.get());
+
+	// Start the emerge threads (Server::init runs them for the real block
+	// generation): they must start only once m_env is injected, since
+	// EmergeThread::run reads it.
+	m_emerge->startThreads();
 
 	// --- Real Factuanti bridge + persistence adapter + startup recovery. ---
 	m_server->m_factory_bridge = std::make_unique<factuanti::FactoryBridge>();
@@ -148,6 +212,11 @@ content_t FactuantiE2ETestServer::placeNode(const v3s16 &pos,
 	if (id == CONTENT_IGNORE)
 		return id; // unregistered name: nothing to place
 
+	// Land the placement on a genuine generated block (the game's flat
+	// mapgen): the Factuanti hooks create the machine nodemeta ON the block,
+	// and the drained-batch rows capture/save the real block.
+	generateBlock(pos);
+
 	MapNode n(id, 0, param2);
 	MapEditEvent event;
 	event.type = MEET_ADDNODE;
@@ -166,6 +235,140 @@ void FactuantiE2ETestServer::removeNode(const v3s16 &pos)
 	event.type = MEET_REMOVENODE;
 	event.p = pos;
 	m_server->onMapEditEvent(event);
+}
+
+void FactuantiE2ETestServer::generateBlock(const v3s16 &pos)
+{
+	if (!m_env || !m_emerge)
+		throw std::runtime_error(
+				"Factuanti e2e fixture: environment/emerge manager missing");
+	const v3s16 blockpos = getNodeBlockPos(pos);
+	ServerMap &map = m_env->getServerMap();
+
+	// Already generated: nothing to do.
+	MapBlock *block = map.getBlockNoCreateNoEx(blockpos);
+	if (block && block->isGenerated())
+		return;
+
+	// The production emerge path: enqueue the block for generation and wait
+	// (bounded) for the emerge thread to generate it. A blank (border) block
+	// left by a previous generation is regenerated over.
+	m_emerge->enqueueBlockEmerge(PEER_ID_INEXISTENT, blockpos,
+			/*allow_generate=*/true);
+
+	const auto deadline = std::chrono::steady_clock::now() +
+			std::chrono::seconds(30);
+	while (std::chrono::steady_clock::now() < deadline) {
+		block = map.getBlockNoCreateNoEx(blockpos);
+		if (block && block->isGenerated())
+			return;
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	throw std::runtime_error(
+			"Factuanti e2e fixture: block generation timed out");
+}
+
+PlayerSAO *FactuantiE2ETestServer::addTestPlayer(const std::string &name,
+		session_t peer_id, const std::vector<std::string> &privileges,
+		const v3f &spawn_node_pos)
+{
+	if (!m_server || !m_env)
+		return nullptr;
+
+	// The player's effective privileges come from the auth DB through the
+	// builtin auth handler (Server::getPlayerEffectivePrivs). Seed the auth
+	// entry FIRST so emergePlayer's finalize() picks the privileges up; an
+	// empty `privileges` leaves the player WITHOUT any auth entry (no privs).
+	if (!privileges.empty()) {
+		AuthEntry entry;
+		entry.name = name;
+		entry.password = "";
+		entry.privileges = privileges;
+		entry.last_login = -1;
+		if (!m_env->getAuthDatabase()->createAuth(entry))
+			return nullptr;
+	}
+
+	// The production player flow (Server::emergePlayer + StageTwoClientInit's
+	// environment registration), minus the network sends. `static_spawnpoint`
+	// makes Server::findSpawnPos() return the requested position directly
+	// (no mapgen spawn scan, deterministic).
+	Server::EnvAutoLock envlock(m_server.get());
+	std::optional<v3f> old_spawnpoint;
+	const bool had_old_spawnpoint =
+			g_settings->getV3FNoEx("static_spawnpoint", old_spawnpoint);
+	g_settings->setV3F("static_spawnpoint", spawn_node_pos);
+	std::unique_ptr<PlayerSAO> sao;
+	try {
+		sao = m_server->emergePlayer(name.c_str(), peer_id,
+				/*proto_version=*/44);
+	} catch (...) {
+		// Restore the spawn override before propagating.
+		if (had_old_spawnpoint)
+			g_settings->setV3F("static_spawnpoint", *old_spawnpoint);
+		else
+			g_settings->set("static_spawnpoint", "");
+		throw;
+	}
+	// Restore the spawn override immediately: findSpawnPos (the only
+	// consumer) ran inside loadPlayer above.
+	if (had_old_spawnpoint)
+		g_settings->setV3F("static_spawnpoint", *old_spawnpoint);
+	else
+		g_settings->set("static_spawnpoint", "");
+
+	if (!sao)
+		return nullptr; // already connected / peer_id taken
+
+	RemotePlayer *player = sao->getPlayer();
+	if (!player)
+		return nullptr;
+
+	// StageTwoClientInit: add the player to the environment, then register
+	// the SAO as an active object (the registration the InventoryAction
+	// apply's Lua callbacks require — a merely-constructed SAO has id 0 and
+	// aborts with "Pushing orphan ObjectRef").
+	m_env->addPlayer(player);
+	PlayerSAO *raw = sao.get();
+	if (m_env->addActiveObject(std::move(sao)) == 0) {
+		m_env->removePlayer(player);
+		return nullptr;
+	}
+	m_test_players.push_back(name);
+	return raw;
+}
+
+void FactuantiE2ETestServer::removeTestPlayer(const std::string &name)
+{
+	for (auto it = m_test_players.begin(); it != m_test_players.end(); ++it) {
+		if (*it == name) {
+			m_test_players.erase(it);
+			break;
+		}
+	}
+	if (!m_env)
+		return;
+	RemotePlayer *player = m_env->getPlayer(name.c_str(), true);
+	if (!player)
+		return; // already removed
+	PlayerSAO *sao = player->getPlayerSAO();
+	if (!sao) {
+		m_env->removePlayer(player);
+		return;
+	}
+	// The production disconnect cleanup: mark the SAO for removal, then run
+	// the environment's object removal — PlayerSAO::removingFromEnvironment
+	// unlinks + saves + deletes the player, and the AO manager deletes the
+	// SAO. (removeRemovedObjects is private; the fixture is a friend.)
+	sao->disconnected();
+	m_env->removeRemovedObjects();
+}
+
+void FactuantiE2ETestServer::setFormspecState(session_t peer_id,
+		const std::string &formname)
+{
+	if (m_server)
+		m_server->m_formspec_state_data[peer_id] = formname;
 }
 
 #endif // BUILD_FACTUANTI_RUST

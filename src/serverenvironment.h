@@ -296,6 +296,10 @@ public:
 			const Settings &cmd_args);
 
 private:
+	// F09 Tier-1 e2e harness (guide 11a F09): the test fixture removes the
+	// registered test players through the environment's own cleanup path
+	// (removeRemovedObjects) before the environment is destroyed.
+	friend class FactuantiE2ETestServer;
 
 	/**
 	 * called if env_meta.txt doesn't exist (e.g. new world)

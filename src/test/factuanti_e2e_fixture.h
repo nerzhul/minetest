@@ -26,8 +26,11 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 class EmergeManager;
+class PlayerSAO;
+class RemotePlayer;
 class ServerEnvironment;
 class MetricsBackend;
 namespace factuanti {
@@ -59,13 +62,44 @@ public:
 	IWritableItemDefManager *itemdef() const;
 
 	/// Fire a real MEET_ADDNODE map edit through `Server::onMapEditEvent`
-	/// for the node registered under `nodename` at `pos`. Returns the
+	/// for the node registered under `nodename` at `pos`. The containing
+	/// block is generated first (the game's flat mapgen), so the placement
+	/// hooks create the machine nodemeta on a genuine block. Returns the
 	/// content id used (CONTENT_IGNORE when the name is unregistered).
 	content_t placeNode(const v3s16 &pos, const std::string &nodename,
 			u8 param2 = 0);
 
 	/// Fire a real MEET_REMOVENODE map edit through `Server::onMapEditEvent`.
 	void removeNode(const v3s16 &pos);
+
+	/// Generate the block containing `pos` through the production emerge
+	/// path (the game's flat mapgen), blocking until the block is generated.
+	/// Idempotent: an already-generated block returns immediately.
+	void generateBlock(const v3s16 &pos);
+
+	/// Register a test player through the production player flow — auth
+	/// entry (when `privileges` is non-empty), the `static_spawnpoint`
+	/// spawn override, `Server::emergePlayer` (RemotePlayer + loadPlayer +
+	/// finalize) + `addPlayer` + `addActiveObject` — minus the network
+	/// sends. Returns the registered PlayerSAO, or null on failure. The
+	/// environment owns the player and the SAO; `removeTestPlayer` (or the
+	/// fixture destructor) unlinks them before the environment dies.
+	PlayerSAO *addTestPlayer(const std::string &name, session_t peer_id,
+			const std::vector<std::string> &privileges,
+			const v3f &spawn_node_pos);
+
+	/// Remove a test player through the production cleanup path: mark the
+	/// SAO for removal and run the environment's object removal (the SAO is
+	/// unlinked, saved and deleted; the player is unlinked and deleted).
+	/// Idempotent (a missing player is a no-op).
+	void removeTestPlayer(const std::string &name);
+
+	/// Record the last-shown formspec name for a peer — the name
+	/// handleCommand_InventoryFields trusts as the only client-supplied
+	/// position. Production sets it through SendShowFormspecMessage (which
+	/// also sends the form over the network); the fixture has no client, so
+	/// it records the state directly (the friend access Server grants).
+	void setFormspecState(session_t peer_id, const std::string &formname);
 
 private:
 	/// Register the Factuanti content + finalize the def managers, then
@@ -74,12 +108,17 @@ private:
 	void setup();
 
 	std::unique_ptr<Server> m_server;
-	// Owned here (Server::m_emerge is left null): the map borrows the emerge
-	// manager, so the fixture destroys the env/map before the emerge manager
-	// and both before the def managers (destroyed inside ~Server).
-	std::unique_ptr<EmergeManager> m_emerge;
+	// The Server owns the emerge manager (Server::m_emerge, the production
+	// wiring — EmergeThread reads it through Server::getEmergeManager());
+	// the fixture borrows it. Destruction order: the map borrows the emerge
+	// manager, so the env/map die before the emerge manager (~Server resets
+	// it) and both before the def managers (destroyed inside ~Server).
+	EmergeManager *m_emerge = nullptr;
 	std::unique_ptr<ServerEnvironment> m_env;
 	std::string m_world_path;
+	// Test players registered through addTestPlayer (names), removed by
+	// removeTestPlayer / the destructor before the environment is destroyed.
+	std::vector<std::string> m_test_players;
 };
 
 #endif // BUILD_FACTUANTI_RUST
