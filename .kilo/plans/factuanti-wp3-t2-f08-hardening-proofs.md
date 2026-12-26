@@ -237,6 +237,18 @@ they land):**
    registry declares 999 (`factory_rust/src/content/items.rs`) — the native
    inventory enforces 99, so a 500-coal move only partially lands.
 
-Remaining: 1.2 (F01 prediction row + restart-at-crash-point variant), 1.3 (F04
-step-2 capacity proofs), Phase 2 (F08 crash-point suite / legacy importer / I/O
+**Increment 1.2 (first half) — F01 client-prediction verification EXECUTED;
+restart variant a cited placeholder.** The spike's `INTERACT_PLACE` now
+asserts the full prediction match: the authoritative `TOCLIENT_ADDNODE` equals
+the predicted placement exactly (feet position + chest content + `param2=0`;
+the confirmation gate already matches content). Recorded as
+`f01_prediction=match` in `tests/factuanti_e2e_results.log` (run PASS). The
+`under->above` resolution path (aimed-under not buildable) is exercised by the
+cycle scenario's generator/furnace placement (resolved to `above`). The
+**restart-at-journal-crash-point variant** stays a cited placeholder: it needs
+the F08 crash-point suite (increment 2.1) plus the restart path — the journal
+crash point and restart verification land together with 2.1.
+
+Remaining: 1.2 restart-at-crash-point variant (with 2.1), 1.3 (F04 step-2
+capacity proofs), Phase 2 (F08 crash-point suite / legacy importer / I/O
 targets), Phase 3 (F05 real `MEET_ADDNODE` fuel flow, F02 reconciliation).

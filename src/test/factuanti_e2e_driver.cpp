@@ -973,6 +973,26 @@ private:
 			return fail("chest placement not confirmed (addnode packets=" +
 					std::to_string(m_addnode_count) + ")");
 
+		// 7b. F01 client-prediction verification (WP3 increment 1.2): the
+		//    authoritative ADDNODE must match the driver's predicted
+		//    placement exactly. The confirmation gate already matched the
+		//    content (m_pending_place_content); this asserts the rest of the
+		//    prediction — the exact position (the feet node) and param2 (0:
+		//    a chest carries no facing/wallmounted paramtype). The
+		//    under->above resolution path (aimed-under node not buildable)
+		//    is exercised by the cycle scenario's generator/furnace
+		//    placement, where the engine resolved `above`.
+		const u8 pred_param2 = m_place_node.getParam2();
+		if (m_confirmed_place_pos != feet || pred_param2 != 0)
+			return fail("F01 prediction mismatch: pos=(" +
+					std::to_string(m_confirmed_place_pos.X) + "," +
+					std::to_string(m_confirmed_place_pos.Y) + "," +
+					std::to_string(m_confirmed_place_pos.Z) + ") param2=" +
+					std::to_string(pred_param2) +
+					" (predicted feet param2=0)");
+		log("F01 prediction verified: chest at feet param2=0 content=" +
+				std::to_string(m_place_node.getContent()));
+
 		// 8. The inventory consumption (exactly one chest).
 		const bool consumed = waitFor([this] {
 				return mainItemCount("factuanti:chest") ==
@@ -1416,6 +1436,17 @@ private:
 				 << m_expect_place_pos.Y << "," << m_expect_place_pos.Z
 				 << ")" << " confirmed=" << (m_place_confirmed ? 1 : 0)
 				 << " inv_before=" << m_chest_count_before << "\n";
+			// F01 client-prediction row (WP3 1.2): the authoritative
+			// ADDNODE matched the predicted placement (position + content
+			// + param2). Recorded so the row flips to EXECUTED only with a
+			// recorded run.
+			if (m_place_confirmed)
+				line << "f01_prediction=match pos=("
+					 << m_confirmed_place_pos.X << ","
+					 << m_confirmed_place_pos.Y << ","
+					 << m_confirmed_place_pos.Z << ") content="
+					 << m_place_node.getContent() << " param2="
+					 << (int)m_place_node.getParam2() << "\n";
 		}
 		for (const auto &chat : m_chat_messages)
 			line << "chat: " << chat << "\n";
