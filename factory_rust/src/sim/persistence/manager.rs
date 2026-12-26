@@ -1125,6 +1125,56 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_compaction_p95_measured() {
+        // WP3 increment 2.3 (I/O targets): measure the checkpoint/compaction
+        // op latency (maybe_checkpoint -> snapshot write + journal recompact,
+        // each fsynced) and report p95 against the roadmap's
+        // "checkpoint/compaction p95 < 50 ms" target. The sections are EMPTY
+        // here, so this is a LOWER-BOUND baseline — the structural overhead
+        // (snapshot write + journal replacement + fsync), not the
+        // data-dependent cost; realistic-section latency is higher and is
+        // the server-harness follow-up. The assert is a loose regression
+        // bound; the 50 ms target is reported above, not hard-asserted,
+        // because fsync latency is hardware-dependent.
+        let world = TempWorld::new("checkpoint_p95");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let mut manager = PersistenceManager::new(world.path());
+        manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+        // Collapse the checkpoint interval so every run triggers on the
+        // deadline (deterministic repetition).
+        manager.force_checkpoint_deadline_for_test();
+
+        const N: usize = 50;
+        let mut latencies_ms = Vec::with_capacity(N);
+        for _ in 0..N {
+            let start = Instant::now();
+            let ran = manager
+                .maybe_checkpoint(Vec::new(), &DurableHashManifest::new(), Instant::now())
+                .unwrap();
+            assert!(ran, "the forced deadline checkpoints every run");
+            latencies_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50 = latencies_ms[latencies_ms.len() / 2];
+        let p95 = latencies_ms[(latencies_ms.len() * 95) / 100];
+        eprintln!(
+            "checkpoint/compaction latency over {} runs (empty sections, \
+             lower-bound baseline): p50={:.3} ms, p95={:.3} ms \
+             (roadmap target p95 < 50 ms)",
+            N, p50, p95
+        );
+        // Loose regression bound: a pathological checkpoint (> 200 ms p95)
+        // would indicate a regression, not the hardware-dependent 50 ms
+        // target above.
+        assert!(
+            p95 < 200.0,
+            "checkpoint p95 {:.3} ms is pathological (> 200 ms)",
+            p95
+        );
+    }
+
+    #[test]
     fn retention_accounting_covers_all_three_files() {
         let world = TempWorld::new("retention");
         let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));

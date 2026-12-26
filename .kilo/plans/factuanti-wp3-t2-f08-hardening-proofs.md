@@ -245,10 +245,26 @@ the confirmation gate already matches content). Recorded as
 `f01_prediction=match` in `tests/factuanti_e2e_results.log` (run PASS). The
 `under->above` resolution path (aimed-under not buildable) is exercised by the
 cycle scenario's generator/furnace placement (resolved to `above`). The
-**restart-at-journal-crash-point variant** stays a cited placeholder: it needs
-the F08 crash-point suite (increment 2.1) plus the restart path — the journal
-crash point and restart verification land together with 2.1.
+ **restart-at-journal-crash-point variant** stays a cited placeholder: it needs
+ the F08 crash-point suite (increment 2.1) plus the restart path — the journal
+ crash point and restart verification land together with 2.1.
 
-Remaining: 1.2 restart-at-crash-point variant (with 2.1), 1.3 (F04 step-2
-capacity proofs), Phase 2 (F08 crash-point suite / legacy importer / I/O
-targets), Phase 3 (F05 real `MEET_ADDNODE` fuel flow, F02 reconciliation).
+**Increment 2.1 (drop-pattern) + 2.3 (checkpoint p95) — landed.** The F08
+crash-point suite covers every *between-operation* (drop-pattern) point:
+baseline-flush (`27a51f3c3`), checkpoint/truncation (`549a0c057`), plus the
+existing after-prepare (roll-forward) and after-commit (replay-once) tests;
+recovery's handling of corrupt/incomplete/uncertain journal tails is already
+proven by `recovery/tests.rs` (a partial commit marker after a valid prepared
+record -> `TruncateUnpreparedTail`). The *mid-operation* engine-level points
+(during append/save/recovery) need fault-injection hooks in the journal/manager
+and remain. The checkpoint/compaction p95 benchmark
+(`checkpoint_compaction_p95_measured`) measures p50=0.126 ms / p95=0.172 ms on
+an empty-section lower-bound baseline — far under the roadmap's 50 ms target;
+realistic-section latency and the integration targets (20 commits/s at 20 TPS,
+no persistence-induced tick over 50 ms) need the server harness and remain as
+follow-ups.
+
+Remaining: 2.1 mid-operation fault-injection points (+ the 1.2 restart variant),
+2.2 (legacy importer), 2.3 (commit p95 + the integration targets: 20 commits/s
+at 20 TPS, no tick over 50 ms), 1.3 (F04 step-2 capacity proofs), Phase 3 (F05
+real `MEET_ADDNODE` fuel flow, F02 reconciliation).
