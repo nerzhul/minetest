@@ -1,499 +1,441 @@
 // Production recipes aligned with the coal -> rocket progression
-// (phase 6 — full rewrite of the 3 initial recipes).
+// (phase 6 content + F11 wave-1 format).
 //
-// NOTE (deviations from the plan):
-// - The plan defined a separate `ExtendedMachineType` but its recipes only
-//   used `MachineType` — we extend MachineType directly (additive values,
-//   stable FFI ABI).
-// - The plan's comments attribute some recipes to specific machines
-//   (silicon -> electric furnace, uranium -> enricher, oil -> refinery)
-//   while its code used Furnace/Assembler — we follow the COMMENTS
-//   (intent): those recipes go to the dedicated machines.
-// - Phase 6b: the Recipe format moved to bounded 2 inputs / 2 outputs
-//   (purification: 4 raw ore -> concentrate + gangue). Existing 1->1
-//   recipes keep an empty second slot — ids 0-35 do not move.
-// - The electric furnace duplicates the base smelting at 2x speed
-//   (balancing table ratios: "1 electric furnace = 1 ingot / 1.5s").
+// F11 wave 1: the recipe shape is the vector format of `sim::recipe`
+// (vector inputs/outputs + the fixed `FluidRequirement` list + a stable id)
+// and content loading FAILS CLOSED: an unknown item name, a zero count, an
+// unknown fluid name, a zero fluid amount, a zero cycle time or an invalid
+// machine type is an explicit load error — the builder never empties a slot,
+// skips a recipe or fabricates a stack limit.
+//
+// The registration ORDER is the published id order: existing ids stay
+// stable (the e2e scenarios and the guide select recipes by id); new recipes
+// would append new ids. The 16-chain production table of guide 11b §2 is
+// installed exactly (steel takes coal as a real separate input, cement and
+// both concrete variants carry the Water 10 fluid requirement, solar takes
+// glass + silver + copper, circuit board takes wafer + copper plate,
+// processor takes wafer + circuit board, advanced circuit takes processor +
+// gold wire). Fluid recipes are content-valid but NOT executable until F21
+// (wave 3): `fluid_requirements` nonempty => never a waterless fallback.
+
+use std::borrow::Cow;
 
 use super::items::ItemRegistry;
-use crate::sim::{MachineType, Recipe, RecipeSlot};
+use crate::sim::fluid::FluidType;
+use crate::sim::MachineType;
+use crate::sim::{FluidRequirement, Recipe, RecipeLoadError, RecipeSlot};
 
-/// Incremental registry construction (avoids two closures mutably borrowing
-/// `recipes`/`next_id` at the same time).
-struct RecipeBuilder<'a> {
-    items: &'a ItemRegistry,
-    recipes: Vec<Recipe>,
-    next_id: u16,
+/// One content recipe declaration (names resolve through the F03 unified
+/// registry; ids are assigned sequentially in registration order).
+pub(crate) struct RecipeSpec {
+    pub(crate) inputs: Vec<(Cow<'static, str>, u16)>,
+    pub(crate) outputs: Vec<(Cow<'static, str>, u16)>,
+    pub(crate) fluids: Vec<(Cow<'static, str>, u32)>,
+    pub(crate) time_ticks: u32,
+    pub(crate) machine: MachineType,
 }
 
-impl<'a> RecipeBuilder<'a> {
-    /// Resolve a slot (unknown item -> empty slot).
-    fn slot(&self, name: &str, count: u16) -> RecipeSlot {
-        let id = self.items.name_to_id(name);
-        if id == 0 {
-            if count > 0 {
-                eprintln!("WARNING: recipe with unknown item: {}", name);
-            }
-            return RecipeSlot::EMPTY;
-        }
-        RecipeSlot::new(id, count)
-    }
-
-    /// Add a 1->1 recipe (unknown input or output: the recipe is SKIPPED,
-    /// not the whole list).
-    fn add(
-        &mut self,
-        input: &str,
-        input_count: u16,
-        output: &str,
-        output_count: u16,
+impl RecipeSpec {
+    fn item(
+        inputs: Vec<(Cow<'static, str>, u16)>,
+        outputs: Vec<(Cow<'static, str>, u16)>,
         time_ticks: u32,
         machine: MachineType,
-    ) {
-        let input_slot = self.slot(input, input_count);
-        let output_slot = self.slot(output, output_count);
-        if !input_slot.is_used() || !output_slot.is_used() {
-            eprintln!("WARNING: recipe with unknown item: {} -> {}", input, output);
-            return;
-        }
-        self.recipes.push(Recipe {
-            id: self.next_id,
-            inputs: [
-                input_slot,
-                RecipeSlot::EMPTY,
-                RecipeSlot::EMPTY,
-                RecipeSlot::EMPTY,
-            ],
-            outputs: [
-                output_slot,
-                RecipeSlot::EMPTY,
-                RecipeSlot::EMPTY,
-                RecipeSlot::EMPTY,
-            ],
+    ) -> Self {
+        Self {
+            inputs,
+            outputs,
+            fluids: Vec::new(),
             time_ticks,
-            machine_type: machine,
-        });
-        self.next_id += 1;
+            machine,
+        }
     }
 
-    /// Add a multi-input/multi-output recipe (phase 6b): unused slots are
-    /// ("", 0). A recipe with no valid input or no valid output is skipped;
-    /// individually unknown slots are emptied.
-    fn add_multi(
-        &mut self,
-        inputs: [(&str, u16); 2],
-        outputs: [(&str, u16); 2],
-        time_ticks: u32,
-        machine: MachineType,
-    ) {
-        let in0 = self.slot(inputs[0].0, inputs[0].1);
-        let in1 = self.slot(inputs[1].0, inputs[1].1);
-        let out0 = self.slot(outputs[0].0, outputs[0].1);
-        let out1 = self.slot(outputs[1].0, outputs[1].1);
-        if !in0.is_used() && !in1.is_used() {
-            eprintln!("WARNING: multi-recipe with no valid input");
-            return;
-        }
-        if !out0.is_used() && !out1.is_used() {
-            eprintln!("WARNING: multi-recipe with no valid output");
-            return;
-        }
-        self.recipes.push(Recipe {
-            id: self.next_id,
-            inputs: [in0, in1, RecipeSlot::EMPTY, RecipeSlot::EMPTY],
-            outputs: [out0, out1, RecipeSlot::EMPTY, RecipeSlot::EMPTY],
-            time_ticks,
-            machine_type: machine,
-        });
-        self.next_id += 1;
-    }
-
-    /// Add a 3-input recipe (F11: solar = glass + silver + copper). Unused
-    /// slots are ("", 0). Skipped when no valid input or no valid output;
-    /// individually unknown slots are emptied.
-    fn add_multi3(
-        &mut self,
-        inputs: [(&str, u16); 3],
-        outputs: [(&str, u16); 2],
-        time_ticks: u32,
-        machine: MachineType,
-    ) {
-        let in0 = self.slot(inputs[0].0, inputs[0].1);
-        let in1 = self.slot(inputs[1].0, inputs[1].1);
-        let in2 = self.slot(inputs[2].0, inputs[2].1);
-        let out0 = self.slot(outputs[0].0, outputs[0].1);
-        let out1 = self.slot(outputs[1].0, outputs[1].1);
-        if !in0.is_used() && !in1.is_used() && !in2.is_used() {
-            eprintln!("WARNING: multi-recipe with no valid input");
-            return;
-        }
-        if !out0.is_used() && !out1.is_used() {
-            eprintln!("WARNING: multi-recipe with no valid output");
-            return;
-        }
-        self.recipes.push(Recipe {
-            id: self.next_id,
-            inputs: [in0, in1, in2, RecipeSlot::EMPTY],
-            outputs: [out0, out1, RecipeSlot::EMPTY, RecipeSlot::EMPTY],
-            time_ticks,
-            machine_type: machine,
-        });
-        self.next_id += 1;
+    fn with_fluids(mut self, fluids: Vec<(Cow<'static, str>, u32)>) -> Self {
+        self.fluids = fluids;
+        self
     }
 }
 
-pub fn load_all_recipes(items: &ItemRegistry) -> Vec<Recipe> {
-    let mut b = RecipeBuilder {
-        items,
-        recipes: Vec::new(),
-        next_id: 0,
-    };
+/// Resolve an item name through the F03 unified registry (fail closed).
+fn resolve_item(items: &ItemRegistry, name: &str) -> Result<u16, RecipeLoadError> {
+    let id = items.name_to_id(name);
+    if id == 0 {
+        return Err(RecipeLoadError {
+            message: format!("unknown recipe item: {name}"),
+        });
+    }
+    Ok(id)
+}
 
-    // Tier 1: basic metallurgy (coal furnace)
+/// Resolve a fluid requirement name (fail closed; `None` is never valid).
+fn resolve_fluid(name: &str) -> Result<FluidType, RecipeLoadError> {
+    match name {
+        "water" => Ok(FluidType::Water),
+        "steam" => Ok(FluidType::Steam),
+        _ => Err(RecipeLoadError {
+            message: format!("unknown recipe fluid: {name}"),
+        }),
+    }
+}
 
-    // Ores -> ingots
-    b.add(
-        "factuanti:iron_ore",
-        1,
-        "factuanti:iron_ingot",
-        1,
+/// A machine type that can run a recipe (the deposit/power machines cannot).
+fn is_recipe_machine(machine: MachineType) -> bool {
+    matches!(
+        machine,
+        MachineType::Furnace
+            | MachineType::ElectricFurnace
+            | MachineType::Assembler
+            | MachineType::Mixer
+            | MachineType::Refinery
+            | MachineType::Enricher
+            | MachineType::Purifier
+    )
+}
+
+/// Validate + convert one spec (fail closed on every field).
+fn build_spec(items: &ItemRegistry, id: u16, spec: &RecipeSpec) -> Result<Recipe, RecipeLoadError> {
+    if spec.inputs.is_empty() {
+        return Err(RecipeLoadError {
+            message: format!("recipe {id}: no inputs"),
+        });
+    }
+    if spec.outputs.is_empty() {
+        return Err(RecipeLoadError {
+            message: format!("recipe {id}: no outputs"),
+        });
+    }
+    if spec.time_ticks == 0 {
+        return Err(RecipeLoadError {
+            message: format!("recipe {id}: zero cycle time"),
+        });
+    }
+    if !is_recipe_machine(spec.machine) {
+        return Err(RecipeLoadError {
+            message: format!("recipe {id}: invalid machine type"),
+        });
+    }
+    let mut inputs = Vec::with_capacity(spec.inputs.len());
+    for (name, count) in spec.inputs.iter() {
+        if *count == 0 {
+            return Err(RecipeLoadError {
+                message: format!("recipe {id}: zero input count for {name}"),
+            });
+        }
+        inputs.push(RecipeSlot::new(resolve_item(items, name)?, *count));
+    }
+    let mut outputs = Vec::with_capacity(spec.outputs.len());
+    for (name, count) in spec.outputs.iter() {
+        if *count == 0 {
+            return Err(RecipeLoadError {
+                message: format!("recipe {id}: zero output count for {name}"),
+            });
+        }
+        outputs.push(RecipeSlot::new(resolve_item(items, name)?, *count));
+    }
+    let mut fluids = Vec::with_capacity(spec.fluids.len());
+    for (name, amount) in spec.fluids.iter() {
+        if *amount == 0 {
+            return Err(RecipeLoadError {
+                message: format!("recipe {id}: zero fluid amount for {name}"),
+            });
+        }
+        fluids.push(FluidRequirement {
+            fluid_type: resolve_fluid(name)?,
+            amount: *amount,
+        });
+    }
+    Ok(Recipe {
+        id,
+        inputs,
+        outputs,
+        fluid_requirements: fluids,
+        time_ticks: spec.time_ticks,
+        machine_type: spec.machine,
+    })
+}
+
+/// The full recipe table in registration order (the published id order).
+#[allow(clippy::vec_init_then_push)]
+fn recipe_specs() -> Vec<RecipeSpec> {
+    let mut specs = Vec::new();
+
+    // Tier 1: basic metallurgy (coal furnace) — ores -> ingots.
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:iron_ore".into(), 1)],
+        vec![("factuanti:iron_ingot".into(), 1)],
         60,
         MachineType::Furnace,
-    );
-    b.add(
-        "factuanti:copper_ore",
-        1,
-        "factuanti:copper_ingot",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:copper_ore".into(), 1)],
+        vec![("factuanti:copper_ingot".into(), 1)],
         60,
         MachineType::Furnace,
-    );
-    b.add(
-        "factuanti:silver_ore",
-        1,
-        "factuanti:silver_ingot",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:silver_ore".into(), 1)],
+        vec![("factuanti:silver_ingot".into(), 1)],
         80,
         MachineType::Furnace,
-    );
-    b.add(
-        "factuanti:gold_ore",
-        1,
-        "factuanti:gold_ingot",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:gold_ore".into(), 1)],
+        vec![("factuanti:gold_ingot".into(), 1)],
         80,
         MachineType::Furnace,
-    );
+    ));
 
-    // Iron + coal -> steel (F11: coal is a real separate input, not a
-    // comment-only intention). 2 inputs -> 1 output.
-    b.add_multi(
-        [("factuanti:iron_ingot", 2), ("factuanti:coal", 1)],
-        [("factuanti:steel_ingot", 1), ("", 0)],
+    // Iron + coal -> steel (F11: coal is a real separate input).
+    specs.push(RecipeSpec::item(
+        vec![
+            ("factuanti:iron_ingot".into(), 2),
+            ("factuanti:coal".into(), 1),
+        ],
+        vec![("factuanti:steel_ingot".into(), 1)],
         120,
         MachineType::Furnace,
-    );
+    ));
 
-    // Ingots -> plates
-    b.add(
-        "factuanti:iron_ingot",
-        1,
-        "factuanti:iron_plate",
-        1,
+    // Ingots -> plates.
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:iron_ingot".into(), 1)],
+        vec![("factuanti:iron_plate".into(), 1)],
         40,
         MachineType::Furnace,
-    );
-    b.add(
-        "factuanti:copper_ingot",
-        1,
-        "factuanti:copper_plate",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:copper_ingot".into(), 1)],
+        vec![("factuanti:copper_plate".into(), 1)],
         40,
         MachineType::Furnace,
-    );
+    ));
 
-    // Tier 1: basic assembly
-    b.add(
-        "factuanti:iron_plate",
-        2,
-        "factuanti:gear",
-        1,
+    // Tier 1: basic assembly.
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:iron_plate".into(), 2)],
+        vec![("factuanti:gear".into(), 1)],
         60,
         MachineType::Assembler,
-    );
-    b.add(
-        "factuanti:copper_plate",
-        1,
-        "factuanti:wire",
-        2,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:copper_plate".into(), 1)],
+        vec![("factuanti:wire".into(), 2)],
         30,
         MachineType::Assembler,
-    );
+    ));
 
-    // Tier 1: electric furnace — smelting 2x faster
-    // (ratio: "1 electric furnace = 1 ingot / 1.5s" vs 3s on the coal furnace)
-    b.add(
-        "factuanti:iron_ore",
-        1,
-        "factuanti:iron_ingot",
-        1,
+    // Tier 1: electric furnace — smelting 2x faster.
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:iron_ore".into(), 1)],
+        vec![("factuanti:iron_ingot".into(), 1)],
         30,
         MachineType::ElectricFurnace,
-    );
-    b.add(
-        "factuanti:copper_ore",
-        1,
-        "factuanti:copper_ingot",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:copper_ore".into(), 1)],
+        vec![("factuanti:copper_ingot".into(), 1)],
         30,
         MachineType::ElectricFurnace,
-    );
-    b.add(
-        "factuanti:silver_ore",
-        1,
-        "factuanti:silver_ingot",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:silver_ore".into(), 1)],
+        vec![("factuanti:silver_ingot".into(), 1)],
         40,
         MachineType::ElectricFurnace,
-    );
-    b.add(
-        "factuanti:gold_ore",
-        1,
-        "factuanti:gold_ingot",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:gold_ore".into(), 1)],
+        vec![("factuanti:gold_ingot".into(), 1)],
         40,
         MachineType::ElectricFurnace,
-    );
-    b.add_multi(
-        [("factuanti:iron_ingot", 2), ("factuanti:coal", 1)],
-        [("factuanti:steel_ingot", 1), ("", 0)],
+    ));
+    specs.push(RecipeSpec::item(
+        vec![
+            ("factuanti:iron_ingot".into(), 2),
+            ("factuanti:coal".into(), 1),
+        ],
+        vec![("factuanti:steel_ingot".into(), 1)],
         60,
         MachineType::ElectricFurnace,
-    );
-    b.add(
-        "factuanti:iron_ingot",
-        1,
-        "factuanti:iron_plate",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:iron_ingot".into(), 1)],
+        vec![("factuanti:iron_plate".into(), 1)],
         20,
         MachineType::ElectricFurnace,
-    );
-    b.add(
-        "factuanti:copper_ingot",
-        1,
-        "factuanti:copper_plate",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:copper_ingot".into(), 1)],
+        vec![("factuanti:copper_plate".into(), 1)],
         20,
         MachineType::ElectricFurnace,
-    );
+    ));
 
-    // Tier 2: limestone -> concrete chain
-    // Limestone -> lime (furnace)
-    b.add(
-        "factuanti:limestone",
-        1,
-        "factuanti:lime",
-        1,
+    // Tier 2: limestone -> concrete chain (11b §2 table).
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:limestone".into(), 1)],
+        vec![("factuanti:lime".into(), 1)],
         40,
         MachineType::Furnace,
+    ));
+    // Lime -> cement (the mixer consumes water through the fluid network —
+    // F21 wave 3; content-valid, never executable waterless in wave 1).
+    specs.push(
+        RecipeSpec::item(
+            vec![("factuanti:lime".into(), 2)],
+            vec![("factuanti:cement".into(), 1)],
+            60,
+            MachineType::Mixer,
+        )
+        .with_fluids(vec![("water".into(), 10)]),
     );
-    // Lime -> cement (the mixer consumes water via fluids — the recipe
-    // below represents the "solid" part only)
-    b.add(
-        "factuanti:lime",
-        2,
-        "factuanti:cement",
-        1,
-        60,
-        MachineType::Mixer,
-    );
-    // Concrete, stone aggregate (F11): cement + stone -> concrete. Water is
-    // consumed through the fluid network (F21); the recipe represents the
-    // solid part only. This REPLACES the old aggregate-less cement->concrete
-    // recipe (the guide forbids leaving it as a bypass). The gangue-aggregate
-    // variant is registered below; the two are alternatives selected by their
-    // actual aggregate input.
-    b.add_multi(
-        [("factuanti:cement", 1), ("factuanti:stone", 2)],
-        [("factuanti:concrete", 2), ("", 0)],
-        80,
-        MachineType::Mixer,
+    // Concrete, stone aggregate: cement + unified stone -> concrete. This
+    // REPLACES the old aggregate-less cement->concrete recipe (the guide
+    // forbids leaving it as a bypass); the gangue variant is registered
+    // below — the two are alternatives selected by their actual aggregate.
+    specs.push(
+        RecipeSpec::item(
+            vec![
+                ("factuanti:cement".into(), 1),
+                ("factuanti:stone".into(), 2),
+            ],
+            vec![("factuanti:concrete".into(), 2)],
+            80,
+            MachineType::Mixer,
+        )
+        .with_fluids(vec![("water".into(), 10)]),
     );
 
-    // Tier 2: silica -> electronics chain
-    // Silica -> glass (furnace)
-    b.add(
-        "factuanti:silica",
-        2,
-        "factuanti:glass",
-        1,
+    // Tier 2: silica -> electronics chain.
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:silica".into(), 2)],
+        vec![("factuanti:glass".into(), 1)],
         60,
         MachineType::Furnace,
-    );
-    // Silica -> silicon (electric furnace, high temperature)
-    b.add(
-        "factuanti:silica",
-        4,
-        "factuanti:silicon",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:silica".into(), 4)],
+        vec![("factuanti:silicon".into(), 1)],
         120,
         MachineType::ElectricFurnace,
-    );
-    // Silicon -> wafer
-    b.add(
-        "factuanti:silicon",
-        1,
-        "factuanti:wafer",
-        2,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:silicon".into(), 1)],
+        vec![("factuanti:wafer".into(), 2)],
         100,
         MachineType::Assembler,
-    );
-    // Wafer + copper plate -> circuit board (F11: copper_plate is a real
-    // separate input).
-    b.add_multi(
-        [("factuanti:wafer", 1), ("factuanti:copper_plate", 2)],
-        [("factuanti:circuit_board", 1), ("", 0)],
+    ));
+    specs.push(RecipeSpec::item(
+        vec![
+            ("factuanti:wafer".into(), 1),
+            ("factuanti:copper_plate".into(), 2),
+        ],
+        vec![("factuanti:circuit_board".into(), 1)],
         80,
         MachineType::Assembler,
-    );
-    // Copper wire -> electric motor
-    b.add(
-        "factuanti:wire",
-        4,
-        "factuanti:electric_motor",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:wire".into(), 4)],
+        vec![("factuanti:electric_motor".into(), 1)],
         120,
         MachineType::Assembler,
-    );
-
-    // Tier 2: solar panel (F11: glass + silver + copper as real separate
-    // inputs — the 3-input recipe via add_multi3, within the 4-slot FFI).
-    b.add_multi3(
-        [
-            ("factuanti:glass", 2),
-            ("factuanti:silver_ingot", 1),
-            ("factuanti:copper_plate", 2),
+    ));
+    specs.push(RecipeSpec::item(
+        vec![
+            ("factuanti:glass".into(), 2),
+            ("factuanti:silver_ingot".into(), 1),
+            ("factuanti:copper_plate".into(), 2),
         ],
-        [("factuanti:solar_panel", 1), ("", 0)],
+        vec![("factuanti:solar_panel".into(), 1)],
         200,
         MachineType::Assembler,
-    );
+    ));
 
-    // Tier 3: gold and advanced electronics
-    b.add(
-        "factuanti:gold_ingot",
-        1,
-        "factuanti:gold_wire",
-        2,
+    // Tier 3: gold and advanced electronics.
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:gold_ingot".into(), 1)],
+        vec![("factuanti:gold_wire".into(), 2)],
         40,
         MachineType::Assembler,
-    );
-    // Wafer + circuit board -> processor (F11: circuit_board is a real
-    // separate input).
-    b.add_multi(
-        [("factuanti:wafer", 2), ("factuanti:circuit_board", 1)],
-        [("factuanti:processor", 1), ("", 0)],
+    ));
+    specs.push(RecipeSpec::item(
+        vec![
+            ("factuanti:wafer".into(), 2),
+            ("factuanti:circuit_board".into(), 1),
+        ],
+        vec![("factuanti:processor".into(), 1)],
         150,
         MachineType::Assembler,
-    );
-    // Processor + gold wire -> advanced circuit (F11: gold_wire is a real
-    // separate input).
-    b.add_multi(
-        [("factuanti:processor", 1), ("factuanti:gold_wire", 2)],
-        [("factuanti:advanced_circuit", 1), ("", 0)],
+    ));
+    specs.push(RecipeSpec::item(
+        vec![
+            ("factuanti:processor".into(), 1),
+            ("factuanti:gold_wire".into(), 2),
+        ],
+        vec![("factuanti:advanced_circuit".into(), 1)],
         180,
         MachineType::Assembler,
-    );
+    ));
 
-    // Tier 3: nuclear
-    // Uranium ore -> U-235 (enricher)
-    b.add(
-        "factuanti:uranium_ore",
-        10,
-        "factuanti:uranium_235",
-        1,
+    // Tier 3: nuclear.
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:uranium_ore".into(), 10)],
+        vec![("factuanti:uranium_235".into(), 1)],
         300,
         MachineType::Enricher,
-    );
-    // U-235 -> fuel rod
-    b.add(
-        "factuanti:uranium_235",
-        1,
-        "factuanti:nuclear_fuel",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:uranium_235".into(), 1)],
+        vec![("factuanti:nuclear_fuel".into(), 1)],
         120,
         MachineType::Assembler,
-    );
+    ));
 
-    // Tier 3: oil and rocket fuel (refinery)
-    b.add(
-        "factuanti:crude_oil_barrel",
-        1,
-        "factuanti:rocket_fuel_barrel",
-        1,
+    // Tier 3: oil and rocket fuel (refinery).
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:crude_oil_barrel".into(), 1)],
+        vec![("factuanti:rocket_fuel_barrel".into(), 1)],
         160,
         MachineType::Refinery,
-    );
+    ));
 
-    // Tier 4: rocket parts (assembly — launch in phase 6c)
-    b.add(
-        "factuanti:steel_ingot",
-        8,
-        "factuanti:rocket_structure",
-        1,
+    // Tier 4: rocket parts.
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:steel_ingot".into(), 8)],
+        vec![("factuanti:rocket_structure".into(), 1)],
         300,
         MachineType::Assembler,
-    );
-    b.add(
-        "factuanti:electric_motor",
-        4,
-        "factuanti:rocket_engine",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:electric_motor".into(), 4)],
+        vec![("factuanti:rocket_engine".into(), 1)],
         400,
         MachineType::Assembler,
-    );
-    b.add(
-        "factuanti:steel_ingot",
-        4,
-        "factuanti:rocket_tank",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:steel_ingot".into(), 4)],
+        vec![("factuanti:rocket_tank".into(), 1)],
         350,
         MachineType::Assembler,
-    );
-    b.add(
-        "factuanti:processor",
-        2,
-        "factuanti:rocket_guidance",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:processor".into(), 2)],
+        vec![("factuanti:rocket_guidance".into(), 1)],
         500,
         MachineType::Assembler,
-    );
-    b.add(
-        "factuanti:iron_plate",
-        6,
-        "factuanti:rocket_fairing",
-        1,
+    ));
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:iron_plate".into(), 6)],
+        vec![("factuanti:rocket_fairing".into(), 1)],
         250,
         MachineType::Assembler,
-    );
+    ));
 
-    // Phase 6b: raw ore purification (purifier_mk1)
-    //
-    // A batch of 4 raw items -> purified concentrate + crushed gangue.
-    // Purity changes the YIELD, not the speed: all four grades last
-    // PURIFIER_TIME_TICKS.
-    //
-    // | grade  | concentrate | gangue |
-    // |--------|------------:|-------:|
-    // | impure |           1 |      3 |
-    // | normal |           2 |      2 |
-    // | rich   |           3 |      1 |
-    // | pure   |           4 |      0 |
+    // Phase 6b: raw ore purification (purifier_mk1) — a batch of 4 raw items
+    // -> purified concentrate + crushed gangue; purity changes the yield, not
+    // the speed.
     const PURIFIER_TIME_TICKS: u32 = 60;
-
-    // (resource key, does the raw item name carry "_ore"?, concentrate) —
-    // the `*_ore`/`coal`/etc. items are the purified concentrate consumed
-    // by the smelting recipes.
     const RESOURCES: [(&str, bool, &str); 8] = [
         ("coal", false, "factuanti:coal"),
         ("iron", true, "factuanti:iron_ore"),
@@ -505,60 +447,81 @@ pub fn load_all_recipes(items: &ItemRegistry) -> Vec<Recipe> {
         ("uranium", true, "factuanti:uranium_ore"),
     ];
     const GRADES: [&str; 4] = ["impure", "normal", "rich", "pure"];
-
     for &(key, has_ore, concentrate) in RESOURCES.iter() {
         for (grade_idx, grade) in GRADES.iter().enumerate() {
             let concentrate_count = (grade_idx + 1) as u16; // 1..4
             let gangue_count = 4 - concentrate_count; // 3..0
-
-            // Raw item name: factuanti:raw_<resource>[_ore]_<grade>
-            let raw_name = if has_ore {
+            let raw_name: String = if has_ore {
                 format!("factuanti:raw_{}_ore_{}", key, grade)
             } else {
                 format!("factuanti:raw_{}_{}", key, grade)
             };
-
-            let gangue_slot = if gangue_count > 0 {
-                ("factuanti:gangue", gangue_count)
-            } else {
-                ("", 0)
-            };
-
-            b.add_multi(
-                [(raw_name.as_str(), 4), ("", 0)],
-                [(concentrate, concentrate_count), gangue_slot],
-                PURIFIER_TIME_TICKS,
-                MachineType::Purifier,
-            );
+            // The names are generated: the spec stores owned strings resolved
+            // below (the table itself is static content).
+            let inputs: Vec<(Cow<'static, str>, u16)> = vec![(raw_name.into(), 4)];
+            let mut outputs: Vec<(Cow<'static, str>, u16)> =
+                vec![(concentrate.to_string().into(), concentrate_count)];
+            if gangue_count > 0 {
+                outputs.push(("factuanti:gangue".into(), gangue_count));
+            }
+            specs.push(RecipeSpec {
+                inputs,
+                outputs,
+                fluids: Vec::new(),
+                time_ticks: PURIFIER_TIME_TICKS,
+                machine: MachineType::Purifier,
+            });
         }
     }
 
-    // Phase 6b: gangue concrete (mixer)
-    //
-    // Crushed gangue replaces stone as the aggregate:
-    // 1 cement + 2 gangue + water -> 2 concrete. Water comes from the fluid
-    // network (the recipe represents the solid part only). The old
-    // cement->concrete recipe (above) is kept as the alternative.
-    b.add_multi(
-        [("factuanti:cement", 1), ("factuanti:gangue", 2)],
-        [("factuanti:concrete", 2), ("", 0)],
-        80,
-        MachineType::Mixer,
+    // Phase 6b: gangue concrete (mixer) — crushed gangue replaces stone as
+    // the aggregate (the alternative to the stone-aggregate variant above).
+    specs.push(
+        RecipeSpec::item(
+            vec![
+                ("factuanti:cement".into(), 1),
+                ("factuanti:gangue".into(), 2),
+            ],
+            vec![("factuanti:concrete".into(), 2)],
+            80,
+            MachineType::Mixer,
+        )
+        .with_fluids(vec![("water".into(), 10)]),
     );
 
     // Forest & tools wave: charcoal — the refined wood fuel (furnace).
-    // Wood burns at 1 heat (a quarter of purified coal: 4x the items per
-    // heat, the same EU per heat); charcoal concentrates it at 2 heat.
-    // APPENDED LAST: every machine recipe index above stays put (the e2e
-    // scenarios select recipes by their CHG index).
-    b.add(
-        "factuanti:wood",
-        1,
-        "factuanti:charcoal",
-        1,
+    specs.push(RecipeSpec::item(
+        vec![("factuanti:wood".into(), 1)],
+        vec![("factuanti:charcoal".into(), 1)],
         30,
         MachineType::Furnace,
-    );
+    ));
 
-    b.recipes
+    specs
+}
+
+/// Build + validate the full recipe table (fail closed).
+pub fn load_all_recipes(items: &ItemRegistry) -> Result<Vec<Recipe>, RecipeLoadError> {
+    let specs = recipe_specs();
+    let mut recipes = Vec::with_capacity(specs.len());
+    for (index, spec) in specs.iter().enumerate() {
+        let id = u16::try_from(index).map_err(|_| RecipeLoadError {
+            message: "recipe table exceeds the u16 id space".to_string(),
+        })?;
+        recipes.push(build_spec(items, id, spec)?);
+    }
+    Ok(recipes)
+}
+
+/// Test hook: build a recipe list from explicit specs (fail-closed cases).
+#[cfg(test)]
+pub fn build_specs_for_test(
+    items: &ItemRegistry,
+    specs: &[RecipeSpec],
+) -> Result<Vec<Recipe>, RecipeLoadError> {
+    let mut recipes = Vec::with_capacity(specs.len());
+    for (index, spec) in specs.iter().enumerate() {
+        recipes.push(build_spec(items, index as u16, spec)?);
+    }
+    Ok(recipes)
 }

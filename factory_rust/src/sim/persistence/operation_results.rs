@@ -69,6 +69,9 @@ pub const OP_STATUS_REFUSED_OUTPUT_FULL: u32 = 2;
 pub const OP_STATUS_REFUSED_NO_FLUID: u32 = 3;
 pub const OP_STATUS_INVALID: u32 = 4;
 pub const OP_STATUS_STALE_GENERATION: u32 = 5;
+// F11: the machine lost power between the hint and the commit — the cycle
+// holds its progress (nothing consumed, nothing produced).
+pub const OP_STATUS_REFUSED_NO_POWER: u32 = 6;
 
 /// F04 step 11 transfer result statuses (roadmap §6.4) — interpreted for
 /// `OP_KIND_TRANSFER` records/results; the numeric space overlaps the

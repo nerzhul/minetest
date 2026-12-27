@@ -4322,6 +4322,10 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         };
         let probe = |class: u32, key: &[u8]| memo.read(class, key);
         let mut recipe_applied: Vec<(BlockPos, crate::sim::CyclePoststate)> = Vec::new();
+        // F11: cycle ops refused NoInput at the ready commit — the record
+        // below resets their progress to 0 and clears the pending hint (the
+        // machine re-evaluates on the next tick; nothing was consumed).
+        let mut recipe_no_input: Vec<BlockPos> = Vec::new();
         // (miner_pos, deposit_pos, poststate), in op order.
         let mut miner_applied: Vec<(BlockPos, BlockPos, MinerExtractPoststate)> = Vec::new();
         let mut op_status: Vec<u32> = vec![0; op_slice.len()];
@@ -4518,6 +4522,10 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                     if let Some(post) = run.poststate {
                         recipe_applied.push((pos, post));
                     }
+                } else if run.status
+                    == crate::sim::persistence::operation_results::OP_STATUS_REFUSED_NO_INPUT
+                {
+                    recipe_no_input.push(pos);
                 }
                 op_status[op_index] = run.status;
             }
@@ -5102,7 +5110,8 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         //    blind second mirror stack, never a fabricated refund — and the
         //    Rust-only endpoint poststates (belt items / logistics buffers)
         //    ride section 2.
-        let mut records = Vec::with_capacity(recipe_applied.len() + miner_applied.len());
+        let mut records =
+            Vec::with_capacity(recipe_applied.len() + recipe_no_input.len() + miner_applied.len());
         for (pos, post) in &recipe_applied {
             let Some(machine) = sim.machines.get(pos) else {
                 out_pod.status = PREP_STATUS_INTERNAL;
@@ -5119,6 +5128,29 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 recipe_id: machine.recipe_id,
                 input: touched_in.unwrap_or_else(|| post.input.map(|s| (s.item_id, s.count))),
                 output: touched_out.unwrap_or_else(|| post.output.map(|s| (s.item_id, s.count))),
+                miner_target_item: machine.miner_target_item,
+                miner_ore_remaining: machine.miner_ore_remaining,
+                miner_ore_purity: machine.miner_ore_purity,
+            });
+        }
+        // F11: NoInput refusals reset the machine (progress 0, NoInput state,
+        // inventories untouched) and clear the pending hint — the refusal
+        // consumes nothing and creates nothing.
+        for pos in &recipe_no_input {
+            let Some(machine) = sim.machines.get(pos) else {
+                out_pod.status = PREP_STATUS_INTERNAL;
+                return PREP_STATUS_OK;
+            };
+            records.push(MachineRecord {
+                x: pos.x,
+                y: pos.y,
+                z: pos.z,
+                machine_type: machine.machine_type as u32,
+                state: crate::sim::MachineState::NoInput as u32,
+                progress: 0,
+                recipe_id: machine.recipe_id,
+                input: machine.input.map(|s| (s.item_id, s.count)),
+                output: machine.output.map(|s| (s.item_id, s.count)),
                 miner_target_item: machine.miner_target_item,
                 miner_ore_remaining: machine.miner_ore_remaining,
                 miner_ore_purity: machine.miner_ore_purity,
@@ -6152,6 +6184,15 @@ mod ffi_persistence_tests {
             );
         }
         assert!(unsafe { factory_set_recipe(handle, pos.x, pos.y, pos.z, 0) });
+        // F11 cycle-commit contract: a cycle op on an unpowered machine is
+        // refused NoPower — the seeded furnace must be powered to run.
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            if let Some(m) = sim.machines.get_mut(&pos) {
+                m.has_power = true;
+            }
+        }
         (0, input_item, output_item)
     }
 

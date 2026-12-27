@@ -8,7 +8,7 @@
 // FactorySim (result box + generation, see sim/mod.rs).
 
 use super::delta::SimDelta;
-use super::recipe::RecipeRegistry;
+use super::recipe::{Recipe, RecipeRegistry};
 use super::BlockPos;
 
 /// Machine type. Determines the tick behaviour.
@@ -132,6 +132,69 @@ pub fn stack_limit(item_id: u16) -> u32 {
 /// Ore mining cycle: 60 ticks (3 seconds at 20 TPS).
 pub const MINER_CYCLE_TICKS: u32 = 60;
 
+/// F11 capacity rule, inputs: every aggregated required item (repeated ids
+/// combined) must be present in the input list in the required total. The
+/// drained batch revalidates the consumption against the ACTUAL native lists
+/// at commit; this is the run heuristic and the dry-run check.
+pub fn inputs_satisfied(input: &[ItemStack; 4], recipe: &crate::sim::Recipe) -> bool {
+    for (item, count) in recipe.aggregated_inputs() {
+        let available: u32 = input
+            .iter()
+            .filter(|s| s.item_id == item)
+            .map(|s| s.count as u32)
+            .sum();
+        if available < count {
+            return false;
+        }
+    }
+    true
+}
+
+/// F11 capacity rule, outputs: simulate placing EVERY aggregated output
+/// together (repeated ids combined) against the real registry ceilings —
+/// count-aware, distinct slots. `Err` means the complete output does not fit:
+/// the caller holds (OutputFull), never truncates nor destroys material.
+pub fn reserve_outputs(
+    current: &[ItemStack; 4],
+    recipe: &crate::sim::Recipe,
+) -> Result<[ItemStack; 4], ()> {
+    let mut post = *current;
+    let mut aggregated: Vec<(u16, u32)> = Vec::new();
+    for out in recipe.outputs.iter().filter(|s| s.is_used()) {
+        match aggregated.iter_mut().find(|(id, _)| *id == out.item) {
+            Some(entry) => entry.1 += out.count as u32,
+            None => aggregated.push((out.item, out.count as u32)),
+        }
+    }
+    for (item, count) in aggregated {
+        let limit = stack_limit(item);
+        if count > limit {
+            return Err(());
+        }
+        let mut placed = false;
+        for stack in post.iter_mut() {
+            if stack.item_id == item && (stack.count as u32) + count <= limit {
+                stack.count += count as u16;
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            if let Some(idx) = post.iter().position(|s| s.is_empty()) {
+                post[idx] = ItemStack {
+                    item_id: item,
+                    count: count as u16,
+                };
+                placed = true;
+            }
+        }
+        if !placed {
+            return Err(());
+        }
+    }
+    Ok(post)
+}
+
 /// Purified coal id (boiler fuel — phase 6). Phase 6b extends the fuel
 /// table to the raw variants (fuel_heat below): raw coal stays acceptable
 /// with a yield proportional to its purity.
@@ -222,9 +285,10 @@ impl Machine {
     pub fn tick(&mut self, recipes: &RecipeRegistry) -> Vec<SimDelta> {
         let mut deltas = Vec::new();
 
-        // No power = no production (phase 4: power grid). Machines with
-        // power_draw == 0 (generators) are exempt.
-        if !self.has_power && self.power_draw > 0 {
+        // The miner keeps its F07 power gate: deposit extraction stops with
+        // the network (the F11 outcome order — NoInput beats NoPower — is a
+        // recipe-cycle rule and lives in tick_process).
+        if self.machine_type == MachineType::Miner && !self.has_power && self.power_draw > 0 {
             self.set_state(MachineState::NoPower, &mut deltas);
             return deltas;
         }
@@ -233,7 +297,10 @@ impl Machine {
             // All recipe machines share the transformation logic (input ->
             // output, recipe timing): furnace, electric furnace (recipes 2x
             // faster), assembler, mixer, refinery, enricher, purifier
-            // (phase 6b).
+            // (phase 6b). The F11 outcome order (missing items > no power >
+            // no fluid > full output) lives in tick_process / ready_evaluate;
+            // the machine STATE folds every missing-input reason into
+            // NoInput — the reason lives in the cycle-decision status.
             MachineType::Furnace
             | MachineType::ElectricFurnace
             | MachineType::Assembler
@@ -263,7 +330,8 @@ impl Machine {
     ///
     /// Count-aware (phase 6b.3): reserves room for the FULL output amount
     /// against the item's real registry ceiling, so a nearly-full stack
-    /// never truncates production.
+    /// never truncates production. An id absent from the registry has no
+    /// limit (0 = reject): the capacity rule never fabricates a ceiling.
     fn find_output_slot(&self, item: u16, needed: u16) -> Option<usize> {
         let limit = stack_limit(item);
         for (i, stack) in self.output.iter().enumerate() {
@@ -285,110 +353,100 @@ impl Machine {
             return;
         }
 
-        // Check a recipe is selected
+        // Recipe selection: none selected keeps the idle-style states (the
+        // power hold still applies); an unknown id fails closed (NoInput,
+        // progress reset — an unresolvable recipe never runs).
         if self.recipe_id == u16::MAX {
-            // Without a recipe: NoInput if there is something to process,
-            // otherwise Idle
             if self.input.iter().any(|s| !s.is_empty()) {
-                self.set_state(MachineState::NoInput, deltas);
+                return self.reset_no_input(deltas);
+            }
+            if !self.has_power && self.power_draw > 0 {
+                self.set_state(MachineState::NoPower, deltas);
             } else {
                 self.set_state(MachineState::Idle, deltas);
             }
             return;
         }
-
-        let recipe = match recipes.get(self.recipe_id) {
-            Some(r) => r,
-            None => {
-                self.set_state(MachineState::NoInput, deltas);
-                return;
-            }
+        let Some(recipe) = recipes.get(self.recipe_id) else {
+            return self.reset_no_input(deltas);
         };
 
-        // Check the inputs (phase 6b: up to 2): each input must find a
-        // DISTINCT slot holding the required amount. This is the run heuristic
-        // only; the batch commit revalidates and owns the actual consumption.
-        let mut used_slots = [false; 4];
-        for inp in recipe.inputs.iter() {
-            if !inp.is_used() {
-                continue;
-            }
-            let mut found = None;
-            for (i, s) in self.input.iter().enumerate() {
-                if used_slots[i] {
-                    continue;
-                }
-                if s.item_id == inp.item && s.count >= inp.count {
-                    found = Some(i);
-                    break;
-                }
-            }
-            match found {
-                Some(i) => {
-                    used_slots[i] = true;
-                }
-                None => {
-                    self.set_state(MachineState::NoInput, deltas);
-                    return;
-                }
-            }
+        // F11 cycle-commit contract, outcome order: NoInput (reset progress
+        // to 0) beats every hold. Inputs are checked aggregated (repeated
+        // item ids combine); the drained batch revalidates against the ACTUAL
+        // native lists at commit.
+        if !inputs_satisfied(&self.input, recipe) {
+            return self.reset_no_input(deltas);
         }
 
-        // Reserve room for ALL outputs BEFORE consuming the input (the
-        // known phase 6b pitfall: a full output must neither destroy
-        // material nor desynchronise the C++ view). Phase 6b.3: simulate
-        // placing every output (count-aware, distinct slots) so a
-        // multi-output recipe (concentrate + gangue) never loses or
-        // truncates an output when slots are scarce.
-        let mut reserved = self.output;
-        for out in recipe.outputs.iter() {
-            if !out.is_used() {
-                continue;
-            }
-            let limit = stack_limit(out.item);
-            let mut placed = false;
-            for stack in reserved.iter_mut() {
-                if stack.item_id == out.item && (stack.count as u32) + (out.count as u32) <= limit {
-                    stack.count += out.count;
-                    placed = true;
-                    break;
-                }
-            }
-            if !placed && (out.count as u32) <= limit {
-                if let Some(slot) = reserved.iter_mut().position(|s| s.is_empty()) {
-                    reserved[slot] = ItemStack {
-                        item_id: out.item,
-                        count: out.count,
-                    };
-                    placed = true;
-                }
-            }
-            if !placed {
-                self.set_state(MachineState::OutputFull, deltas);
+        // NoPower holds the current progress (nothing consumed, no state
+        // fabrication beyond the hold itself).
+        if !self.has_power && self.power_draw > 0 {
+            self.set_state(MachineState::NoPower, deltas);
+            return;
+        }
+
+        // Advance one tick toward the cycle, or re-evaluate an existing hold.
+        // A held machine (progress already at time_ticks) never advances:
+        // holds keep the progress exactly at time_ticks with no silent
+        // clamp-back (mirror desync) and no delta spam.
+        if self.progress < recipe.time_ticks {
+            self.set_state(MachineState::Running, deltas);
+            self.progress += 1;
+            deltas.push(SimDelta::machine_progress(self.pos, self.progress));
+            if self.progress < recipe.time_ticks {
                 return;
             }
         }
+        self.ready_evaluate(recipe, deltas);
+    }
 
-        // The machine can run
-        self.set_state(MachineState::Running, deltas);
+    /// The ready-commit evaluation (the worker never consumes or produces;
+    /// the drained batch owns the authoritative mutation). Outcome order at
+    /// ready: fluid executability, payload bound, output capacity — each hold
+    /// keeps the progress exactly at time_ticks; only a passing evaluation
+    /// hints the cycle.
+    fn ready_evaluate(&mut self, recipe: &Recipe, deltas: &mut Vec<SimDelta>) {
+        self.progress = recipe.time_ticks;
 
-        // Advance progress (real mutation)
-        self.progress += 1;
-        deltas.push(SimDelta::machine_progress(self.pos, self.progress));
-
-        // Cycle finished? F04 hint-only: hold progress at the cycle length and
-        // mark the machine pending; the drained batch revalidates and applies
-        // the consumption/production poststate atomically. The worker never
-        // mutates the inventories itself — that is the batch's authoritative
-        // native+Rust mutation (guide 11a §0.3, F04 step 3).
-        if self.progress >= recipe.time_ticks {
-            self.progress = recipe.time_ticks;
-            self.cycle_pending = true;
-            let inputs = std::array::from_fn(|i| (recipe.inputs[i].item, recipe.inputs[i].count));
-            let outputs =
-                std::array::from_fn(|i| (recipe.outputs[i].item, recipe.outputs[i].count));
-            deltas.push(SimDelta::cycle_complete(self.pos, inputs, outputs));
+        // Wave-1 executability: a fluid recipe is content-valid but NOT
+        // executable (never a waterless fallback). The machine holds at its
+        // cycle length in the same NoInput state — a missing fluid IS a
+        // missing input; the reason lives in the cycle-decision status
+        // (OP_STATUS_REFUSED_NO_FLUID), not in the machine state.
+        if !recipe.executable_wave1() {
+            self.set_state(MachineState::NoInput, deltas);
+            return;
         }
+
+        // The temporary 4x4 adapter payload: an oversized recipe is a typed
+        // rejection, never a truncation (content bug — fail closed).
+        let (Some(inputs), Some(outputs)) = (recipe.payload_inputs(), recipe.payload_outputs())
+        else {
+            return self.reset_no_input(deltas);
+        };
+
+        // Output capacity: reserve room for ALL outputs (aggregated,
+        // count-aware, registry ceilings) before anything is consumed. A
+        // full output holds at time_ticks; it never destroys material nor
+        // truncates production.
+        if reserve_outputs(&self.output, recipe).is_err() {
+            self.set_state(MachineState::OutputFull, deltas);
+            return;
+        }
+
+        self.cycle_pending = true;
+        deltas.push(SimDelta::cycle_complete(self.pos, inputs, outputs));
+    }
+
+    /// The NoInput outcome: reset progress to 0 (the F11 contract) and hold
+    /// the state; nothing is consumed or produced.
+    fn reset_no_input(&mut self, deltas: &mut Vec<SimDelta>) {
+        if self.progress != 0 {
+            self.progress = 0;
+            deltas.push(SimDelta::machine_progress(self.pos, 0));
+        }
+        self.set_state(MachineState::NoInput, deltas);
     }
 
     fn tick_miner(&mut self, _recipes: &RecipeRegistry, deltas: &mut Vec<SimDelta>) {

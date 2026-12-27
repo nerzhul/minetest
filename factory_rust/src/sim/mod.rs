@@ -1595,8 +1595,8 @@ impl FactorySim {
     /// Dry-run one recipe-cycle completion at `pos` (no mutation).
     pub fn dry_run_cycle(&self, pos: BlockPos) -> CycleDryRun {
         use crate::sim::persistence::operation_results::{
-            OP_STATUS_APPLIED, OP_STATUS_INVALID, OP_STATUS_REFUSED_NO_INPUT,
-            OP_STATUS_REFUSED_OUTPUT_FULL,
+            OP_STATUS_APPLIED, OP_STATUS_INVALID, OP_STATUS_REFUSED_NO_FLUID,
+            OP_STATUS_REFUSED_NO_INPUT, OP_STATUS_REFUSED_NO_POWER, OP_STATUS_REFUSED_OUTPUT_FULL,
         };
 
         let Some(machine) = self.machines.get(&pos) else {
@@ -1629,79 +1629,69 @@ impl FactorySim {
             }
         };
 
-        // Inputs: each required input must find a DISTINCT slot holding the
-        // required amount (mirrors tick_process).
-        let mut used_slots = [false; 4];
-        let mut consumed: Vec<(usize, u16)> = Vec::new();
-        for inp in recipe.inputs.iter() {
-            if !inp.is_used() {
-                continue;
-            }
-            let mut found = None;
-            for (i, s) in machine.input.iter().enumerate() {
-                if used_slots[i] {
-                    continue;
-                }
-                if s.item_id == inp.item && s.count >= inp.count {
-                    found = Some(i);
-                    break;
-                }
-            }
-            match found {
-                Some(i) => {
-                    used_slots[i] = true;
-                    consumed.push((i, inp.count));
-                }
-                None => {
-                    return CycleDryRun {
-                        status: OP_STATUS_REFUSED_NO_INPUT,
-                        poststate: None,
-                    }
-                }
-            }
+        // F11 cycle-commit contract, deterministic outcome order: stale /
+        // invalid first, then NoInput (reset progress to 0), NoPower (hold),
+        // NoFluid (hold at time_ticks), OutputFull (hold at time_ticks).
+        // Everything is revalidated against the machine's current state
+        // BEFORE anything is consumed: an expected refusal consumes nothing
+        // and creates nothing.
+        if !machine::inputs_satisfied(&machine.input, recipe) {
+            return CycleDryRun {
+                status: OP_STATUS_REFUSED_NO_INPUT,
+                poststate: None,
+            };
         }
-
-        // Outputs: reserve room for ALL outputs BEFORE consuming the inputs
-        // (the phase 6b pitfall: a full output must neither destroy material
-        // nor truncate). Count-aware, distinct slots, registry stack limits.
-        let mut post_output = machine.output;
-        for out in recipe.outputs.iter() {
-            if !out.is_used() {
-                continue;
-            }
-            let limit = stack_limit(out.item);
-            let mut placed = false;
-            for stack in post_output.iter_mut() {
-                if stack.item_id == out.item && (stack.count as u32) + (out.count as u32) <= limit {
-                    stack.count += out.count;
-                    placed = true;
-                    break;
-                }
-            }
-            if !placed && (out.count as u32) <= limit {
-                if let Some(slot) = post_output.iter().position(|s| s.is_empty()) {
-                    post_output[slot] = ItemStack {
-                        item_id: out.item,
-                        count: out.count,
-                    };
-                    placed = true;
-                }
-            }
-            if !placed {
+        if !machine.has_power && machine.power_draw > 0 {
+            return CycleDryRun {
+                status: OP_STATUS_REFUSED_NO_POWER,
+                poststate: None,
+            };
+        }
+        // Wave-1 executability: a fluid recipe is content-valid but NOT
+        // executable (never a waterless fallback) — hold at time_ticks.
+        if !recipe.executable_wave1() {
+            return CycleDryRun {
+                status: OP_STATUS_REFUSED_NO_FLUID,
+                poststate: None,
+            };
+        }
+        // The temporary 4x4 adapter payload: an oversized recipe is a typed
+        // rejection, never a truncation.
+        if recipe.payload_inputs().is_none() || recipe.payload_outputs().is_none() {
+            return CycleDryRun {
+                status: OP_STATUS_INVALID,
+                poststate: None,
+            };
+        }
+        // Outputs: reserve room for ALL outputs (aggregated, count-aware,
+        // registry ceilings) BEFORE consuming the inputs.
+        let post_output = match machine::reserve_outputs(&machine.output, recipe) {
+            Ok(post) => post,
+            Err(()) => {
                 return CycleDryRun {
                     status: OP_STATUS_REFUSED_OUTPUT_FULL,
                     poststate: None,
                 };
             }
-        }
+        };
 
-        // The cycle completes: apply the consumption to the poststate.
+        // The cycle completes: consume the exact aggregated inputs (slot
+        // order, saturating) and produce every output in the poststate.
         let mut post_input = machine.input;
-        for &(slot, count) in &consumed {
-            let stack = &mut post_input[slot];
-            stack.count = stack.count.saturating_sub(count);
-            if stack.count == 0 {
-                *stack = ItemStack::EMPTY;
+        for (item, count) in recipe.aggregated_inputs() {
+            let mut remaining = count;
+            for stack in post_input.iter_mut() {
+                if remaining == 0 {
+                    break;
+                }
+                if stack.item_id == item {
+                    let take = (stack.count as u32).min(remaining);
+                    stack.count -= take as u16;
+                    remaining -= take;
+                    if stack.count == 0 {
+                        *stack = ItemStack::EMPTY;
+                    }
+                }
             }
         }
 
@@ -2635,5 +2625,7 @@ fn fluid_type_from_u8(v: u8) -> Option<FluidType> {
     }
 }
 
+#[cfg(test)]
+mod recipe_tests;
 #[cfg(test)]
 mod tests;

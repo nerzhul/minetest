@@ -122,21 +122,24 @@ fn solar_recipe_uses_glass_silver_copper() {
         .recipes()
         .all()
         .iter()
-        .find(|r| r.machine_type == MachineType::Assembler && r.outputs[0].item == ITEM_SOLAR_PANEL)
+        .find(|r| {
+            r.machine_type == MachineType::Assembler
+                && r.outputs.iter().any(|o| o.item == ITEM_SOLAR_PANEL)
+        })
         .expect("solar recipe not found");
 
+    // F11 vector shape: three distinct item inputs, no fluid requirement
+    // (wave-1 executable), one output.
+    assert_eq!(solar.inputs.len(), 3);
     assert_eq!(solar.inputs[0].item, ITEM_GLASS);
     assert_eq!(solar.inputs[0].count, 2);
     assert_eq!(solar.inputs[1].item, ITEM_SILVER_INGOT);
     assert_eq!(solar.inputs[1].count, 1);
     assert_eq!(solar.inputs[2].item, ITEM_COPPER_PLATE);
     assert_eq!(solar.inputs[2].count, 2);
-    assert!(
-        !solar.inputs[3].is_used(),
-        "solar uses 3 of the 4 input slots"
-    );
+    assert!(solar.fluid_requirements.is_empty());
+    assert_eq!(solar.outputs.len(), 1);
     assert_eq!(solar.outputs[0].count, 1);
-    assert!(!solar.outputs[1].is_used());
 }
 
 #[test]
@@ -804,10 +807,14 @@ fn furnace_output_full_state() {
         0
     ));
 
-    // Output full (every slot at the ceiling) -> OutputFull.
-    let mut buffer = vec![SimDelta::dummy(); 64];
-    sim.tick_blocking();
-    let deltas = poll(&mut sim, &mut buffer);
+    // Output full (every slot at the ceiling): the F11 contract holds the
+    // machine at the READY commit (progress == time_ticks), never pre-ready.
+    let mut buffer = vec![SimDelta::dummy(); 512];
+    let mut deltas: Vec<SimDelta> = Vec::new();
+    for _ in 0..64 {
+        sim.tick_blocking();
+        deltas.extend(poll(&mut sim, &mut buffer));
+    }
     let has_output_full = deltas.iter().any(|d| {
         d.delta_type == DeltaType::MachineStateChange
             && unsafe { d.payload.state_change }.new_state == MachineState::OutputFull
@@ -870,10 +877,13 @@ fn purifier_count_aware_no_truncation() {
         0
     ));
 
-    // Tick: gangue (3) fits nowhere -> OutputFull.
-    let mut buffer = vec![SimDelta::dummy(); 64];
-    sim.tick_blocking();
-    let deltas = poll(&mut sim, &mut buffer);
+    // Tick to the ready commit: gangue (3) fits nowhere -> OutputFull hold.
+    let mut buffer = vec![SimDelta::dummy(); 512];
+    let mut deltas: Vec<SimDelta> = Vec::new();
+    for _ in 0..64 {
+        sim.tick_blocking();
+        deltas.extend(poll(&mut sim, &mut buffer));
+    }
     let has_output_full = deltas.iter().any(|d| {
         d.delta_type == DeltaType::MachineStateChange
             && unsafe { d.payload.state_change }.new_state == MachineState::OutputFull
@@ -1735,6 +1745,7 @@ fn power_satisfaction_and_shedding() {
 #[test]
 fn machine_without_power_goes_nopower() {
     let mut sim = sim_with_threads();
+    sim.unlock_all_progression();
     // Furnace SANS réseau électrique → NoPower, aucune production
     sim.add_machine(bp(0, 0, 0), MachineType::Furnace);
     sim.set_machine_recipe(bp(0, 0, 0), 0);
@@ -3292,9 +3303,13 @@ fn purifier_output_full_preserves_input() {
         0,
     );
 
-    let mut buffer = vec![SimDelta::dummy(); 64];
-    sim.tick_blocking();
-    let deltas = poll(&mut sim, &mut buffer);
+    // F11 contract: the hold lands at the ready commit (progress == 60).
+    let mut buffer = vec![SimDelta::dummy(); 512];
+    let mut deltas: Vec<SimDelta> = Vec::new();
+    for _ in 0..64 {
+        sim.tick_blocking();
+        deltas.extend(poll(&mut sim, &mut buffer));
+    }
 
     assert!(
         deltas.iter().any(|d| {
@@ -3352,26 +3367,45 @@ fn mixer_concrete_with_gangue() {
         1,
     );
 
-    let mut buffer = vec![SimDelta::dummy(); 256];
+    // F11 wave 1: the gangue-aggregate concrete recipe carries the Water 10
+    // fluid requirement — content-valid but NOT executable (never a waterless
+    // fallback): the machine holds at its cycle length (NoInput state, the
+    // reason lives in the cycle-decision status) and nothing is consumed.
+    // Execution arrives with F21 (wave 3).
+    let mut buffer = vec![SimDelta::dummy(); 512];
     let mut cycles = 0;
+    let mut no_fluid = false;
     for _ in 0..80 {
         sim.tick_blocking();
         let deltas = poll(&mut sim, &mut buffer);
         for d in &deltas {
             if d.delta_type == DeltaType::CycleComplete {
                 cycles += 1;
-                let payload = unsafe { d.payload.cycle };
-                assert_eq!(payload.input_item_0, ITEM_CEMENT);
-                assert_eq!(payload.input_count_0, 1);
-                assert_eq!(payload.input_item_1, ITEM_GANGUE);
-                assert_eq!(payload.input_count_1, 2);
-                assert_eq!(payload.output_item_0, ITEM_CONCRETE);
-                assert_eq!(payload.output_count_0, 2);
-                assert_eq!(payload.output_item_1, 0);
+            }
+            if d.delta_type == DeltaType::MachineStateChange
+                && unsafe { d.payload.state_change }.new_state == MachineState::NoInput
+            {
+                no_fluid = true;
             }
         }
     }
-    assert_eq!(cycles, 1, "un cycle béton après 80 ticks");
+    assert_eq!(cycles, 0, "no waterless concrete cycle in wave 1");
+    assert!(no_fluid, "input hold expected for the water recipe");
+    let machine = sim.get_machine(p).unwrap();
+    let cement: u16 = machine
+        .input
+        .iter()
+        .filter(|s| s.item_id == ITEM_CEMENT)
+        .map(|s| s.count)
+        .sum();
+    let gangue: u16 = machine
+        .input
+        .iter()
+        .filter(|s| s.item_id == ITEM_GANGUE)
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(cement, 1, "input preserved (nothing consumed)");
+    assert_eq!(gangue, 2, "input preserved (nothing consumed)");
 }
 
 #[test]
@@ -3404,25 +3438,43 @@ fn mixer_concrete_with_stone() {
         1,
     );
 
-    let mut buffer = vec![SimDelta::dummy(); 256];
+    // F11 wave 1: the stone-aggregate concrete recipe carries the Water 10
+    // fluid requirement — content-valid but NOT executable (never a waterless
+    // fallback): hold at the cycle length (NoInput state), nothing consumed.
+    let mut buffer = vec![SimDelta::dummy(); 512];
     let mut cycles = 0;
+    let mut no_fluid = false;
     for _ in 0..80 {
         sim.tick_blocking();
         let deltas = poll(&mut sim, &mut buffer);
         for d in &deltas {
             if d.delta_type == DeltaType::CycleComplete {
                 cycles += 1;
-                let payload = unsafe { d.payload.cycle };
-                assert_eq!(payload.input_item_0, ITEM_CEMENT);
-                assert_eq!(payload.input_count_0, 1);
-                assert_eq!(payload.input_item_1, ITEM_STONE);
-                assert_eq!(payload.input_count_1, 2);
-                assert_eq!(payload.output_item_0, ITEM_CONCRETE);
-                assert_eq!(payload.output_count_0, 2);
+            }
+            if d.delta_type == DeltaType::MachineStateChange
+                && unsafe { d.payload.state_change }.new_state == MachineState::NoInput
+            {
+                no_fluid = true;
             }
         }
     }
-    assert_eq!(cycles, 1, "one concrete cycle after 80 ticks");
+    assert_eq!(cycles, 0, "no waterless concrete cycle in wave 1");
+    assert!(no_fluid, "input hold expected for the water recipe");
+    let machine = sim.get_machine(p).unwrap();
+    let cement: u16 = machine
+        .input
+        .iter()
+        .filter(|s| s.item_id == ITEM_CEMENT)
+        .map(|s| s.count)
+        .sum();
+    let stone: u16 = machine
+        .input
+        .iter()
+        .filter(|s| s.item_id == ITEM_STONE)
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(cement, 1, "input preserved (nothing consumed)");
+    assert_eq!(stone, 2, "input preserved (nothing consumed)");
 }
 
 #[test]
