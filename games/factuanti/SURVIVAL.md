@@ -8,7 +8,8 @@ the shipped source (file:line citations in §6); where the build cannot complete
 guide says so explicitly (§5). The deeper Tier-3 acceptance (steam EU) is marked against what
 is playable now (§7).
 
-Scope: spawn → forest + hand-gather (wood, stone) → the wooden pickaxe → Tier-1 crafts → the
+Scope: spawn → forest hand-gather (wood) → the wooden pickaxe → stone + ore mining →
+Tier-1 crafts → the
 smelt loop (generator → furnace, purifier for iron) → the first automation (miner + belt →
 chest). The game loads **no Lua mods** — all content is native Rust (`games/factuanti/game.conf`);
 the stock client stays unmodified.
@@ -63,17 +64,22 @@ tree aliases (`src/factuanti/node_registration.cpp`, treegen contract in
 `src/mapgen/treegen.cpp:54`) + the liquid registration (pods in
 `factory_rust/src/nodes.rs`, applied in `src/factuanti/node_registration.cpp`).
 
-### M2 — Hand-gather: wood, stone; the pickaxe opens the ore
+### M2 — Hand-gather: wood by hand; the pickaxe opens stone and ore
 
 - **Wood**: chop `factuanti:tree_trunk` by hand (0.5 s — wood is hand-diggable, it is
   the bootstrap resource). Each trunk drop is `factuanti:wood` + a 15% sapling chance;
   `factuanti:tree_leaves` drop a 10% sapling. Saplings replant the forest by hand.
-- **Stone**: digging terrain stone drops `factuanti:stone` (1 per node). Descend a shaft
-  (dig the node under your feet, fall, repeat) — the dirt layer is 1–4 nodes, then stone.
-  Stone/dirt/grass stay hand-mineable: they are the bootstrap terrain.
+- **Stone**: digging terrain stone drops `factuanti:stone` (1 per node) — but the stone
+  family is **pickaxe-gated**: `factuanti:stone` and `factuanti:cobble` carry
+  `dig_immediate = 0` like the deposits, so the bare hand is refused and the wooden
+  pickaxe opens them. Descend a shaft **with the pickaxe wielded** (dig the node under
+  your feet, fall, repeat) — the dirt layer is 1–4 nodes (hand-diggable), then stone.
+  Dirt/grass/sand stay hand-mineable: they are the bootstrap terrain.
 - **The ore gate**: EVERY deposit (`factuanti:ore_*`) carries `dig_immediate = 0`
   (`factory_rust/src/nodes.rs`) — the bare hand is refused ("not diggable with tool",
-  `src/tool.cpp` `getDigParams` + the engine dig checks). A **pickaxe** (wood → stone →
+  `src/tool.cpp` `getDigParams` + the engine dig checks). The same gate covers the
+  stone family: the pickaxe is the first real tool for every solid block under the dirt
+  layer. A **pickaxe** (wood → stone →
   iron, `factory_rust/src/content/items.rs` `tool_spec`) opens the gate; the wooden
   pickaxe (3 wood, shapeless) is the first real tool and the key to the first coal.
 - **Coal / iron ore**: with the pickaxe wielded, digging an ore node runs the F07
@@ -298,8 +304,8 @@ steam chain (boiler → steam turbine) is deeper progression (WP7+) that this sl
 touch. The early-game slice it builds on **is** playable now:
 
 - [x] **Stage 0 — Environment**: `make factuanti-testworld` + stock client connect (§1).
-- [x] **Stage 1 — Manual gathering**: wood by hand + stone; coal/iron with the wooden
-      pickaxe on v6 (M2), ore gate proven (bare hand refused) — Tier-2 proven
+- [x] **Stage 1 — Manual gathering**: wood by hand; stone + coal/iron with the wooden
+      pickaxe on v6 (M2), stone/ore gate proven (bare hand refused) — Tier-2 proven
       (`survival_bootstrap`).
 - [x] **Stage 2 — Tier-1 crafts**: furnace/generator/purifier/chest from 27 stone (M3) —
       Tier-2 proven.

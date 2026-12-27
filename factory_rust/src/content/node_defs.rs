@@ -832,23 +832,32 @@ mod tests {
     }
 
     /// Forest & tools wave: the engine pods carry the ore gate (every
-    /// deposit dig_immediate = 0 — a pickaxe is required), the liquids are
+    /// deposit dig_immediate = 0 — a pickaxe is required), the stone gate
+    /// (stone and cobble dig_immediate = 0 — the same pickaxe requirement,
+    /// user design call: the bare hand never touches stone), the liquids are
     /// not diggable at all (base-Luanti semantics) and the tree content
     /// (trunk drops wood + a sapling chance, leaves drop a sapling chance,
-    /// the sapling drops itself). Terrain keeps the hand-diggable default
-    /// (dig_immediate = 2).
+    /// the sapling drops itself). Terrain, trees and machines keep the
+    /// hand-diggable default (dig_immediate = 2).
     #[test]
     fn ore_gate_and_tree_pods() {
         let mut ore_count = 0;
+        let mut stone_gated = 0;
         for pod in crate::nodes::get_node_definitions() {
             let name = unsafe { std::ffi::CStr::from_ptr(pod.name) }
                 .to_string_lossy()
                 .into_owned();
-            if name.starts_with("factuanti:ore_") {
-                ore_count += 1;
+            let gated_stone = name == "factuanti:stone" || name == "factuanti:cobble";
+            if gated_stone {
+                stone_gated += 1;
+            }
+            if name.starts_with("factuanti:ore_") || gated_stone {
+                if name.starts_with("factuanti:ore_") {
+                    ore_count += 1;
+                }
                 assert_eq!(
                     pod.dig_immediate, 0,
-                    "{name}: the ore gate requires a pickaxe"
+                    "{name}: the pickaxe gate (deposits + stone family)"
                 );
             } else if name == "factuanti:water_source"
                 || name == "factuanti:water_flowing"
@@ -863,11 +872,12 @@ mod tests {
                 assert!(pod.diggable, "{name}: diggable by default");
                 assert_eq!(
                     pod.dig_immediate, 2,
-                    "{name}: terrain and machines stay hand-diggable"
+                    "{name}: terrain, trees and machines stay hand-diggable"
                 );
             }
         }
         assert_eq!(ore_count, 8, "all eight deposits are gated");
+        assert_eq!(stone_gated, 2, "stone and cobble are gated");
 
         let find = |name: &str| {
             crate::nodes::get_node_definitions()

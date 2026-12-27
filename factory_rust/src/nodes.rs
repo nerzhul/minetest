@@ -313,6 +313,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             description: store_string("Stone"),
             drawtype: NodeDrawType::Normal,
             tiles: [tile("factuanti_stone.png"); 6],
+            dig_immediate: 0,
             is_ground_content: true,
             walkable: true,
             light_propagates: false,
@@ -338,6 +339,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             description: store_string("Cobble"),
             drawtype: NodeDrawType::Normal,
             tiles: [tile("factuanti_cobble.png"); 6],
+            // Mirrors the stone gate: the stone family is pickaxe-only.
+            dig_immediate: 0,
             is_ground_content: true,
             walkable: true,
             light_propagates: false,
