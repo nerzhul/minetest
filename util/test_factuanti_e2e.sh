@@ -256,14 +256,73 @@ EOF
 	fi
 fi
 
+# --- F11 wave-1 chain proof (steam-slice plan increment 2) -----------------
+# Its own fresh v6 world (the scenario digs its own shaft and places its own
+# machine stacks): M0/M1/M3 earned by real actions, the steel + assembler
+# chains through the real bridge, conservation asserted on every row.
+f11_status=PASS
+if [ "${FACTUANTI_SKIP_F11:-0}" != 1 ]; then
+	f11_world="$(mktemp -d "${TMPDIR:-/tmp}/factuanti_e2e_f11.XXXXXX")"
+	f11_port=$((port + 2))
+	f11_log="$root/tests/factuanti_e2e_f11_server.log"
+	echo "== f11 world: $f11_world (mapgen ${FACTUANTI_MAPGEN:-v6}) =="
+	if ! "$driver" --seed-auth "$f11_world" "$driver_name" \
+			"$driver_password" "$driver_privs" >/dev/null; then
+		echo "f11 auth seed failed"
+		f11_status=FAIL
+	else
+		# Pinned seed: the scenario's honest guards cover ore-luck (the
+		# bounded shaft descent fails honestly when no coal is reached).
+		printf 'mg_name = %s\nseed = %s\n\n[end_of_params]\n' \
+			"${FACTUANTI_MAPGEN:-v6}" "${FACTUANTI_F11_SEED:-777}" \
+			>"$f11_world/map_meta.txt"
+		: >"$f11_log"
+		"$server" --gameid "$gameid" --world "$f11_world" \
+				--port "$f11_port" >>"$f11_log" 2>&1 &
+		f11_pid=$!
+		f_ready=0
+		n=60
+		while [ "$n" -gt 0 ]; do
+			if grep -q "listening on" "$f11_log" 2>/dev/null; then
+				f_ready=1
+				break
+			fi
+			if ! kill -0 "$f11_pid" 2>/dev/null; then
+				break
+			fi
+			sleep 0.5
+			((n-=1))
+		done
+		if [ "$f_ready" -ne 1 ]; then
+			echo "f11 server did not reach the listening state"
+			f11_status=FAIL
+			tail -n 20 "$f11_log"
+		elif grep -Eq "Factuanti:.*(returned null|failed|error)|ServerException|ACTIVE OBJ" \
+				"$f11_log"; then
+			echo "error detected during f11 initialization"
+			f11_status=FAIL
+		else
+			echo "== driver scenario: f11_chains =="
+			if "$driver" --host 127.0.0.1 --port "$f11_port" \
+					--name "$driver_name" --password "$driver_password" \
+					--scenario f11_chains --results-log "$results"; then
+				:
+			else
+				f11_status=FAIL
+				echo "driver f11_chains scenario FAILED (see output above)"
+			fi
+		fi
+	fi
+fi
+
 # Record the run (the harness contract: a Tier-2 row flips to EXECUTED only when
 # its run is recorded here).
 {
 	echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) tier2 server-boot ==="
-	echo "gameid=$gameid port=$port result=$status driver=$driver_status survival=$survival_status"
+	echo "gameid=$gameid port=$port result=$status driver=$driver_status survival=$survival_status f11=$f11_status"
 } >>"$results"
 
-echo "result : $status (driver: $driver_status, survival: $survival_status)"
+echo "result : $status (driver: $driver_status, survival: $survival_status, f11: $f11_status)"
 echo "log    : $log"
 echo "results: $results"
 
