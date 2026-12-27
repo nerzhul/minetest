@@ -64,7 +64,7 @@ bool validateSessionSubmit(FactoryBridge *bridge, uint16_t peer_id,
 /// Génère le formspec du node en `pos` (string vide = pas de formspec).
 /// Lit le nom du node depuis la map, interroge la FFI Rust.
 std::string getFormspecForNode(FactoryBridge *bridge,
-		ServerEnvironment *env, v3s16 pos);
+		ServerEnvironment *env, v3s16 pos, const std::string &player);
 
 /// Synchronise les inventaires d'une machine depuis la node metadata
 /// (listes "input"/"output") vers le core Rust. Retourne false si le node
@@ -80,7 +80,7 @@ bool syncMachineInventories(FactoryBridge *bridge,
 /// directly (the legacy submit FFI is gone from this path). Returns the
 /// serialized fields (empty when the submit cannot be serialized).
 std::string handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
-		v3s16 pos, const StringMap &fields);
+		v3s16 pos, const StringMap &fields, const std::string &player);
 
 /// Suivi des formspecs ouverts (pour le rafraîchissement).
 /// F02 step 1: stamp the fixed v1 formspec version tag. An existing leading

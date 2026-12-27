@@ -1,5 +1,7 @@
 #include "formspec_bridge.h"
 
+#include "remoteplayer.h"
+
 #include "gamedef.h"
 #include "inventory.h"
 #include "log.h"
@@ -135,7 +137,7 @@ bool validateSessionSubmit(FactoryBridge *bridge, uint16_t peer_id,
 }
 
 std::string getFormspecForNode(FactoryBridge *bridge,
-		ServerEnvironment *env, v3s16 pos)
+		ServerEnvironment *env, v3s16 pos, const std::string &player)
 {
 	if (!bridge || !env || !bridge->isInitialized())
 		return "";
@@ -151,7 +153,9 @@ std::string getFormspecForNode(FactoryBridge *bridge,
 	if (features.name.empty())
 		return "";
 
-	return bridge->getNodeFormspec(pos, features.name);
+	// Access-aware (guidance plan §6-ter): the acting player gates what the
+	// machine formspec shows (Private hides, Read is labels-only).
+	return bridge->getNodeFormspecFor(pos, features.name, player);
 }
 
 static void packInventoryList(InventoryList *list,
@@ -200,7 +204,7 @@ bool syncMachineInventories(FactoryBridge *bridge,
 }
 
 std::string handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
-		v3s16 pos, const StringMap &fields)
+		v3s16 pos, const StringMap &fields, const std::string &player)
 {
 	if (!bridge || !env)
 		return std::string();
@@ -216,6 +220,13 @@ std::string handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
 	// (clé inconnue / valeur malformée / recette incompatible) ne mute rien.
 	std::string serialized;
 	serialized.reserve(256);
+	// Guidance plan §6-ter: the reserved actor line lets the Rust submit
+	// parser enforce the machine access level for this player.
+	if (!player.empty()) {
+		serialized += "player=";
+		serialized += player;
+		serialized += '\n';
+	}
 	for (const auto &pair : fields) {
 		serialized += pair.first;
 		serialized += '=';
@@ -285,7 +296,10 @@ void refreshOpenFormspecs(FactoryBridge *bridge, ServerEnvironment *env,
 		// Sync metadata → Rust (le joueur a pu déplacer des items depuis
 		// la dernière soumission), puis régénération du formspec.
 		syncMachineInventories(bridge, env, e.pos);
-		std::string formspec = getFormspecForNode(bridge, env, e.pos);
+		RemotePlayer *rp = env->getPlayer(e.peer_id);
+		const std::string player = rp ? rp->getName() : std::string();
+		std::string formspec =
+				getFormspecForNode(bridge, env, e.pos, player);
 		// F02 step 1: every emitted Factuanti form carries the fixed v1
 		// tag (stamped here and at the interact send site).
 		formspec = stampFormspecVersion(formspec);

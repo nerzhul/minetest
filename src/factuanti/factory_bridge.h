@@ -325,6 +325,59 @@ bool factory_sync_machine_inventories_locked(FactoryHandle *handle, int16_t x,
 		int16_t y, int16_t z, const SimItemStackPod *input, uint32_t n_in,
 		const SimItemStackPod *output, uint32_t n_out);
 
+// --- Guidance plan §6-ter : machine ownership + quest credits --------------
+// Push a gameplay event (kind: 0 dig, 1 place, 2 craft, 3 inventory, 4 hand);
+// returns the number of feats newly completed (drained via the pod FFI).
+uint32_t factory_quest_event(FactoryHandle *handle, const char *player,
+		uint8_t kind, uint16_t id, const char *name, uint32_t count);
+bool factory_machine_set_owner(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, const char *player);
+bool factory_machine_set_access(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint8_t access);
+// Leaked C string (process lifetime, rare call): copy before the next call.
+const char *factory_machine_owner(FactoryHandle *handle, int16_t x,
+		int16_t y, int16_t z);
+// Access-aware formspec for an acting player (null = hidden by `Private`).
+const char *factory_get_node_formspec_for(FactoryHandle *handle, int16_t x,
+		int16_t y, int16_t z, const char *node_name, const char *player);
+// Credits production since the last call (owner attribution); returns the
+// number of feat completions queued for factory_quest_drain_completions.
+uint32_t factory_credit_production(FactoryHandle *handle);
+struct QuestCompletionPod {
+	uint32_t count;
+	const char *const *players;
+	const uint16_t *ids;
+	const char *const *titles;
+};
+// Leaked pod (process lifetime, rare call): copy before the next call.
+const QuestCompletionPod *factory_quest_drain_completions(
+		FactoryHandle *handle);
+
+// --- Guidance plan G1 : guidance state + guide form ------------------------
+struct GuidanceStatePod {
+	uint8_t phase;
+	uint32_t obj_done;
+	uint32_t obj_total;
+};
+GuidanceStatePod factory_guidance_join(FactoryHandle *handle,
+		const char *player);
+GuidanceStatePod factory_guidance_state(FactoryHandle *handle,
+		const char *player);
+struct ObjectiveListPod {
+	uint32_t count;
+	const char *const *texts;
+	const uint8_t *done;
+};
+const ObjectiveListPod *factory_guidance_objective_list(FactoryHandle *handle,
+		const char *player);
+struct QuestListPod {
+	uint32_t count;
+	const uint16_t *ids;
+	const char *const *titles;
+};
+const QuestListPod *factory_quest_completed_list(FactoryHandle *handle,
+		const char *player);
+
 // --- Phase 5c : generic command transport (F02) ---
 // Callback delivering a command response; each string is null when absent.
 // The callback copies the strings before returning (they are owned by the
@@ -641,11 +694,45 @@ public:
 	/// pollAndApplyDeltas, vidés par le Server qui les diffuse en chat).
 	std::vector<std::string> drainMilestoneMessages();
 
+	// === Guidance plan §6-ter : ownership + quest credits =================
+
+	/// One queued quest completion (player + feat id + title).
+	struct QuestCompletion {
+		std::string player;
+		uint16_t quest_id;
+		std::string title;
+	};
+	/// The placing player becomes the machine owner (retried until the Rust
+	/// machine record exists).
+	void notifyMachinePlacedBy(v3s16 pos, const std::string &player);
+	/// A node dig (F07 chokepoint): feeds the quest counters.
+	void notifyDig(const std::string &player, const std::string &node_name);
+	/// A durable batch commit: credit production to machine owners.
+	void notifyProductionCommit();
+	/// Drain the queued quest completions (Server chat delivery).
+	std::vector<QuestCompletion> drainQuestCompletions();
+	/// Register a joined player in the Rust quest book / guidance.
+	void notifyPlayerJoin(const std::string &player);
+	/// The guidance view of a player (phase + objective progress).
+	struct GuidanceView {
+		uint8_t phase;
+		uint32_t obj_done;
+		uint32_t obj_total;
+	};
+	GuidanceView getGuidance(const std::string &player) const;
+	/// The join/refresh guide formspec of a player (native labels + buttons).
+	std::string buildGuideFormspec(const std::string &player) const;
+
 	// === Phase 5 : formspecs UI ============================================
 
 	/// Génère le formspec du node (FFI factory_get_node_formspec).
 	/// string vide = pas de formspec pour ce node.
 	std::string getNodeFormspec(v3s16 pos, const std::string &node_name) const;
+
+	/// Access-aware variant for an acting player (§6-ter): empty string when
+	/// `Private` hides it from this player.
+	std::string getNodeFormspecFor(v3s16 pos, const std::string &node_name,
+			const std::string &player) const;
 
 	/// Soumet des champs de formspec (lignes "key=value\n").
 	bool submitFormspecFields(v3s16 pos, const std::string &fields) const;
@@ -756,6 +843,11 @@ private:
 	/// Messages de jalons en attente (phase 6) — diffusés en chat par le
 	/// Server après pollAndApplyDeltas.
 	std::vector<std::string> m_pending_milestone_messages;
+
+	/// Pending machine-owner assignments (pos + player), retried each poll
+	/// until the Rust machine record exists.
+	std::vector<std::pair<v3s16, std::string>> m_pending_machine_owners;
+	void drainPendingMachineOwners();
 
 	/// F04 drained-batch live path: recipe-machine cycle positions collected
 	/// during pollAndApplyDeltas, drained by the Server into runDrainedBatch.

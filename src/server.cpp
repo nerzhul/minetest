@@ -6,6 +6,7 @@
 
 #ifdef BUILD_FACTUANTI_RUST
 #include "factuanti/craft_registration.h"
+#include "factuanti/factory_bridge.h"
 #include "factuanti/formspec_bridge.h"
 #include "factuanti/machine_inventory.h"
 #include "factuanti/node_registration.h"
@@ -980,6 +981,31 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 					ChatMessage(CHATMESSAGE_TYPE_ANNOUNCE,
 							utf8_to_wide("[Factuanti] " + msg)));
 		}
+		// Guidance plan G1: finish the join (HUDs + guide form) once the
+		// peer is registered.
+		for (auto it = m_pending_guidance_joins.begin();
+				it != m_pending_guidance_joins.end();) {
+			RemotePlayer *p = m_env->getPlayer(*it);
+			if (p) {
+				addGuidanceHuds(p);
+				sendGuideFormspec(p);
+				it = m_pending_guidance_joins.erase(it);
+			} else {
+				++it;
+			}
+		}
+		// Guidance plan G1/Q2: quest completions -> per-player chat; credit
+		// the production of the last commits; poll the guidance views.
+		for (const auto &qc : m_factory_bridge->drainQuestCompletions()) {
+			RemotePlayer *p = m_env->getPlayer(qc.player);
+			if (p)
+				SendChatMessage(p->getPeerId(),
+						ChatMessage(CHATMESSAGE_TYPE_ANNOUNCE,
+								utf8_to_wide(
+										"[Factuanti] Feat: " + qc.title)));
+		}
+		m_factory_bridge->notifyProductionCommit();
+		pollGuidanceHuds();
 	}
 
 	// F08 §5 step 7: maybe run the 60 s / 8 MiB checkpoint (the Rust
@@ -1534,6 +1560,16 @@ PlayerSAO *Server::StageTwoClientInit(session_t peer_id)
 
 	/* Clean up old HUD elements from previous sessions */
 	player->hud.clear();
+
+		// Guidance plan G1: register the player in the Rust quest book,
+		// create the guidance HUDs and show the join guide form.
+		if (m_factory_bridge) {
+			m_factory_bridge->notifyPlayerJoin(player->getName());
+			// The HUDs/guide form wait for the first step tick: the peer is
+			// not registered yet here and Send() would fail closed.
+			if (m_pending_guidance_joins.size() < 16)
+				m_pending_guidance_joins.push_back(player->getName());
+		}
 
 	/* Add object to environment */
 	PlayerSAO *playersao = sao.get();
@@ -4063,6 +4099,119 @@ bool Server::showFormspec(const char *playername, const std::string &formspec,
 
 	SendShowFormspecMessage(player->getPeerId(), formspec, formname);
 	return true;
+}
+
+void Server::addGuidanceHuds(RemotePlayer *player)
+{
+	if (!m_factory_bridge || !player)
+		return;
+	const std::string &name = player->getName();
+	// Held-item HUD (bottom-left, above the hotbar): an IMAGE whose texture
+	// is the held item's texture; refreshed on hand swap.
+	{
+		auto held = std::make_unique<HudElement>();
+		held->type = HUD_ELEM_IMAGE;
+		held->pos = v2f(0.02f, 0.80f);
+		held->scale = v2f(2.0f, 2.0f);
+		held->text = "";
+		m_guidance_held_hud[name] = hudAdd(player, std::move(held));
+	}
+	// Phase HUD (top-right): text, refreshed by pollGuidanceHuds.
+	{
+		auto phase = std::make_unique<HudElement>();
+		phase->type = HUD_ELEM_TEXT;
+		phase->pos = v2f(0.99f, 0.03f);
+		phase->align = v2f(1.0f, 0.0f);
+		phase->scale = v2f(0.8f, 0.8f);
+		phase->text = "Factuanti";
+		m_guidance_phase_hud[name] = hudAdd(player, std::move(phase));
+	}
+	updateHeldHud(player);
+}
+
+void Server::sendGuideFormspec(RemotePlayer *player)
+{
+	if (!m_factory_bridge || !player)
+		return;
+	std::string fs = m_factory_bridge->buildGuideFormspec(
+			player->getName());
+	if (fs.empty())
+		return;
+	fs = factuanti::stampFormspecVersion(fs);
+	SendShowFormspecMessage(player->getPeerId(), fs, "factuanti:guide");
+}
+
+void Server::removeGuidanceHud(session_t peer_id, const std::string &name)
+{
+	auto held = m_guidance_held_hud.find(name);
+	if (held != m_guidance_held_hud.end()) {
+		SendHUDRemove(peer_id, held->second);
+		m_guidance_held_hud.erase(held);
+	}
+	auto phase = m_guidance_phase_hud.find(name);
+	if (phase != m_guidance_phase_hud.end()) {
+		SendHUDRemove(peer_id, phase->second);
+		m_guidance_phase_hud.erase(phase);
+	}
+	m_guidance_cache.erase(name);
+}
+
+void Server::updateHeldHud(RemotePlayer *player)
+{
+	if (!m_factory_bridge || !player)
+		return;
+	const std::string &name = player->getName();
+	auto it = m_guidance_held_hud.find(name);
+	if (it == m_guidance_held_hud.end())
+		return;
+	std::string texture;
+	PlayerSAO *playersao = player->getPlayerSAO();
+	if (playersao) {
+		ItemStack wielded, hand;
+		playersao->getWieldedItem(&wielded, &hand);
+		if (!wielded.empty() &&
+				wielded.name.compare(0, 10, "factuanti:") == 0) {
+			texture = "factuanti_item_" + wielded.name.substr(10) +
+					".png";
+		}
+	}
+	SendHUDChange(player->getPeerId(), it->second, HUD_STAT_TEXT,
+			&texture);
+}
+
+void Server::pollGuidanceHuds()
+{
+	if (!m_factory_bridge)
+		return;
+	const std::vector<RemotePlayer *> players = m_env->getPlayers();
+	for (RemotePlayer *player : players) {
+		if (!player)
+			continue;
+		const std::string &name = player->getName();
+		const factuanti::FactoryBridge::GuidanceView view =
+				m_factory_bridge->getGuidance(name);
+		auto &cache = m_guidance_cache[name];
+		const bool changed = cache.phase != view.phase ||
+				cache.obj_done != view.obj_done ||
+				cache.obj_total != view.obj_total;
+		if (!changed)
+			continue;
+		cache.phase = view.phase;
+		cache.obj_done = view.obj_done;
+		cache.obj_total = view.obj_total;
+		auto it = m_guidance_phase_hud.find(name);
+		if (it != m_guidance_phase_hud.end()) {
+			std::string text = "Phase " + std::to_string(view.phase) +
+					" - " + std::to_string(view.obj_done) + "/" +
+					std::to_string(view.obj_total);
+			SendHUDChange(player->getPeerId(), it->second,
+					HUD_STAT_TEXT, &text);
+		}
+		// NOTE: no guide-form resend here — a resend would REPLACE a machine
+		// formspec the player (or a test driver) has open mid-scenario. The
+		// guide form is join-time + the Guide button only; the phase HUD
+		// text above carries the progress.
+	}
 }
 
 u32 Server::hudAdd(RemotePlayer *player, std::unique_ptr<HudElement> form)

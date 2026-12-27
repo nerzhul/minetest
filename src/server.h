@@ -552,6 +552,27 @@ private:
 	void SendShowFormspecMessage(session_t peer_id, const std::string &formspec,
 		const std::string &formname);
 	void SendHUDAdd(session_t peer_id, u32 id, HudElement *form);
+
+	// === Guidance plan G1: per-player guidance HUDs + cache ================
+	/// Held-item HUD id per player name (IMAGE, bottom-left above hotbar).
+	std::map<std::string, u32> m_guidance_held_hud;
+	/// Phase HUD id per player name (TEXT, top-right).
+	std::map<std::string, u32> m_guidance_phase_hud;
+	struct GuidanceCache {
+		uint8_t phase = 0;
+		uint32_t obj_done = 0;
+		uint32_t obj_total = 0;
+	};
+	std::map<std::string, GuidanceCache> m_guidance_cache;
+	/// Players waiting for their guidance HUDs/guide form (sent once the
+	/// peer is registered — StageTwoClientInit is too early for Send()).
+	std::vector<std::string> m_pending_guidance_joins;
+	void addGuidanceHuds(RemotePlayer *player);
+	void sendGuideFormspec(RemotePlayer *player);
+	void removeGuidanceHud(session_t peer_id, const std::string &name);
+	void updateHeldHud(RemotePlayer *player);
+	void pollGuidanceHuds();
+
 	void SendHUDRemove(session_t peer_id, u32 id);
 	void SendHUDChange(session_t peer_id, u32 id, HudElementStat stat, void *value);
 	void SendHUDSetFlags(session_t peer_id, u32 flags, u32 mask);

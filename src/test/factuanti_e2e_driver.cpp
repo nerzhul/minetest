@@ -1332,6 +1332,11 @@ private:
 			m_got_privileges = true;
 			break;
 		}
+		case TOCLIENT_HUDADD:
+			// Guidance plan G2: count the server-pushed guidance HUDs
+			// (held-item IMAGE + phase TEXT) added on join.
+			m_hud_add_count++;
+			break;
 		case TOCLIENT_INVENTORY: {
 			std::string data;
 			if (m_proto_ver > 51) {
@@ -1823,6 +1828,26 @@ private:
 
 		if (!connectAndJoin())
 			return 1;
+
+		// Guidance plan G2: the join guide form and the two guidance HUDs
+		// are server-pushed on join; record the smoke line and keep them
+		// part of the spike pass criteria.
+		const bool guide_seen = waitFor([this] {
+			return m_formspec_names_seen.count("factuanti:guide") > 0;
+		}, 10000, "guide formspec on join");
+		const bool huds = waitFor(
+				[this] { return m_hud_add_count >= 2; }, 5000,
+				"guidance HUDs on join");
+		{
+			std::ostringstream detail;
+			detail << "guide=" << (guide_seen ? 1 : 0)
+					<< " huds=" << m_hud_add_count;
+			record(guide_seen && huds,
+					elapsedMsSince(std::chrono::steady_clock::now()),
+					"guidance-smoke", detail.str());
+		}
+		if (!guide_seen || !huds)
+			return fail("guidance join artifacts missing");
 
 		// 6. /giveme the chest item. NOTE: the engine's BUILTIN mod (loaded
 		//    by the engine, not a game mod) registers its own /giveme chat
@@ -5332,6 +5357,8 @@ private:
 	Inventory m_inventory{nullptr};
 	bool m_got_inventory = false;
 	u32 m_inventory_update_count = 0;
+	/// Server-pushed HUD elements added so far (guidance plan G2).
+	u32 m_hud_add_count = 0;
 	bool m_got_player_list = false;
 	std::vector<std::string> m_player_names;
 	std::vector<std::string> m_chat_messages;

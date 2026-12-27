@@ -877,6 +877,9 @@ void Server::handleCommand_PlayerItem(NetworkPacket* pkt)
 	}
 
 	playersao->getPlayer()->setWieldIndex(item);
+
+	// Guidance plan G1: refresh the held-item HUD after a hand swap.
+	updateHeldHud(player);
 }
 
 bool Server::checkInteractDistance(RemotePlayer *player, const f32 d, const std::string &what)
@@ -1271,6 +1274,14 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 							L"Inventory full — ore deposit left unchanged."));
 					SendInventory(player, true);
 				}
+				// Guidance plan Q1: a successful dig (node removed or ore
+				// extracted) feeds the quest counters; refusals never count.
+				if (dig_result == factuanti::FactuantiDigResult::Dug ||
+						dig_result ==
+								factuanti::FactuantiDigResult::OreExtracted) {
+					m_factory_bridge->notifyDig(player->getName(),
+							m_nodedef->get(n).name);
+				}
 				// RefusedEmpty / RefusedNotDiggable / corrupt /
 				// non-committed: fail closed, no mutation, node kept — the
 				// fixup below reverts the predicted removal (no chat: not an
@@ -1383,6 +1394,11 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 					if (outcome.success) {
 						if (playersao->setWieldedItem(*selected_item))
 							SendInventory(player, true);
+						// Guidance plan §6-ter: the placer becomes the
+						// machine owner (retried until the Rust record
+						// exists).
+						m_factory_bridge->notifyMachinePlacedBy(
+								outcome.place_to, player->getName());
 						prediction_success = had_prediction &&
 								outcome.prediction_matches;
 					} else {
@@ -1419,7 +1435,8 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 		if (pointed.type == POINTEDTHING_NODE && m_factory_bridge && m_env) {
 			const v3s16 p = pointed.node_undersurface;
 			std::string formspec = factuanti::getFormspecForNode(
-					m_factory_bridge.get(), m_env, p);
+					m_factory_bridge.get(), m_env, p,
+					player->getName());
 			if (!formspec.empty()) {
 				// F02 step 1: every emitted Factuanti form carries the
 				// fixed v1 tag (layouts stay byte-identical apart from it).
@@ -1602,6 +1619,18 @@ void Server::handleCommand_InventoryFields(NetworkPacket* pkt)
 		return;
 	}
 
+	// Guidance plan G1: the join/refresh guide form carries only its two
+	// buttons — no game mutation, no session binding needed.
+	if (client_formspec_name == "factuanti:guide") {
+		if (m_factory_bridge) {
+			if (fields.count("hide"))
+				removeGuidanceHud(peer_id, player->getName());
+			else
+				sendGuideFormspec(player);
+		}
+		return;
+	}
+
 	// verify that we displayed the formspec to the user
 	const auto it = m_formspec_state_data.find(peer_id);
 	if (it != m_formspec_state_data.end()) {
@@ -1705,7 +1734,8 @@ void Server::handleCommand_InventoryFields(NetworkPacket* pkt)
 					// carried so an oversized submit fails closed in the batch.
 					const std::string serialized =
 							factuanti::handleFormspecSubmit(
-									m_factory_bridge.get(), m_env, pos, fields);
+									m_factory_bridge.get(), m_env, pos,
+									fields, player->getName());
 					if (m_persistence && !serialized.empty()) {
 						FactoryBatchOpPod op{};
 						op.kind = 5; // OP_KIND_FORMSPEC_SUBMIT

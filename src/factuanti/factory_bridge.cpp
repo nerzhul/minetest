@@ -113,6 +113,10 @@ void FactoryBridge::pollAndApplyDeltas(ServerEnvironment *env)
 	if (!m_handle || !env)
 		return;
 
+	// Retry pending machine-owner assignments until the Rust machine record
+	// exists (placement confirmation may precede the map-edit registration).
+	drainPendingMachineOwners();
+
 	// F04 drained-batch live path: start each poll with a fresh hint set. The
 	// Server drains these into runDrainedBatch right after this call; clearing
 	// here also bounds the set if no persistence adapter drains it.
@@ -362,6 +366,142 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 }
 
 // === Lifecycle des machines (hooks onMapEditEvent) =========================
+
+void FactoryBridge::notifyMachinePlacedBy(v3s16 pos,
+		const std::string &player)
+{
+	if (!m_handle || player.empty())
+		return;
+	m_pending_machine_owners.emplace_back(pos, player);
+	drainPendingMachineOwners();
+}
+
+void FactoryBridge::drainPendingMachineOwners()
+{
+	if (!m_handle)
+		return;
+	for (auto it = m_pending_machine_owners.begin();
+			it != m_pending_machine_owners.end();) {
+		if (factory_machine_set_owner(m_handle, it->first.X, it->first.Y,
+				it->first.Z, it->second.c_str())) {
+			it = m_pending_machine_owners.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+void FactoryBridge::notifyDig(const std::string &player,
+		const std::string &node_name)
+{
+	if (!m_handle || player.empty() || node_name.empty())
+		return;
+	// kind 0 = node dug (the Rust side queues completions for the drain).
+	factory_quest_event(m_handle, player.c_str(), 0, 0, node_name.c_str(), 0);
+}
+
+void FactoryBridge::notifyProductionCommit()
+{
+	if (!m_handle)
+		return;
+	factory_credit_production(m_handle);
+}
+
+std::vector<FactoryBridge::QuestCompletion>
+FactoryBridge::drainQuestCompletions()
+{
+	std::vector<QuestCompletion> out;
+	if (!m_handle)
+		return out;
+	const QuestCompletionPod *pod = factory_quest_drain_completions(m_handle);
+	if (!pod)
+		return out;
+	out.reserve(pod->count);
+	for (uint32_t i = 0; i < pod->count; i++) {
+		QuestCompletion qc;
+		qc.player = pod->players[i] ? pod->players[i] : "";
+		qc.quest_id = pod->ids[i];
+		qc.title = pod->titles[i] ? pod->titles[i] : "";
+		out.push_back(std::move(qc));
+	}
+	return out;
+}
+
+void FactoryBridge::notifyPlayerJoin(const std::string &player)
+{
+	if (!m_handle || player.empty())
+		return;
+	factory_guidance_join(m_handle, player.c_str());
+}
+
+FactoryBridge::GuidanceView FactoryBridge::getGuidance(
+		const std::string &player) const
+{
+	GuidanceView view{0, 0, 0};
+	if (!m_handle || player.empty())
+		return view;
+	const GuidanceStatePod pod =
+			factory_guidance_state(m_handle, player.c_str());
+	view.phase = pod.phase;
+	view.obj_done = pod.obj_done;
+	view.obj_total = pod.obj_total;
+	return view;
+}
+
+std::string FactoryBridge::buildGuideFormspec(
+		const std::string &player) const
+{
+	if (!m_handle || player.empty())
+		return "";
+	const GuidanceStatePod st =
+			factory_guidance_state(m_handle, player.c_str());
+	const ObjectiveListPod *objs =
+			factory_guidance_objective_list(m_handle, player.c_str());
+	const QuestListPod *done =
+			factory_quest_completed_list(m_handle, player.c_str());
+	static const char *const PHASE_NAMES[6] = {
+			"Phase 0 — Survival",
+			"Phase 1 — Coal & Tier-1",
+			"Phase 2 — Steam",
+			"Phase 3 — Solar & electronics",
+			"Phase 4 — Advanced & nuclear",
+			"Phase 5 — Rocket (later waves)",
+	};
+	std::string fs = "size[9,10]";
+	fs += "label[0,0;Factuanti — progression guide]";
+	fs += "label[0,0.5;"
+			+ std::string(PHASE_NAMES[st.phase < 6 ? st.phase : 5])
+			+ "]";
+	fs += "label[0,1.0;Phase objectives:]";
+	float y = 1.5f;
+	if (objs) {
+		for (uint32_t i = 0; i < objs->count && y < 5.0f; i++) {
+			fs += "label[0,"
+					+ std::to_string(y) + "; "
+					+ (objs->done[i] ? "[x] " : "[ ] ")
+					+ (objs->texts[i] ? objs->texts[i] : "")
+					+ "]";
+			y += 0.5f;
+		}
+	}
+	fs += "label[0,5.5;Feats:]";
+	y = 6.0f;
+	uint32_t shown = 0;
+	if (done) {
+		for (uint32_t i = 0; i < done->count && y < 8.5f; i++) {
+			fs += "label[0," + std::to_string(y) + "; - "
+					+ (done->titles[i] ? done->titles[i] : "")
+					+ "]";
+			y += 0.5f;
+			shown++;
+		}
+	}
+	if (shown == 0)
+		fs += "label[0,6.0; (none yet)]";
+	fs += "button[0,9.0;4,0.8;Guide;guide]";
+	fs += "button[4.5,9.0;4,0.8;Hide;hide]";
+	return fs;
+}
 
 void FactoryBridge::onMachinePlaced(v3s16 pos, uint8_t machine_type)
 {
@@ -849,6 +989,16 @@ std::string FactoryBridge::getNodeFormspec(v3s16 pos,
 		return "";
 	const char *fs = factory_get_node_formspec(m_handle, pos.X, pos.Y,
 			pos.Z, node_name.c_str());
+	return fs ? std::string(fs) : std::string();
+}
+
+std::string FactoryBridge::getNodeFormspecFor(v3s16 pos,
+		const std::string &node_name, const std::string &player) const
+{
+	if (!m_handle)
+		return "";
+	const char *fs = factory_get_node_formspec_for(m_handle, pos.X, pos.Y,
+			pos.Z, node_name.c_str(), player.c_str());
 	return fs ? std::string(fs) : std::string();
 }
 
