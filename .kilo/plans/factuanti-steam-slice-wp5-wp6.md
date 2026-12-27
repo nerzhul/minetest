@@ -1,6 +1,9 @@
-# Factuanti — Steam-EU vertical slice (WP5 + WP6): PROPOSED
+# Factuanti — Steam-EU vertical slice (WP5 + WP6): IN PROGRESS
 
-**Status:** PROPOSED — for review. Not started.
+**Status:** IN PROGRESS — increments 0–1 **LANDED** (grounding spike `steam_slice` + F10
+enforcement; record in git history, commit `3054eed51`, and roadmap §3.3). Remaining:
+increments 2–5 (F11 wave-1, WP6 real-path proofs, F09 Tier-2 rows + steam scenarios,
+SURVIVAL.md steam section) — their specs are kept below.
 **Goal:** land the roadmap's next big playable wave: **WP5 (F10 enforced unlocks + F11
 wave-1 recipes)** and **WP6 (survival vertical-slice acceptance)** so that a stock-client
 survival player reaches **steam EU** — pump → boiler (coal + water → steam) → steam turbine
@@ -40,7 +43,9 @@ rewritten.
   `FactoryBridge::onFluidNodePlaced/Removed`, `src/factuanti/factory_bridge.cpp:500/510` →
   `factory_add_fluid_node`/`factory_remove_fluid_node`).
 
-**The progression engine exists but is STAGED (dead code)** — F10 enforcement is the gap:
+**The progression engine has landed and is now enforced** (F10 enforcement, increment 1,
+commit `3054eed51`) — the bullets below record the as-planned pre-enforcement snapshot (the
+`#[allow(dead_code)]` staging has since been removed and the gates wired):
 
 - `factory_rust/src/content/progression.rs`: 7 milestones (M0–M6), ceiling rules
   (`tech_ceiling`, `item_unlocked`, `node_placeable`, `recipe_items_unlocked`) — all
@@ -55,7 +60,9 @@ rewritten.
 - Ore discovery raw→base mapping landed (F07 `OreIdentity.base_resource_item`,
   `sim/mod.rs:1957`; `discovered_ores` + M0 check at `:868`/`:918`).
 
-**Recipes are still the simplified 2-era shape** — F11 wave-1 is the other gap:
+**Recipe ingredients have landed (the 16 chains, `d43fc778c`) but the shape is still fixed
+arrays** — F11 wave-1 (vectors + `FluidRequirement` + fail-closed loading + capacity/conservation)
+is the remaining content gap:
 
 - `factory_rust/src/sim/recipe.rs:34` — `Recipe { inputs: [RecipeSlot; 4], outputs:
   [RecipeSlot; 4], time_ticks, machine_type }` (fixed arrays, no `FluidRequirement`).
@@ -131,71 +138,27 @@ Continuation of SURVIVAL.md M1–M5 (already shipped): the new milestones are
 
 ## 4. Implementation increments (execute in order, persist through each)
 
-### Increment 0 — grounding spike: `steam_slice` Tier-2 scenario draft
+### Increment 0 — grounding spike: `steam_slice` — LANDED
 
-De-risk the steam mechanics over the real protocol BEFORE building enforcement (same
-pattern as the early-game spike — it found 7 real gaps).
+The `steam_slice` scenario (fresh v6 world; M0 fired by a real coal dig; the
+pump→boiler→turbine→EU→purifier chain over the real protocol) runs and PASSes. The gap it
+exposed — the boiler boil burn hint was dropped by the generation gate together with the
+stale ticks, freezing the native fuel accounting — is fixed (the hint rides the public
+delta queue; the no-op inventory sync no longer bumps the generation). Full spec removed
+per the WP2/WP3 convention; the record lives in git history and roadmap §3.3.
 
-- Extend `src/test/factuanti_e2e_driver.cpp` with a `steam_slice` scenario skeleton:
-  fresh v6 world; `/give` boiler/pump/pipe/tank/steam_turbine/coal; place a pump (tier-1
-  placement requires M0 — the scenario mines one coal node first via the existing
-  `mineOreNode` helper, which also proves M0 fires from the real dig path), pipe run
-  pump→boiler→turbine, fuel the boiler (open its formspec — remember the last-shown
-  submit rule), wait for: boiler water→steam (fluid metadata via NODEMETA), turbine EU
-  (a machine powered by the grid runs, e.g. the furnace smelts with turbine-only power),
-  and record the observable chain.
-- **Record the gaps** (file:line): boiler dual-registration idempotence through the real
-  MEET_ADDNODE (exactly one machine + one fluid node), fluid metadata visibility to the
-  client, pipe placement direction/param2 rules (belt-style facedir?), pump siting
-  (infinite source — any position?), turbine EU injection into the grid, formspec sync for
-  the boiler fuel input, M0/M1 milestone fires.
-- **Done:** the spike runs; every gap is cited; the scenario PASSes or ends with an honest
-  per-step blocker. No enforcement yet (this increment runs on today's ungated build).
+### Increment 1 — F10 enforcement (guide 11b §1, ordered steps 1–8) — LANDED
 
-### Increment 1 — F10 enforcement (guide 11b §1, ordered steps 1–8)
-
-- **Steps 1–2 (Rust rules + tiers):** the ceiling table already exists
-  (`progression.rs`, `NODE_UNLOCK_TIERS`); implement U1/U2/U3/M1 as the single explicit
-  Rust decision functions and DELETE the old unlock lists (no second source of truth).
-  Wire `node_placeable`'s ceiling parameter into the placement decision beside
-  `factory_node_placeable` (`ffi.rs:1008` — registry placeability stays; the unlock ceiling
-  is the new gate). Node tiers: verify the approved mapping is complete for every node the
-  slice places (boiler/pump/pipe/tank/turbine = tier 1 ✓ already mapped).
-- **Steps 3–4 (gating the mutating paths):**
-  - Recipe selection: formspec recipe lists filtered by U2 (UX only) AND every typed submit
-    revalidated server-side in Rust before mutation (`set_machine_recipe` path).
-  - Crafts: the craft-grid Craft action vetted by U2 in Rust; the adapter applies only the
-    actual decision (deny → stock refusal + prediction repair, no mutation).
-  - Placements: authenticated placement events forwarded to Rust; allow/deny applied
-    through the native placement adapter (the factuanti native-place path in
-    `serverpackethandler.cpp`).
-  - Inventory edits: the Rust veto beside `check_inv_access` BEFORE `a->apply`
-    (`handleCommand_InventoryAction`); every unvetted Factuanti path rejected.
-- **Step 5 (milestone accounting):** production/discovery/built counters move to
-  helper-verified ACTUAL batch results (never hints); milestone transitions ride the
-  prepared Rust delta (exactly-once authoritative transition, §0.3 rules — M0 must fire
-  from the real dig path with the raw→base mapping).
-- **Step 6 (M5/M6 sinks):** keep inert until F18/F19 (no placeholder nodes) — verify the
-  sinks ignore placeholder build names in tests.
-- **Step 7 (`/factuanti_tech`):** bring the staged handler (`server.cpp:3770`) live through
-  the F02 command transport: every player, read-only, generated on demand from the Rust
-  view model; no F17 dispatcher.
-- **Step 8 (persistence):** progression state rides the Rust snapshot/journal (already
-  captured/restored per F08); delete any legacy C++ progression hooks/mirrors in the same
-  change; migration only if the saved layout changes.
-- **Tests (11b §1):** Rust tier boundaries (raw iron/gangue after M0; ceiling = max when M3
-  completes before M1; out-of-order milestones fire exactly once; locked recipe/placement/
-  craft decisions; circularity table). C++ adapter: locked decisions cause NO native
-  mutation + prediction repair/stock refusal; inventory veto ordering. Stock client (Tier-2
-  driver line): a fresh player cannot select/place/craft locked content; mining raw coal
-  through the real dig path completes M0 and unlocks raw iron + documented next recipes;
-  `/factuanti_tech` updates without reopening; restart preserves exactly-once state.
-- **Regression gate:** `survival_bootstrap` + `survival_automation` PASS with enforcement
-  ON (coal-first ordering holds; tier-1 nodes placeable after M0; no locked-content
-  refusal breaks the loops). If the bootstrap needs a mining-order tweak, make it in the
-  driver (coal node probed/mined before any iron craft dependency) — same increment.
-- **Done:** every 11b §1 done-criteria checkbox executed with recorded evidence; harness
-  green; cargo gates green.
+U1/U2/U3/M1 are the single explicit Rust decision functions (old unlock lists deleted);
+placement, craft, recipe-selection and inventory edits are server-enforced against the
+ceiling before any mutation; production/milestone accounting rides the actual batch results
+(never hints); `/factuanti_tech` is live through the F02 transport; the node-backed item
+tiers mirror `unlock_tier` (the craft-gate gap the `f10_gates` spike caught — node-backed
+items had a hardcoded tier 0, so locked machines crafted at ceiling 0). Verification:
+`f10_gates` (locked placement+craft refused at ceiling 0 → M0 by a real coal dig → both
+succeed), `cycle`, `spike` and the survival re-run green; cargo gates green (377 tests).
+Commit `3054eed51`. Full spec removed per the WP2/WP3 convention; the record lives in git
+history and roadmap §3.3.
 
 ### Increment 2 — F11 wave 1 (guide 11b §2)
 

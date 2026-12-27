@@ -53,8 +53,10 @@ Milestones the user can play with the stock client on `make factuanti-testworld`
 
 ## 4. Out of scope (later waves — do NOT pull in)
 
-- F10 unlock enforcement / F11 recipe capacity (WP5, game design) — the early game is
-  ungated by design (F06 crafts are not unlock-gated).
+- F10 unlock enforcement / F11 recipe capacity (WP5, game design) — out of scope for the
+  early-game slice (which shipped ungated by design); **F10 enforcement has since landed**
+  via the steam-slice wave (commit `3054eed51`), so crafts/placements/recipes are now
+  ceiling-gated. F11 recipe capacity remains.
 - Deep progression (steel → electronics → solar → oil → nuclear → rocket), multiblocks,
   the reactor/rocket (WP7–WP9).
 - The B3 `stack_max` consistency fix (deferred; tracked in the roadmap remainders — it

@@ -1,9 +1,11 @@
 # Factuanti — Implementation Guide 11b: Progression, Content, Factory Depth and Endgame (F10–F19)
 
-**Status:** PLANNED (aligned with the approved `factuanti-roadmap.md`), except the F10
-rule engine, node `unlock_tier` mapping and read-only tech-tree view, which have **landed staged**
-(`#[allow(dead_code)]`, Rust-tested, unwired for enforcement) — see the status banner below.
-No other feature in this guide is claimed to be implemented.
+**Status:** F10 — the progression rule engine, node `unlock_tier` mapping, read-only
+tech-tree view AND the server-side enforcement (placement / craft / recipe / inventory-edit
+refusal of locked content) — has **landed** (commit `3054eed51`, verified by the `f10_gates`
+e2e scenario) — see the status banner below. F11–F19 remain PLANNED (aligned with the
+approved `factuanti-roadmap.md`); no other feature in this guide is claimed to be
+implemented.
 **Authority:** roadmap §§4–10. Current source evidence is a snapshot; target rules are explicit.
 **External constraints:** stock Luanti client, unchanged network protocol/packet layouts, idle game
 Lua. Rust owns Factuanti rules, simulation and save format. Stock C++ keeps engine security,
@@ -16,7 +18,8 @@ a thin registration/event/canonical-snapshot/CAS/apply/packet adapter.
 > M0–M6, inert M5/M6 sinks), the node `unlock_tier` mapping for the 23 placeable nodes, the F10
 > read-only tech-tree view + `/factuanti_tech` via the F02 command transport, the F06 full 24-craft
 > player set, and the F08 persistence foundation. **F10 enforcement (server-side rejection of
-> locked crafts/placements/recipes) is NOT done** and remains the gating work; F11–F19 are
+> locked crafts/placements/recipes) has LANDED** (commit `3054eed51`; the `f10_gates` e2e
+> scenario verifies refusal at ceiling 0 and the post-M0 unlock); F11–F19 are
 > untouched. Execution order is in `factuanti-roadmap.md` §5.
 `content/node_defs.rs` now exists for F01 exact-name classification of the current 37 nodes, with
 three passing direct tests; feature-specific fields and nodes referenced below remain planned
@@ -471,13 +474,14 @@ The following is current evidence, not target approval. Dirty files are present-
 
 ## 1. F10 — Team-shared progression, tech tree and server-enforced unlocks
 
-> **Status (2026-12-24):** the rule engine landed staged — `content/progression.rs`
-> (ceiling table M0–M6, U1/U2/U3, inert M5/M6 sinks), node `unlock_tier` mapping (23 placeable
-> nodes), the read-only tech-tree view and `/factuanti_tech` via the F02 command transport (all
-> `#[allow(dead_code)]`). **Enforcement is not done**: server-side rejection of locked
-> crafts/placements/recipes before mutation, the unlock-filtered recipe list, and the progression
-> gating test strategy. Its storage half landed with WP1: the F08 progression section (5) is
-> captured and restored. This is WP5 scope.
+> **Status (updated — LANDED, commit `3054eed51`):** the rule engine is no longer staged —
+> `content/progression.rs` (ceiling table M0–M6, U1/U2/U3, inert M5/M6 sinks), node
+> `unlock_tier` mapping, the read-only tech-tree view and `/factuanti_tech` via the F02 command
+> transport, **and the server-side enforcement**: locked crafts/placements/recipes/inventory
+> edits are refused before mutation, recipe lists are unlock-filtered, and node-backed item tiers
+> mirror `unlock_tier` (the craft gate). Verified by the `f10_gates` e2e scenario (refusal at
+> ceiling 0 → M0 by a real coal dig → post-M0 unlock). Its storage half landed with WP1: the F08
+> progression section (5) is captured and restored. This was WP5 / steam-slice increment 1.
 
 **Priority:** P1. **Wave:** 1. **Dependencies:** F02, F06, F08. **No F17 dependency.**
 
@@ -671,18 +675,22 @@ refinery/fuel-filler behavior; this section only consumes its interface in wave 
 
 ### Current evidence versus target
 
-- `factory_rust/src/sim/recipe.rs` defines `RecipeSlot`, `Recipe { inputs: [RecipeSlot; 2],
-  outputs: [RecipeSlot; 2], time_ticks, machine_type }` and `RecipeRegistry`. `content/recipes.rs`
-  `RecipeBuilder::add`/`add_multi` constructs those arrays. The target is vector-backed Rust
+- `factory_rust/src/sim/recipe.rs` defines `RecipeSlot`, `Recipe { inputs: [RecipeSlot; 4],
+  outputs: [RecipeSlot; 4], time_ticks, machine_type }` and `RecipeRegistry` (widened from 2×2
+  to 4×4 in `d43fc778c`). `content/recipes.rs` `RecipeBuilder::add`/`add_multi`/`add_multi3`
+  constructs those arrays. The target is vector-backed Rust
   content with stable recipe IDs and no positional ID derivation.
 - `RecipeBuilder::slot` currently turns an unknown name into an empty slot; `add_multi` can retain
   a partially valid recipe. That is not conservative content loading. Target: unknown IDs/names,
   zero counts, duplicate recipe IDs and invalid machine/type combinations fail content validation
   explicitly; no unknown item receives a default stack limit.
-- Current simplified content includes iron ingots without coal for steel, cement/concrete without
-  the required aggregate/water, solar panels from glass alone, circuit boards from a wafer alone,
-  processors from wafers alone and advanced circuits from a processor alone. The ingredient tables
-  below are the target, not a description of current behavior.
+- The 16-chain ingredient content has since landed (`d43fc778c`): steel takes coal as a real
+  separate input, cement/concrete take the required aggregate, solar panels are glass + silver +
+  copper, circuit boards are wafer + copper plate, processors are wafer + circuit board, advanced
+  circuits are processor + gold wire, etc. What remains for F11 is the **format and the
+  guarantees**, not the ingredients: the vectors/`FluidRequirement` shape, fail-closed loading,
+  capacity/conservation against the real target lists and the cycle-commit contract below. The
+  ingredient tables below are the target format.
 - `sim/machine.rs` `tick_process` currently checks inputs, advances mutable Rust progress and
   consumes/produces at completion; `sim/delta.rs` `CyclePayload` and C++
   `FactoryBridge::applyCycleComplete` mirror a bounded 2x2 mutation. These are replacement paths.

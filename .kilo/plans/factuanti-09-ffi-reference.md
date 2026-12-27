@@ -436,16 +436,17 @@ revisions. The approved designs are:
 | F11/F12/F17/F18/F19 | `factuanti-11b-implementation-content.md` | Recipe capacity, shared transfer intents, stats, reactor and rocket/victory interfaces |
 | F20–F25 | `factuanti-11c-implementation-world-systems.md` | Oil, terrain, scanner, abstract logistics and global weather interfaces |
 
-F10's progression rule engine (tier ceilings, rules U1/U2/U3/M1, the inert M5/M6 sinks and the
-`FactorySim` unlock queries) has landed Rust-internally in `content/progression.rs`; it has no
-FFI/C++ mirror yet. The persistence FFI, the F02 inventory-edit veto, the `SimWriteTransaction`
-discipline, the commit-time CAS revalidation and the drained-batch live path (recipe machines;
-F07 miner extractions and F04 step 11 transfers run through `OP_KIND_MINER_EXTRACT` /
-`OP_KIND_TRANSFER` — the eager cycle path is gone; F02 step 6 accepted submits run through
-`OP_KIND_FORMSPEC_SUBMIT`) have landed (tabled above); the remaining enforcement
-FFI (F10 gating vetoes, miner/manual-dig locked codecs, F17 stats) arrives with the WP2/WP4/WP5
-remainders and will be tabled here only when its Rust entry point, C++ mirror, POD assertions and
-tests land together.
+F10's progression rule engine (tier ceilings, rules U1/U2/U3/M1, the inert M5/M6 sinks) and its
+enforcement FFI (`factory_node_unlocked_locked` / `factory_item_unlocked_locked`, mirrored by the
+C++ bridge `nodeUnlocked` / `itemUnlocked`) have landed (commit `3054eed51`); the placement /
+craft / recipe / inventory-edit gates consume them. The persistence FFI, the F02 inventory-edit
+veto, the `SimWriteTransaction` discipline, the commit-time CAS revalidation and the drained-batch
+live path (recipe machines; F07 miner extractions and F04 step 11 transfers run through
+`OP_KIND_MINER_EXTRACT` / `OP_KIND_TRANSFER` — the eager cycle path is gone; F02 step 6 accepted
+submits run through `OP_KIND_FORMSPEC_SUBMIT`) have landed (tabled above); the remaining
+enforcement FFI (miner / manual-dig locked codecs, F17 stats) arrives with the WP2/WP4 remainders
+and will be tabled here only when its Rust entry point, C++ mirror, POD assertions and tests land
+together.
 
 ## Measurement fields (F04 step 13 / F08 metrics)
 

@@ -94,7 +94,7 @@ remote Moon, or true separate dimension.
 | 4b — Fluids and heat | **DONE** | `sim/fluid.rs`: pipes, pumps, boilers, turbines |
 | 5 — UI and interaction | **DONE** | `ui/formspec.rs`, `formspec_bridge.cpp` |
 | 5b — Advanced logistics | **DONE** | `sim/logistics.rs`: sorters, mergers, splitters |
-| 6 — Game content | **IN PROGRESS** | Native placement, unified registry, fueled generator, full craft set, F10 rule engine landed; enforcement + real-path proofs remain |
+| 6 — Game content | **IN PROGRESS** | Native placement, unified registry, fueled generator, full craft set, F10 rule engine **and server-side enforcement** landed (commit `3054eed51`, `f10_gates` e2e); F11 recipe format + the WP6 real-path proofs remain |
 | 6b — Deposits and purification | **IN PROGRESS** | Ore rules, purity, raw drops, purification, gangue, conservative digging, the fail-closed `OreIdentity` resolver, the native deposit state/depletion classifier, native-wins drill extraction through the drained batch (hint-only worker, dual-authority eager path removed, DiscoverOre re-wired onto the batch commit), atomic first-use init and the locked manual-dig codec (full-inventory preflight, the player-store batch path, exhaustion miner-clear) landed; the two-miner test (blocked — deposit-model decision), node→stone/clear-all (deferred), F16 stages and the UI remain |
 | 6c — Multiblocks and rocket | **TO DO** | Rocket items/recipes exist; no multiblock, reactor, launch pad, rocket state machine or victory |
 | 7 — Hardening | **PARTIAL** | FFI `catch_unwind` + benchmarks + TickGuard landed; F08 lifecycle, release unwind, journal writer, `SimWriteTransaction` guard, commit-time CAS and the drained-batch live path landed (WP1/WP2); scale, soak and the crash-point suite remain |
@@ -192,7 +192,10 @@ the details live in the git history and the §4 register; do not re-implement or
   yield + deposit-counter postimages atomically under the batch CAS; exhaustion clears the attached drills
   (`clear_miners_targeting_deposit`); the legacy C++ manual-dig + `ensureOreMetadata` path is retired (the
   node is KEPT on every outcome — the node→stone transition is deferred).
-- **F10** progression rule engine + `unlock_tier` mapping + tech-tree view (staged; enforcement pending).
+- **F10** progression rule engine + `unlock_tier` mapping + tech-tree view + **server-side
+  enforcement** (placement / craft / recipe / inventory-edit refusal of locked content;
+  node-backed item tiers mirror `unlock_tier`) — landed in commit `3054eed51`, verified by
+  the `f10_gates` e2e scenario (refusal at ceiling 0, post-M0 unlock). Do not redo.
 - **F08 core** persistence lifecycle: codecs/framing, journal writer/scanner/compaction, snapshot
   codec, §6.1 recovery engine, migration chain, `PersistenceManager` (retention/read-only/
   checkpoint), `FactorySim` capture/restore + durable `next_intent_id`, guarded FFI batch
@@ -288,8 +291,8 @@ Priority: **P0** correctness/security/survival blocker; **P1** approved gameplay
 | F07 | Deposit authority, manual digging, drill discovery | P0 | F03,F04 | 11a | Deposit rules + `OreIdentity` resolver + native state/depletion classifier + the locked batch codecs landed (drill native-wins extraction, atomic first-use init, manual-dig with full-inventory preflight + the player-store batch path, exhaustion miner-clear); remain: node→stone (deferred), two-miner test (blocked — deposit-model decision), F16 stages | WP4 |
 | F08 | Versioned simulation persistence and batch journal | P0 | F03 | 11a | **Core landed (WP1):** journal writer/scanner/compaction, snapshot codec, §6.1 recovery engine, migration chain, manager (retention/read-only/checkpoint), FactorySim serialize/restore, FFI batch surface, C++ adapter + Server wiring; live-server lifecycle proven. Deposit-init semantics in batches + the player-store path landed with WP4. Remain: legacy importer, engine crash-point tests (one row executed), I/O measurements | WP1 |
 | F09 | Stock-client end-to-end test harness | P0 | F01 | 11a | Tier-1 skeleton landed; 11 rows executed (F08 lifecycle, F02 stamp/veto/hostile forms, F03 registry round-trip, F04 stale-drop/CAS, F05 boiler); real-handler + fault-injection rows and Tier 2/3 remain | WP3 |
-| F10 | Shared progression, tech tree and enforced unlocks | P1 | F02,F06,F08 | 11b | Rule engine + view landed (staged); **enforcement remains** | WP5 |
-| F11 | Recipe capacity and complete production chains | P1 | F03,F04,F06,F10 | 11b | Not started; wave-1 item recipes + `FluidRequirement` | WP5 |
+| F10 | Shared progression, tech tree and enforced unlocks | P1 | F02,F06,F08 | 11b | Rule engine + view + **server-side enforcement** landed (commit `3054eed51`, `f10_gates` e2e) | WP5 |
+| F11 | Recipe capacity and complete production chains | P1 | F03,F04,F06,F10 | 11b | 16-chain ingredient content landed (`d43fc778c`); vector format + `FluidRequirement` + fail-closed loading remain | WP5 |
 | F12 | Inserters and underground belts/pipes | P1 | F01,F02,F04,F08 | 11b | Not started | WP8 |
 | F13 | Machine modules and copy/paste settings | P1 | F01,F02,F10,F11,F12 | 11b | Not started | WP8 |
 | F14 | Valves, power configuration and energy balance | P1/P2 | F02,F08,F10,F21,F25 | 11b | Not started | WP8 |
@@ -777,7 +780,7 @@ modification or second authorization database.
 | Node classification | Rust exact-name `NodeRegistry` covers all 37 current nodes; consumed by the native placement fallback, `machineTypeFromNodeName` and the `Server::onMapEditEvent` reginfo dispatch. The typed dispatch has landed but the map-event path has no direct unit test — acceptance needs the F09 stock-client harness |
 | Formspec submission | The last shown form name is checked, submits revalidate privilege/distance/node existence (F02 step 2) and every emitted form carries the v1 stamp (F02 step 1). Remaining: read-only session forms (owner/kind/nonce) and accepted-submit batch integration |
 | Item IDs | Unified Rust registry derives node-backed items; additive sparse ID-space mapping retained; unknown-id fallback removed; the full-registry id↔name round-trip executes through the real adapter (F09 row). Remaining: real-server-path verification of node-backed entries (placement/inventory edges) |
-| Crafting and tiers | Full craft set registered but **not** unlock-gated. F10 rule engine + `unlock_tier` landed Rust-internally (staged `#[allow(dead_code)]`); enforcement needs F02/F06/F08 wiring + a gating test strategy |
+| Crafting and tiers | Full craft set registered **and** unlock-gated (F10 enforcement landed, commit `3054eed51`): locked crafts/placements/recipes are refused before mutation; node-backed item tiers mirror `unlock_tier`; `f10_gates` e2e verifies refusal + post-M0 unlock |
 | Recipes | Cycle FFI is a transitional 4-input/4-output payload. Fluid inputs are not consumed; several recipes remain simplified; stone-aggregate concrete is absent; oil/nuclear chains lack sources or consumers (F11/F18/F20/F21) |
 | Mapgen | `flat` calls `placeAllOres` when `MG_ORES` is enabled, but no end-to-end generation test exists. Limestone uses scatter, not horizontal strata (F15) |
 | Deposits | Rules live in Rust `content/ores.rs` behind the single fail-closed `OreIdentity` resolver (the C++ prefix check is retired in `isOreNodeName`; the legacy FFI survives only for the conservative manual-dig guard); the native deposit state/depletion classifier landed. Metadata is still initialized lazily and each miner keeps its own remaining mirror, so the shared-counter/atomic-batch-init model (F07 guide steps 3–13, WP4) remains |
