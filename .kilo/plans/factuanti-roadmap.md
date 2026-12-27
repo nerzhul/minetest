@@ -18,8 +18,8 @@ this roadmap points to them and does not duplicate their depth.
 |---|---|---|
 | **`factuanti-roadmap.md`** (this file) | Master roadmap: status, scope, priorities, contracts, acceptance gates | **LIVE — start here** |
 | `factuanti-11a-implementation-foundation.md` | Detailed guide F01–F09: exact steps, ABI, transaction/storage contracts, tests, done criteria | Reference (kept) |
-| `factuanti-11b-implementation-content.md` | Detailed guide F10–F19: progression, recipes, inserters, modules, stats, reactor, rocket | Reference (kept) |
-| `factuanti-11c-implementation-world-systems.md` | Detailed guide F20–F25: oil, terrain, scanner, logistics network, weather | Reference (kept) |
+| `factuanti-11b-implementation-content.md` | Detailed guide F10–F19: progression, recipes, inserters, modules, stats, reactor, rocket (+ F27 fusion / F28 radiation sections pending) | Reference (kept) |
+| `factuanti-11c-implementation-world-systems.md` | Detailed guide F20–F26: oil, terrain, scanner, logistics network, weather, hydro (F26 section pending) | Reference (kept) |
 | `factuanti-09-ffi-reference.md` | Current FFI/API surface (what exists now) | Reference (kept, living) |
 | `factuanti-10-code-reference.md` | Current C++/engine integration points (what exists now) | Reference (kept, living) |
 | `factuanti-early-gameplay-v6.md` | Early-game survival slice — increment 4 (Tier-3 human run) remaining | Active |
@@ -45,17 +45,17 @@ simulation written in **Rust**:
   remain Luanti's.
 - **Lua present but idle**: the VM remains in the build but loads no game mods.
 
-Long-term progression: coal discovery → steam → electricity → renewables → nuclear → rocket launch
-and victory.
+Long-term progression: coal discovery → steam → electricity → renewables → nuclear → fusion → rocket
+launch and victory. Fusion is mandatory: it produces the rocket engine and has its own milestone (F27 gates F19).
 
 ### Target game vision
 
 ```text
 Tier 0  — Survival: manual mining and basic crafting
 Tier 1  — Coal and steam: drills, purification, pump, boiler, turbine
-Tier 2  — Electrification: electric machines, solar, wind, batteries
+Tier 2  — Electrification: electric machines, solar, wind, hydro, batteries
 Tier 3  — Advanced industry: electronics, oil, uranium and nuclear power
-Tier 4  — Space: launch pad, rocket assembly, launch and victory
+Tier 4  — Fusion and space: plasma fusion (mandatory, builds the rocket engine), launch pad, rocket assembly, launch and victory
 ```
 
 Resources: stone, coal, iron, copper, limestone, silica, silver, gold, uranium. Deposits have four
@@ -100,7 +100,7 @@ remote Moon, or true separate dimension.
 | 6b — Deposits and purification | **IN PROGRESS** | Ore rules, purity, raw drops, purification, gangue, conservative digging, the fail-closed `OreIdentity` resolver, the native deposit state/depletion classifier, native-wins drill extraction through the drained batch (hint-only worker, dual-authority eager path removed, DiscoverOre re-wired onto the batch commit), atomic first-use init and the locked manual-dig codec (full-inventory preflight, the player-store batch path, exhaustion miner-clear) landed; the two-miner test (blocked — deposit-model decision), node→stone/clear-all (deferred), F16 stages and the UI remain |
 | 6c — Multiblocks and rocket | **TO DO** | Rocket items/recipes exist; no multiblock, reactor, launch pad, rocket state machine or victory |
 | 7 — Hardening | **PARTIAL** | FFI `catch_unwind` + benchmarks + TickGuard landed; F08 lifecycle, release unwind, journal writer, `SimWriteTransaction` guard, commit-time CAS and the drained-batch live path landed (WP1/WP2); scale, soak and the crash-point suite remain |
-| Approved F01–F25 pack | **IN PROGRESS** | See §4 feature register; the factory-slice production loop (F05 generator fuel-burn → F04 furnace smelt → ingot, conservation) completed stock-client (Tier-2) acceptance via the `cycle` scenario (2026-12-26); other features' full acceptance (real-adapter proofs, Tier-3 human run) remains |
+| Approved F01–F28 pack | **IN PROGRESS** | See §4 feature register; the factory-slice production loop (F05 generator fuel-burn → F04 furnace smelt → ingot, conservation) completed stock-client (Tier-2) acceptance via the `cycle` scenario (2026-12-26); other features' full acceptance (real-adapter proofs, Tier-3 human run) remains |
 
 ### 3.2 Test evidence
 
@@ -277,7 +277,7 @@ oil module or `content/machines.rs`.
 
 ---
 
-## 4. Feature register (F01–F25)
+## 4. Feature register (F01–F28)
 
 Priority: **P0** correctness/security/survival blocker; **P1** approved gameplay/content;
 **P2** approved balance/presentation/operability. Status is as of the 2026-12-24 audit.
@@ -309,6 +309,9 @@ Priority: **P0** correctness/security/survival blocker; **P1** approved gameplay
 | F23 | Geological scanner | P1 | F01,F02,F07 | 11c | Not started | WP7 |
 | F24 | Abstract logistic item network | P1 | F01,F02,F03,F04,F08,F12 | 11c | Not started | WP8 |
 | F25 | Deterministic global server weather | P1/P2 | F02,F08 | 11c | Not started (wind still static `Generator` 40 EU/tick) | WP7 |
+| F26 | Hydroelectric power — water turbines on natural water | P1 | F01,F03,F08,F10 | 11c | Not started (user-requested 2026-12-27; design §6.6, guide section pending) | WP7 |
+| F27 | Fusion power — plasma-fed fusion reactor, mandatory (produces the rocket engine) | P1 | F01,F04,F08,F10,F11,F18 | 11b | Not started (user-requested 2026-12-27; design §6.6, guide section pending) | WP9 |
+| F28 | Radiation hazard & protection — `node_damage` radiation sources + wearable hazmat suit | P1 | F01,F03,F08,F10 | 11b | Not started (user-requested 2026-12-27; design §6.6, guide section pending) | WP9 |
 
 ---
 
@@ -408,7 +411,9 @@ without `/give`, creative or direct FFI. **Exit:** §8.2 survival criteria.
 **Scope (dependency order):** F15 (exploration mapgen, limestone strata, real emerge tests) → F20
 (oil-field biome + liquid nodes) → F21 (source-aware pumping, finite reservoirs, type-safe fluid API,
 refining) → F22 (gangue terrain) → F23 (bounded read-only geological scanner) → F25 (deterministic
-global weather; wind becomes `PowerNodeType::Wind = 5`). **Exit:** §8.2 wave-2 criteria; 11c per-feature done.
+global weather; wind becomes `PowerNodeType::Wind = 5`). F26 (hydroelectric water turbines on natural
+water) is independent of the oil/weather chain and may parallelize once F02/F08/F10 are satisfied.
+**Exit:** §8.2 wave-2 criteria; 11c per-feature done.
 
 ### WP8 — Wave 3 factory depth + operability (P1) — blocked by WP7
 **Scope:** F12 (inserters + underground, shared `TransferIntent` path) → F13 (modules + copy/paste)
@@ -417,11 +422,14 @@ gangue/uranium art) → F17 (production statistics, HUD alerts, `/factuanti_stat
 → F24 (abstract world-shared logistic item network). Finish remaining F11 fluid chains. **Exit:**
 §8.2 wave-3 criteria; 11b F12–F17 + 11c F24 done.
 
-### WP9 — Wave 4 nuclear + rocket endgame (P1) — blocked by WP8
+### WP9 — Wave 4 nuclear + fusion + rocket endgame (P1) — blocked by WP8
 **Scope:** F18 (multiblock framework + functional reactor: consume `nuclear_fuel`, produce EU, return
-`depleted_uranium`, invalid-structure shutdown) → F19 (rocket assembly state machine, launch pad,
-countdown, victory formspec with real F17 statistics; Moon milestone once). This is the whole of
-phase 6c. **Exit:** §8.2 wave-4 criteria; 11b F18/F19 done.
+`depleted_uranium`, invalid-structure shutdown) → F27 (fusion power: a **plasma-fluid** reactor consumes
+`depleted_uranium`-derived plasma, produces clean EU and **builds the rocket engine** — a mandatory gate
+for F19) → F19 (rocket assembly state machine, launch pad, countdown, victory formspec with real F17
+statistics; Moon milestone once). F28 (radiation hazard via `node_damage` + a wearable hazmat suit) ships
+alongside the nuclear chain. This is the whole of phase 6c. **Exit:** §8.2 wave-4 criteria; 11b
+F18/F19/F27/F28 done.
 
 ### WP10 — Wave 5 hardening, scale and soak (P0 acceptance) — blocked by WP9
 **Scope:** verify release FFI + worker panic containment; reproducible scale benchmarks (50K
@@ -449,9 +457,9 @@ WP0 (stabilize) — DONE
     WP1+WP2 remainders ─┬─► WP5 (F10 enforcement + F11 wave-1)
                         └─► WP6 (survival vertical slice)
                                 │
-                  WP6  ─► WP7 (wave 2: F15, F20–F23, F25)
+                  WP6  ─► WP7 (wave 2: F15, F20–F23, F25, F26)
                   WP7  ─► WP8 (wave 3: F12–F14, F16, F17, F24)
-                  WP8  ─► WP9 (wave 4: F18, F19 = phase 6c)
+                  WP8  ─► WP9 (wave 4: F18 → F27 → F19, + F28 = phase 6c)
                   WP9  ─► WP10 (wave 5: scale + soak + release)
 ```
 
@@ -613,6 +621,9 @@ database. `/factuanti_tech` is the only command landed so far (F02 transport).
 | Rocket | `rocket_fuel_barrel` items, server-authoritative assembly/countdown, bounded stock feedback and a victory formspec. No remote Moon or custom entity in v1 |
 | Release panics | Use `panic = "unwind"` in release and catch at every `extern "C"` boundary. Wrap the rayon worker body in `catch_unwind` plus an RAII guard that always resets `tick_in_progress` and permits. Poisoned locks/invalid handles return explicit errors; deliberate FFI and worker panics are tested |
 | Mapgen | Rust supplies definitions; C++ only registers them with the stock `OreManager`/`BiomeManager`/obj-def APIs. Keep `flat` for deterministic tests and require real emerge tests |
+| Hydro power | A `factuanti:water_turbine` is a **power node** (like wind/solar), not a fluid-machine: it produces EU only while adjacent to a natural mapgen water source (`water_source`/`water_flowing`), 0 EU otherwise. Water is renewable (no fuel, no pump cost, no depletion). Distinct from `steam_turbine` (fluid-network, coal-driven steam → EU). Output bounded to a tunable EU/tick; Rust-owned water-adjacency classification; placement refused server-side without adjacent water. Open: natural-river vs pipe-network water model, static vs flow-scaled output, exact recipe/milestone |
+| Fusion power | A **plasma fluid** (`FluidType::Plasma`, additive after the reserved slots) is produced by a plasma reformer consuming `depleted_uranium` (fission waste) + energy; a multiblock fusion reactor (reuses F18 `sim/multiblock.rs`) consumes the plasma and produces large clean EU with **zero new waste**. Fusion is **mandatory**: it builds the rocket engine, gating the F19 engine recipe. Post-uranium (tier 4) with its **own milestone** — a functional sink fired by committed fusion EU / rocket-engine production, sitting between the nuclear and rocket milestones (the moon/rocket milestone is renumbered accordingly; guide 11b fixes the exact IDs). EU scale / cycle length / multiblock dimensions = tunable balance values. Rust-owned; committed via the F08 batch |
+| Radiation & protection | Radioactive nodes (fission reactor, `depleted_uranium` waste, uranium processing) use the engine **`node_damage`** for contact damage — no area-exposure/pollution system in v1. A craftable **hazmat suit** renders as a Luanti **wear texture** and **reduces that radiation `node_damage` by 95%** (the player takes 5%; a tunable mitigation factor, not a full block) via a Rust-owned server-side rule (the C++ adapter applies the decision; the exact damage-interception seam is a guide-level detail). Clean fusion emits no radiation waste — it consumes the fission waste |
 
 ### 6.7 Transitional internal ABI assignments
 
@@ -621,7 +632,8 @@ Rust replacement removes the C++ consumer, remove the obsolete POD, mirror, asse
 update `factuanti-09-ffi-reference.md`. Reserved values: `DeltaType::MinerExtractRequest` = 10,
 `DeltaType::TransferIntent` = 11, next unassigned delta type = 12, `MachineType::Inserter` = 10,
 `MachineType::Reactor` = 11, `FluidNodeType::Valve` = 6, `FluidNodeType::FuelFiller` = 7,
-`PowerNodeType::Wind` = 5. The live FFI surface is in `factuanti-09-ffi-reference.md`.
+`PowerNodeType::Wind` = 5, and F27 reserves `MachineType::FusionReactor` = 12 and
+`FluidType::Plasma` = 5. The live FFI surface is in `factuanti-09-ffi-reference.md`.
 
 ---
 
@@ -640,23 +652,28 @@ continuously and every stateful feature includes save/restore work in its own do
   locked crafts/placements/recipes rejected server-side; restart during production restores
   consistent state; journal prepare/apply/commit crash tests pass; stock-client harness covers
   mining, crafting, placement, belts, purification, boiler, turbine, inventories, restart.
-- **Wave 2 — Exploration and world systems** (WP7): F15, then F20–F23 + F25 in dependency order.
-  F21 consumes F11 `FluidRequirement`; F23/F25 use F02's command adapter; F24 waits for F12 (wave 3).
+- **Wave 2 — Exploration and world systems** (WP7): F15, then F20–F23 + F25 + F26 in dependency order.
+  F21 consumes F11 `FluidRequirement`; F23/F25 use F02's command adapter; F24 waits for F12 (wave 3);
+  F26 (hydro) parallelizes independently of the oil/weather chain.
   Real chunks generate resources deterministically; limestone strata + regeneration tested; oil
   biomes generate finite oil lakes while ordinary biomes retain water; multiple pumps cannot duplicate
   oil; refinery has a legitimate oil input; gangue has a construction role; scanner bounded/read-only;
-  weather changes wind/solar deterministically and survives restart.
+  weather changes wind/solar deterministically and survives restart; a water turbine produces EU only
+  at a natural water source and its placement is refused without adjacent water (F26).
 - **Wave 3 — Factory depth and operability** (WP8): F12–F14, F16, F17, F24, then finish remaining F11
   chains. F24 follows F12's shared transfer path; F14 follows F21/F25; fluid-consuming F11 recipes
   follow F21; F17 is complete before F19. Inserters/underground conserve items/fluids; modules and
   copied settings cannot bypass progression; valves/power controls validated server-side and persist;
   logistic transfers conserve items and reject stale/replayed intent IDs; stats/HUD/admin commands
   have bounded lifetimes and privilege checks.
-- **Wave 4 — Nuclear and space endgame** (WP9): F18 and F19 after survival, persistence, production
+- **Wave 4 — Nuclear, fusion and space endgame** (WP9): F18, F27 and F19 after survival, persistence, production
   and oil paths are playable. Multiblocks activate/deactivate/revalidate after reload; reactor
-  consumes fuel, produces EU, returns depleted uranium; rocket parts/fuel accepted only in order and
-  persist across restart; launch feedback uses existing packets; victory displays real statistics;
-  Nuclear and Moon milestones fire only from functional in-game events.
+  consumes fuel, produces EU, returns depleted uranium; the plasma-fed fusion reactor consumes
+  `depleted_uranium`-derived plasma, produces clean EU and builds the rocket engine (the mandatory gate
+  for F19); radiation damages players via `node_damage` and the wearable hazmat suit mitigates it (F28);
+  rocket parts/fuel accepted only in order and persist across restart; launch feedback uses existing
+  packets; victory displays real statistics; Nuclear, Fusion and Moon milestones fire only from
+  functional in-game events.
 - **Wave 5 — Hardening and scale acceptance** (WP10): verify release FFI/worker panic containment, run
   reproducible scale benchmarks, optimize only where measurements justify it, perform the 72-hour soak.
   Do not claim the 50K/20K targets from micro-benchmarks alone.
@@ -667,7 +684,7 @@ continuously and every stateful feature includes save/restore work in its own do
 
 ### 8.1 Per-feature done criteria
 
-Every feature's exact done criteria live in its guide section (11a F01–F09, 11b F10–F19, 11c F20–F25).
+Every feature's exact done criteria live in its guide section (11a F01–F09, 11b F10–F19, 11c F20–F26).
 A feature is **done** only when its guide done criteria are satisfied **and** linked to executed test
 evidence — real adapter/stock-client path, not direct Rust calls alone. Update the guide, this
 roadmap's §3/§4 status and §5 WP together; remove implemented or stale material rather than leaving
@@ -701,11 +718,17 @@ competing plans.
 **Phase 6c — multiblocks and rocket:**
 - [ ] Reactor and launch-pad patterns activate, deactivate and reload correctly.
 - [ ] The reactor consumes fuel, produces EU and returns depleted uranium.
+- [ ] The plasma-fed fusion reactor consumes waste-derived plasma, produces clean EU with zero new
+      waste and persists across restart (F27).
+- [ ] The rocket engine is gated by fusion: it cannot be crafted/accepted until fusion has produced
+      it (F27 → F19).
+- [ ] Radioactive nodes damage players via `node_damage` and the worn hazmat suit reduces that
+      radiation damage by 95% (F28).
 - [ ] Rocket parts and fuel are accepted only in the intended order and persist across restart.
 - [ ] The launch-pad formspec shows accurate assembly and fuel state.
 - [ ] Countdown messages, particles and sounds use existing stock packets.
 - [ ] The victory formspec shows real server-side statistics.
-- [ ] Nuclear and Moon milestones fire only from their functional in-game events.
+- [ ] Nuclear, Fusion and Moon milestones fire only from their functional in-game events; the fusion milestone gates the rocket engine (F27 → F19).
 - [ ] A stock-client player can complete the documented path from coal discovery to the v1
       launch/victory ending without admin items.
 
@@ -735,8 +758,8 @@ deltas, tick duration, async backlog, stale results and persistence size/last-sa
 read-only `/factuanti_stats` behind `factuanti_admin` and periodic bounded log summaries. No client
 modification or second authorization database.
 
-**Final approved-pack acceptance (F01–F25):**
-- [ ] Every F01–F25 guide has its done criteria satisfied and linked to executed test evidence.
+**Final approved-pack acceptance (F01–F28):**
+- [ ] Every F01–F28 guide has its done criteria satisfied and linked to executed test evidence.
 - [ ] A stock-client player can progress from coal discovery to the rocket/victory ending without
       admin items.
 - [ ] No miner, pump, inserter, underground endpoint or logistic transfer duplicates or destroys
@@ -744,6 +767,8 @@ modification or second authorization database.
 - [ ] All simulation and newly added world-system state survives restart and chunk reload.
 - [ ] Oil and ordinary water lakes generate deterministically and remain distinct in pipes.
 - [ ] Scanner, terrain engineering, logistics and weather match their approved behavior.
+- [ ] A water turbine sited at a river/lake injects EU into the grid; one with no adjacent water
+      produces 0 EU and its placement is refused server-side (F26).
 - [ ] Locked content and unvetted inventory edits are rejected by the server before mutation.
 - [ ] Replaced C++ game-logic paths are removed, with no duplicate registration or authority.
 - [ ] Rust tests, C++ adapter integration tests and stock-client acceptance scenarios pass.
@@ -788,7 +813,7 @@ modification or second authorization database.
 | Deposits | Rules live in Rust `content/ores.rs` behind the single fail-closed `OreIdentity` resolver (the C++ prefix check is retired in `isOreNodeName`; the legacy FFI survives only for the conservative manual-dig guard); the native deposit state/depletion classifier landed. Metadata is still initialized lazily and each miner keeps its own remaining mirror, so the shared-counter/atomic-batch-init model (F07 guide steps 3–13, WP4) remains |
 | UI and art | Purity is not displayed; intermediate depletion textures and uranium glow are absent (F16). `factuanti_item_gangue.png` is committed and needs engine/stock-client validation |
 | Inventory capacity | Registry-based `stack_limit()` and count-aware reservation committed with direct Rust tests; the full-registry id↔name round-trip now executes through the real C++ adapter (F09 row); full-output edges still lack real stock-client integration and the F08 commit-time revalidation of the reservation |
-| Renewable energy | Solar uses the day/night cycle and batteries store EU. Wind is fixed at 40 EU/tick; weather/altitude absent (F25). The 100 EU/tick battery cap is per network, not per battery |
+| Renewable energy | Solar uses the day/night cycle and batteries store EU. Wind is fixed at 40 EU/tick; weather/altitude absent (F25). Hydro (F26, planned) adds natural-water turbines as a third renewable. The 100 EU/tick battery cap is per network, not per battery |
 | Persistence and panics | The F08 lifecycle is landed end-to-end (snapshot/journal/recovery/adapter/wiring; live-server proof in §3.2): Rust progress, belts and networks restore on restart. Release uses `panic = "unwind"` with worker `catch_unwind` + RAII (F04 step 1) and generation-safe delta publication (step 4). The hint-only recipe worker (step 3), the `SimWriteTransaction` owner-thread guard, commit-time CAS revalidation and the drained-batch live path (`runDrainedBatch`, wired from `AsyncRunStep`) have landed with in-process CAS/roll-forward proof. Remaining: F04 steps 2/9–13, the eager miner path (WP4), F02 session forms and the crash-point suite |
 
 ---
@@ -796,8 +821,8 @@ modification or second authorization database.
 ## 10. References
 
 - Detailed guides: `factuanti-11a-implementation-foundation.md` (F01–F09),
-  `factuanti-11b-implementation-content.md` (F10–F19),
-  `factuanti-11c-implementation-world-systems.md` (F20–F25).
+  `factuanti-11b-implementation-content.md` (F10–F19, + F27/F28 pending),
+  `factuanti-11c-implementation-world-systems.md` (F20–F26, F26 hydro section pending).
 - Current-state references: `factuanti-09-ffi-reference.md` (FFI/API),
   `factuanti-10-code-reference.md` (engine integration points).
 - Project rules: root `AGENTS.md`.
