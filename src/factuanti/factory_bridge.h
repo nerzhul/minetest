@@ -799,6 +799,9 @@ enum class FactuantiDigResult {
 	OreExtracted,        ///< Ore: one unit extracted; node kept or stone when exhausted.
 	RefusedInventoryFull,///< Ore: the full yield does not fit; nothing mutated.
 	RefusedEmpty,        ///< Ore: counter at initialized zero; nothing mutated.
+	RefusedNotDiggable,  ///< Forest & tools wave: the node is not diggable
+		///< with the wielded tool (an ore deposit requires a pickaxe);
+		///< nothing mutated, the node is kept.
 };
 
 /// Minage défaut côté moteur pour un node Factuanti (phase 6) : les nodes
@@ -820,7 +823,19 @@ enum class FactuantiDigResult {
 /// the dig is refused without mutation.
 ///
 /// Non-ore Factuanti nodes keep the remove-and-drop behaviour (drop_item_id:
-/// -1 = the node itself, >0 = a simulation item, 0 = nothing).
+/// -1 = the node itself, >0 = a simulation item, 0 = nothing) plus the
+/// forest & tools wave chance drop (drop_chance_item_id/percent, e.g. the
+/// tree sapling) and the tool wear of the wielded pickaxe (the engine
+/// DigParams formula applied through ItemStack::addWear — a broken tool is
+/// removed).
+///
+/// Forest & tools wave: the engine dig rules gate Factuanti nodes
+/// natively — getDigParams decides diggability from the node groups (the
+/// ore deposits carry dig_immediate = 0) and the wielded tool's group caps;
+/// a dig that is not diggable with the tool NOR the bare hand is refused
+/// (RefusedNotDiggable) before any mutation. This makes the ore gate
+/// authoritative for the native path in every mode (the multiplayer
+/// anti-cheat path already refuses such digs before the call).
 ///
 /// Retourne NotFactuanti si le node n'est pas un node Factuanti (comportement
 /// inchangé — nada à faire). Doit être appelé avec l'environnement verrouillé.

@@ -69,6 +69,19 @@ struct NodeDefPod {
 	// Phase 6 : item rendu au minage — -1 = le node lui-même (item du
 	// node), 0 = rien, >0 = item_id du registre de simulation.
 	int16_t drop_item_id;
+	// Forest & tools wave : groupe dig_immediate du node. 2 = creusable à
+	// la main (0.5 s, défaut ContentFeatures) ; 0 = PAS creusable à la main
+	// (gisement de minerai : un outil — pickaxe — est requis, le check
+	// engine getDigParams tombe sur les group caps de l'outil tenu).
+	int16_t dig_immediate;
+	// Drop de chance (2e drop) tiré à chaque minage (tronc/feuilles →
+	// sarcelle) : item_id du registre de simulation ; -1 ou 0 = aucun.
+	int16_t drop_chance_item_id;
+	// Pourcentage (0-100) de drop_chance_item_id.
+	uint8_t drop_chance_percent;
+	// ContentFeatures.diggable — false on the liquids (water is not
+	// diggable, base-Luanti semantics).
+	bool diggable;
 };
 
 struct ItemDefPod {
@@ -77,6 +90,20 @@ struct ItemDefPod {
 	const char *inventory_image;
 	uint32_t stack_max;
 	uint8_t item_type;            // 0 = craft, 1 = outil, 2 = module
+	// Forest & tools wave : capabilities de l'outil (pickaxes).
+	// 0 = pas un outil. Leveldiff engine = maxlevel - level du node
+	// (0 pour les nodes Factuanti) ; leveldiff > 1 divise le temps de
+	// creusage.
+	uint8_t tool_maxlevel;
+	// Durabilité : excavations avant rupture (usure = 65536 /
+	// (uses * 3^leveldiff), formule engine) ; 0 = infinie.
+	uint16_t tool_uses;
+	// full_punch_interval (secondes).
+	float tool_punch_interval;
+	// Temps de creusage (secondes) par rating de groupe du node — index =
+	// rating (0..=4). Appliqué AUX DEUX group caps "cracky" (minerais,
+	// rating 3) et "dig_immediate" (terrain, rating 2).
+	float tool_dig_times[5];
 };
 
 typedef void (*NodeRegisterCallback)(const NodeDefPod *def);
@@ -99,6 +126,10 @@ struct NodeFactuantiInfo {
 	bool has_formspec = false;
 	// Phase 6 : minage — -1 = le node lui-même, 0 = rien, >0 = item_id.
 	int16_t drop_item_id = -1;
+	// Forest & tools wave : drop de chance (tronc/feuilles → sarcelle).
+	// -1 ou 0 = aucun ; percent = 0-100.
+	int16_t drop_chance_item_id = -1;
+	uint8_t drop_chance_percent = 0;
 };
 
 /// Infos Factuanti d'un node par son nom (nullptr si inconnu).

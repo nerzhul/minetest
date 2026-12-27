@@ -115,6 +115,70 @@ pub struct NodeDefPod {
     /// -1 = the node itself (node item), 0 = nothing, >0 = item_id from the
     /// simulation registry.
     pub drop_item_id: i16,
+
+    /// Bare-hand dig gate (forest & tools wave): the engine `dig_immediate`
+    /// group. 2 = hand-diggable (0.5 s, the ContentFeatures default — every
+    /// node except the ore deposits); 0 = NOT hand-diggable: the engine
+    /// `getDigParams` falls through to the wielded tool's group caps, so an
+    /// ore deposit (dig_immediate = 0) requires a pickaxe.
+    pub dig_immediate: i16,
+
+    /// Chance drop #2 rolled on every dig (tree trunk/leaves → sapling):
+    /// simulation item id. -1 or 0 = no chance drop.
+    pub drop_chance_item_id: i16,
+
+    /// Chance-drop percentage (0-100) for `drop_chance_item_id`.
+    pub drop_chance_percent: u8,
+
+    /// `ContentFeatures.diggable` — the native "not diggable at all" switch
+    /// (the liquids carry false: like base Luanti, water is not diggable by
+    /// hand nor tool; every other node stays true).
+    pub diggable: bool,
+}
+
+/// Default pod values: the hand-diggable default (`dig_immediate = 2`, the
+/// ContentFeatures constructor default) and "no drop" sentinels. The node
+/// initializers in nodes.rs use `..NodeDefPod::default()` so only the fields
+/// they care about stay explicit.
+impl Default for NodeDefPod {
+    fn default() -> Self {
+        NodeDefPod {
+            name: std::ptr::null(),
+            description: std::ptr::null(),
+            drawtype: NodeDrawType::Normal,
+            tiles: [TileDefPod::default(); 6],
+            is_ground_content: false,
+            walkable: false,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 0,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1,
+            dig_immediate: 2,
+            drop_chance_item_id: -1,
+            drop_chance_percent: 0,
+            diggable: true,
+        }
+    }
+}
+
+impl Default for TileDefPod {
+    fn default() -> Self {
+        TileDefPod {
+            texture: std::ptr::null(),
+            animation_frames: 1,
+            animation_length: 0.0,
+        }
+    }
 }
 
 /// Item (non-node): ingots, plates, gears, etc.
@@ -134,6 +198,26 @@ pub struct ItemDefPod {
 
     /// Type: 0 = normal item (craft), 1 = tool, 2 = module.
     pub item_type: u8,
+
+    /// Tool group-cap level (pickaxe tier — forest & tools wave). The engine
+    /// `getDigParams` computes leveldiff = maxlevel - node level (0 for
+    /// Factuanti nodes): a cap with maxlevel >= 0 makes the node diggable,
+    /// and leveldiff > 1 divides the dig time. 0 = not a tool.
+    pub tool_maxlevel: u8,
+
+    /// Durability: digs before the tool breaks (wear per dig follows the
+    /// engine formula 65536 / (uses * 3^leveldiff)). 0 = infinite.
+    pub tool_uses: u16,
+
+    /// `full_punch_interval` (seconds).
+    pub tool_punch_interval: f32,
+
+    /// Dig time (seconds) per node group rating — index = rating (0..=4).
+    /// Applied to BOTH the "cracky" and the "dig_immediate" group caps (the
+    /// terrain nodes keep dig_immediate = 2, so the cap shortens hand digging
+    /// too; the ore deposits carry dig_immediate = 0 and resolve through
+    /// "cracky" only).
+    pub tool_dig_times: [f32; 5],
 }
 
 /// One input item of a multi-input shapeless craft (F06/6.5): a name plus the

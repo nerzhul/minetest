@@ -57,6 +57,10 @@ pub struct NodeDef {
     pub ore: bool,
     /// Plain terrain node: mapgen-only, no factory role.
     pub terrain: bool,
+    /// Plant node (forest & tools wave): mapgen-placed like terrain, but
+    /// player-placeable from the hand (the tree sapling — the only role
+    /// that is placeable without a factory/container role).
+    pub plant: bool,
     /// Container node: chest-like native inventory.
     pub container: bool,
     /// True when the node owns native inventory lists (machine input/output,
@@ -105,6 +109,7 @@ impl NodeDef {
             logistics: None,
             ore: false,
             terrain: false,
+            plant: false,
             container: false,
             has_inventory: false,
             placeable: false,
@@ -198,6 +203,12 @@ impl NodeRegistry {
             d.terrain = true;
             d
         }
+        fn plant(name: &'static str) -> NodeDef {
+            let mut d = NodeDef::new(name);
+            d.plant = true;
+            d.placeable = true;
+            d
+        }
         fn container(name: &'static str) -> NodeDef {
             let mut d = NodeDef::new(name);
             d.container = true;
@@ -273,6 +284,13 @@ impl NodeRegistry {
             // v6/terrain mapgen support: dungeon wall + cave liquid.
             terrain("factuanti:cobble"),
             terrain("factuanti:lava_source"),
+            // Forest & tools wave: trees. The trunk and the leaves are
+            // mapgen-placed (v6 treegen through the mapgen_tree /
+            // mapgen_leaves aliases) and not player-placeable; the sapling
+            // is the player-placeable replant (plant role).
+            terrain("factuanti:tree_trunk"),
+            terrain("factuanti:tree_leaves"),
+            plant("factuanti:tree_sapling"),
             // Container.
             container("factuanti:chest"),
         ];
@@ -308,6 +326,7 @@ impl NodeRegistry {
             ("factuanti:merger", 318),
             ("factuanti:splitter", 319),
             ("factuanti:chest", 320),
+            ("factuanti:tree_sapling", 321),
         ];
         for (name, id) in NODE_ITEM_IDS {
             if let Some(d) = nodes.iter_mut().find(|n| n.name == *name) {
@@ -315,7 +334,7 @@ impl NodeRegistry {
             }
         }
 
-        // F10 progression tiers (guide 11b §F10, rule U3) for the 23
+        // F10 progression tiers (guide 11b §F10, rule U3) for the 24
         // player-placeable nodes. Tier 0 = always placeable (passive basics);
         // higher tiers gate behind the milestone ceiling. Ore/terrain are
         // mapgen-placed and keep the default 0 (U3 never gates them).
@@ -324,6 +343,7 @@ impl NodeRegistry {
             ("factuanti:chest", 0),
             ("factuanti:belt_mk1", 0),
             ("factuanti:power_pole", 0),
+            ("factuanti:tree_sapling", 0),
             // Tier 1 — steam/iron era (unlocked by M0 coal discovery).
             ("factuanti:generator_coal", 1),
             ("factuanti:steam_turbine", 1),
@@ -552,7 +572,8 @@ mod tests {
     }
 
     /// Factory-role nodes are exactly the placeable, factory-classified set;
-    /// terrain and ore are not player-placeable.
+    /// terrain and ore are not player-placeable. Plants (the sapling) are
+    /// placeable without a factory role.
     #[test]
     fn roles_and_placeability() {
         let reg = node_registry();
@@ -569,7 +590,21 @@ mod tests {
                     n.name
                 );
             }
+            // The plant role: placeable, no factory role, no inventory.
+            if n.plant {
+                assert!(n.placeable, "{} plant should be placeable", n.name);
+                assert!(!n.is_factory(), "{} plant must not be factory", n.name);
+                assert!(!n.has_inventory, "{} plant owns no lists", n.name);
+            }
         }
+        // Forest & tools wave: the trees.
+        let trunk = reg.get("factuanti:tree_trunk").unwrap();
+        assert!(trunk.terrain && !trunk.placeable);
+        let leaves = reg.get("factuanti:tree_leaves").unwrap();
+        assert!(leaves.terrain && !leaves.placeable);
+        let sapling = reg.get("factuanti:tree_sapling").unwrap();
+        assert!(sapling.plant && sapling.placeable);
+        assert_eq!(sapling.item_ref, Some(321));
         // Spot-check the multi-role nodes.
         let boiler = reg.get("factuanti:boiler").unwrap();
         assert_eq!(boiler.machine, Some(MachineType::Boiler));
@@ -695,8 +730,107 @@ mod tests {
         assert_eq!(std::mem::align_of::<NodeRegInfoPod>(), 4);
     }
 
+    /// Forest & tools wave: the NodeDefPod dig-gate / chance-drop fields and
+    /// the ItemDefPod tool fields. The C++ mirrors (node_registration.h)
+    /// carry matching static_asserts; this guards the FFI layout.
+    #[test]
+    fn dig_pod_layout() {
+        use crate::types::{ItemDefPod, NodeDefPod};
+        assert_eq!(std::mem::size_of::<NodeDefPod>(), 160);
+        assert_eq!(std::mem::align_of::<NodeDefPod>(), 8);
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, drop_item_id),
+            150,
+            "ABI: NodeDefPod::drop_item_id (phase 6)"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, dig_immediate),
+            152,
+            "ABI: NodeDefPod::dig_immediate"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, drop_chance_item_id),
+            154,
+            "ABI: NodeDefPod::drop_chance_item_id"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, drop_chance_percent),
+            156,
+            "ABI: NodeDefPod::drop_chance_percent"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, diggable),
+            157,
+            "ABI: NodeDefPod::diggable"
+        );
+        assert_eq!(std::mem::size_of::<ItemDefPod>(), 56);
+        assert_eq!(std::mem::align_of::<ItemDefPod>(), 8);
+        assert_eq!(std::mem::offset_of!(ItemDefPod, item_type), 28);
+        assert_eq!(std::mem::offset_of!(ItemDefPod, tool_maxlevel), 29);
+        assert_eq!(std::mem::offset_of!(ItemDefPod, tool_uses), 30);
+        assert_eq!(std::mem::offset_of!(ItemDefPod, tool_punch_interval), 32);
+        assert_eq!(std::mem::offset_of!(ItemDefPod, tool_dig_times), 36);
+    }
+
+    /// Forest & tools wave: the engine pods carry the ore gate (every
+    /// deposit dig_immediate = 0 — a pickaxe is required), the liquids are
+    /// not diggable at all (base-Luanti semantics) and the tree content
+    /// (trunk drops wood + a sapling chance, leaves drop a sapling chance,
+    /// the sapling drops itself). Terrain keeps the hand-diggable default
+    /// (dig_immediate = 2).
+    #[test]
+    fn ore_gate_and_tree_pods() {
+        let mut ore_count = 0;
+        for pod in crate::nodes::get_node_definitions() {
+            let name = unsafe { std::ffi::CStr::from_ptr(pod.name) }
+                .to_string_lossy()
+                .into_owned();
+            if name.starts_with("factuanti:ore_") {
+                ore_count += 1;
+                assert_eq!(
+                    pod.dig_immediate, 0,
+                    "{name}: the ore gate requires a pickaxe"
+                );
+            } else if name == "factuanti:water_source"
+                || name == "factuanti:river_water_source"
+            {
+                // The liquids: not diggable at all (diggable = false and no
+                // dig_immediate gate — digging a source hung the client).
+                assert!(!pod.diggable, "{name}: water is not diggable");
+                assert_eq!(
+                    pod.dig_immediate, 0,
+                    "{name}: no hand-dig group either"
+                );
+            } else {
+                assert!(pod.diggable, "{name}: diggable by default");
+                assert_eq!(
+                    pod.dig_immediate, 2,
+                    "{name}: terrain and machines stay hand-diggable"
+                );
+            }
+        }
+        assert_eq!(ore_count, 8, "all eight deposits are gated");
+
+        let find = |name: &str| {
+            crate::nodes::get_node_definitions()
+                .into_iter()
+                .find(|p| unsafe { std::ffi::CStr::from_ptr(p.name) }.to_string_lossy() == name)
+                .unwrap_or_else(|| panic!("{name} missing from the engine pods"))
+        };
+        let trunk = find("factuanti:tree_trunk");
+        assert_eq!(trunk.drop_item_id, 5, "trunk drops wood");
+        assert_eq!(trunk.drop_chance_item_id, 321, "trunk can drop a sapling");
+        assert!(trunk.drop_chance_percent > 0);
+        let leaves = find("factuanti:tree_leaves");
+        assert_eq!(leaves.drop_item_id, 0, "leaves drop nothing direct");
+        assert_eq!(leaves.drop_chance_item_id, 321);
+        let sapling = find("factuanti:tree_sapling");
+        assert_eq!(sapling.drop_item_id, -1, "the sapling drops itself");
+        assert_eq!(sapling.drop_chance_item_id, -1, "no chance drop");
+    }
+
     // === F10 progression tiers (rule U3): the unlock_tier content values for
-    // the 23 player-placeable nodes. These lock the approved balance mapping
+    // the 24 player-placeable nodes. These lock the approved balance mapping
     // (guide 11b §F10) so a later change cannot silently re-gate content.
 
     /// The full approved mapping (name -> unlock_tier) for every placeable
@@ -709,6 +843,7 @@ mod tests {
             ("factuanti:chest", 0),
             ("factuanti:belt_mk1", 0),
             ("factuanti:power_pole", 0),
+            ("factuanti:tree_sapling", 0),
             // Tier 1 — steam/iron era (unlocked by M0 coal discovery).
             ("factuanti:generator_coal", 1),
             ("factuanti:steam_turbine", 1),

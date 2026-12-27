@@ -8,9 +8,10 @@ the shipped source (file:line citations in §6); where the build cannot complete
 guide says so explicitly (§5). The deeper Tier-3 acceptance (steam EU) is marked against what
 is playable now (§7).
 
-Scope: spawn → hand-gather → Tier-1 crafts → the smelt loop (generator → furnace, purifier
-for iron) → the first automation (miner + belt → chest). The game loads **no Lua mods** — all
-content is native Rust (`games/factuanti/game.conf`); the stock client stays unmodified.
+Scope: spawn → forest + hand-gather (wood, stone) → the wooden pickaxe → Tier-1 crafts → the
+smelt loop (generator → furnace, purifier for iron) → the first automation (miner + belt →
+chest). The game loads **no Lua mods** — all content is native Rust (`games/factuanti/game.conf`);
+the stock client stays unmodified.
 
 ---
 
@@ -43,50 +44,63 @@ none of them.)
 
 ### M1 — Spawn & read the land
 
-You spawn on the v6 surface (hills, riversides, caves). The bootstrap is **stone**: the
-surface is a thin dirt/grass layer over stone. No wood/trees exist — everything is mined by
-hand.
+You spawn on the v6 surface (hills, riversides, caves, **forests**). The bootstrap is
+**wood + stone**: the surface is a thin dirt/grass layer over stone, and the forested
+biomes grow trees (the v6 treegen places them through the `mapgen_tree` / `mapgen_leaves`
+aliases — `src/factuanti/node_registration.cpp`). Trees are hand-choppable; everything
+else is hand-mined. Water (sources and rivers) is NOT diggable — as in base Luanti
+(`diggable = false` on the liquid pods): it is scenery, not a resource, and digging a
+liquid source used to hang the stock client.
 
 Grounding: v6 mapgen + the Factuanti ore scatter (`src/mapgen/mapgen_v6.cpp:627` calls
-`placeAllOres`; deposits registered in `src/factuanti/ore_registration.cpp:20`).
+`placeAllOres`; deposits registered in `src/factuanti/ore_registration.cpp:20`) + the
+tree aliases (`src/factuanti/node_registration.cpp`, treegen contract in
+`src/mapgen/treegen.cpp:54`).
 
-### M2 — Hand-gather: stone, coal, iron
+### M2 — Hand-gather: wood, stone; the pickaxe opens the ore
 
-Punch/mine nodes with the bare hand — every Factuanti node is hand-diggable
-(`dig_immediate = 2`, i.e. 0.5 s per node; `src/nodedef.cpp:333` gives every registered node
-that group, and `src/network/serverpackethandler.cpp` routes Factuanti digs straight to the
-native bridge). Sustained mining is capped at ~2 nodes/s by the anti-cheat dig LagPool.
-
+- **Wood**: chop `factuanti:tree_trunk` by hand (0.5 s — wood is hand-diggable, it is
+  the bootstrap resource). Each trunk drop is `factuanti:wood` + a 15% sapling chance;
+  `factuanti:tree_leaves` drop a 10% sapling. Saplings replant the forest by hand.
 - **Stone**: digging terrain stone drops `factuanti:stone` (1 per node). Descend a shaft
   (dig the node under your feet, fall, repeat) — the dirt layer is 1–4 nodes, then stone.
-- **Coal / iron ore**: `factuanti:ore_coal` and `factuanti:ore_iron` are ORE SCATTER deposits
-  inside stone (`factory_rust/src/content/ores.rs:46` — coal y ∈ [-200, -5], ~1-in-384 per
-  node; iron y ∈ [-300, -10], ~1-in-512). Digging an ore node runs the F07 manual-dig
-  codec (`src/factuanti/factory_bridge.cpp:634`): the **node is kept** (it is a deposit, not
-  a block — you can mine the same node repeatedly) and the dig yields the **raw grade item**
-  (`factuanti:raw_coal_impure|normal|rich|pure`, `factuanti:raw_iron_ore_<grade>`, …) into
-  your inventory through the drained batch. The grade (purity) is per-deposit-position and
-  is revealed by the first dig's yield.
+  Stone/dirt/grass stay hand-mineable: they are the bootstrap terrain.
+- **The ore gate**: EVERY deposit (`factuanti:ore_*`) carries `dig_immediate = 0`
+  (`factory_rust/src/nodes.rs`) — the bare hand is refused ("not diggable with tool",
+  `src/tool.cpp` `getDigParams` + the engine dig checks). A **pickaxe** (wood → stone →
+  iron, `factory_rust/src/content/items.rs` `tool_spec`) opens the gate; the wooden
+  pickaxe (3 wood, shapeless) is the first real tool and the key to the first coal.
+- **Coal / iron ore**: with the pickaxe wielded, digging an ore node runs the F07
+  manual-dig codec (`src/factuanti/factory_bridge.cpp:660`): the **node is kept** (it is
+  a deposit, not a block — you can mine the same node repeatedly) and the dig yields the
+  **raw grade item** (`factuanti:raw_coal_impure|normal|rich|pure`,
+  `factuanti:raw_iron_ore_<grade>`, …) into your inventory through the drained batch.
+  The grade (purity) is per-deposit-position and is revealed by the first dig's yield.
+  The pickaxe wears down per dig (durability: `tool_uses`, engine wear formula); a
+  broken tool is removed.
 
 There is **no surface-exposed starter deposit** (§5): prospect by descending until the coal
 zone (y ≤ -5) and then the iron zone (y ≤ -10) put ore within reach.
 
 ### M3 — Craft the Tier-1 bootstrap
 
-Open the crafting grid (stock 3×3 player grid) and craft, from stone:
+Open the crafting grid (stock 3×3 player grid) and craft:
 
 | Item            | Input        | Notes                                   |
 |-----------------|--------------|-----------------------------------------|
+| `factuanti:pickaxe_wood`  | 3× wood | the first tool — opens the ore gate      |
 | `factuanti:furnace_mk1`   | 8× stone | smelting machine                        |
 | `factuanti:generator_coal`| 9× stone | coal-fired EU source (100 EU/tick)      |
 | `factuanti:purifier_mk1`  | 6× stone | raw ore → concentrate + gangue          |
 | `factuanti:chest`         | 4× stone | storage (input/output 8+8 lists)        |
+| `factuanti:pickaxe_stone` | 3× stone + 2× wood | faster + longer-lasting pickaxe |
+| `factuanti:pickaxe_iron`  | 3× iron ingot + 2× wood | M0+ (the ingot is a coal-era product) |
 
-Total: **27 stone**. The recipes are shapeless and match **per slot** (one stone per grid
-slot). The counts are tuned so every recipe has a **unique input multiset** — the engine
-resolves shapeless recipes by last-registration on a tie (`src/craftdef.cpp:1044`
-`getCraftResult`), so an ambiguous pair would make the earlier recipe uncraftable
-(`factory_rust/src/content/crafts.rs:52`, regression test
+The machine crafts total **27 stone**. The recipes are shapeless and match **per slot**
+(one input per grid slot). The counts are tuned so every recipe has a **unique input
+multiset** — the engine resolves shapeless recipes by last-registration on a tie
+(`src/craftdef.cpp:1044` `getCraftResult`), so an ambiguous pair would make the earlier
+recipe uncraftable (`factory_rust/src/content/crafts.rs:52`, regression test
 `early_game_recipes_have_unique_input_multisets`).
 
 The purifier is **required** for iron: the furnace consumes *purified concentrates*, never
@@ -107,7 +121,9 @@ raw ore (`factory_rust/src/content/recipes.rs:495`).
 4. **Fuel the generator** with your mined raw coal (any grade works — the fuel table weighs
    raw coal 1–4 heat by purity, `factory_rust/src/sim/machine.rs:152`; the generator burns
    4 heat/tick and produces 25 EU per heat, `factory_rust/src/sim/mod.rs`
-   `update_coal_generators`).
+   `update_coal_generators`). **Wood works too** (forest & tools wave): `factuanti:wood`
+   weighs 1 heat — 4 wood items per tick for the SAME 100 EU/tick (4× the consumption),
+   and `factuanti:charcoal` (furnace: 1 wood → 1 charcoal, 30 ticks) weighs 2.
 5. **Load the purifier** with 4 raw iron of one grade → one 60-tick batch → the concentrate
    (1–4 by grade) + gangue (the remainder).
 6. **Move one concentrate into the furnace** → 60 ticks → `factuanti:iron_ingot` in the
@@ -151,7 +167,8 @@ decrement, pipeline drained).
 ## 3. Machine reference (shipped values)
 
 - **Generator** (`generator_coal`): burns 4 heat/tick from its input; 25 EU per heat
-  (purified coal = 4 heat = 100 EU/tick; raw coal grades weigh 1–4 heat).
+  (purified coal = 4 heat = 100 EU/tick; raw coal grades weigh 1–4 heat; wood = 1 heat,
+  charcoal = 2 — same EU, faster consumption).
 - **Furnace** (`furnace_mk1`, 50 EU draw): `iron_ore → iron_ingot` (60 t),
   `copper_ore → copper_ingot` (60 t), `iron_ingot → iron_plate` (40 t),
   `copper_ingot → copper_plate` (40 t), `limestone → lime` (…); recipe list order is
@@ -184,11 +201,13 @@ bin/factuanti_e2e_driver --host 127.0.0.1 --port 30000 --name E2eDriver \
     --password <pw> --scenario survival_bootstrap --verbose
 ```
 
-- `survival_bootstrap` (`.kilo/plans/factuanti-early-gameplay-v6.md` increments 0/1):
-  hand-dig stone/coal/iron on a fresh v6 world (no `/give`), craft the four Tier-1 items
-  through the engine craft grid, place the machine stack, fuel the generator with mined raw
-  coal, purify a raw-iron batch and smelt the concentrate → ingot; conservation asserted at
-  every phase.
+- `survival_bootstrap` (`.kilo/plans/factuanti-early-gameplay-v6.md` increments 0/1 +
+  the forest & tools wave): hand-chop trees and craft the wooden pickaxe on a fresh v6
+  world (no `/give`), prove the ore gate (the bare hand is refused on ore), mine
+  coal/iron with the pickaxe, craft the four Tier-1 items through the engine craft grid,
+  place the machine stack, fuel the generator with mined raw coal, purify a raw-iron
+  batch and smelt the concentrate → ingot; conservation (stone + wood) and the pickaxe
+  wear asserted at every phase.
 - `survival_automation` (increment 2): miner over a deposit + belt line → chest; transport
   conservation asserted (chest == deposit decrement, pipeline drained).
 
@@ -202,9 +221,11 @@ contract: a row flips to EXECUTED only through a recorded run).
 1. **No surface-exposed starter deposit.** The ore scatter lives inside stone (coal
    y ∈ [-200, -5], iron y ∈ [-300, -10]); the bootstrap requires a prospecting descent.
    Surface-exposed starter ore is a design follow-up, not shipped.
-2. **Hand-dig pacing.** Every node is `dig_immediate = 2` (0.5 s) and the anti-cheat dig
-   LagPool caps sustained mining at ~2 nodes/s — a fuel-hungry bootstrap (an impure coal
-   deposit weighs 4× a pure one per heat) takes minutes of digging. Intentional balance,
+2. **Hand-dig pacing + the ore gate.** Terrain is `dig_immediate = 2` (0.5 s) and the
+   anti-cheat dig LagPool caps sustained mining at ~2 nodes/s — a fuel-hungry bootstrap
+   (an impure coal deposit weighs 4× a pure one per heat) takes minutes of digging.
+   Deposits are NOT hand-diggable (`dig_immediate = 0`): a pickaxe is required, so the
+   wooden pickaxe (3 wood) is a hard prerequisite of the first coal. Intentional balance,
    not a bug.
 3. **Journal poisoning after a failed batch.** A drained batch that prepares but fails its
    readback/CAS/save verification leaves its prepared record unresolved; the journal
@@ -238,9 +259,13 @@ contract: a row flips to EXECUTED only through a recorded run).
 | Claim | Grounding |
 |---|---|
 | v6 test world + commands | `util/factuanti_testworld.sh`, `CMakeLists.txt:412` |
+| Forest trees (v6 treegen + mapgen aliases) | `src/factuanti/node_registration.cpp` (aliases), `src/mapgen/treegen.cpp:54`, `src/mapgen/mapgen_v6.cpp:618` |
 | Ore deposits (9 types, scatter, depths, initial amounts) | `src/factuanti/ore_registration.cpp:20`, `factory_rust/src/content/ores.rs:46`, `src/mapgen/mg_ore.cpp` (OreScatter), `src/mapgen/mapgen_v6.cpp:627` |
-| Hand-diggable nodes (dig_immediate = 2) | `src/nodedef.cpp:333`, `src/factuanti/node_registration.cpp` |
-| Dig routing to the native bridge (no Lua fallback) | `src/network/serverpackethandler.cpp` (INTERACT_DIGGING_COMPLETED), `src/factuanti/factory_bridge.cpp:634` |
+| Hand-diggable terrain (dig_immediate = 2) | `src/nodedef.cpp:333`, `src/factuanti/node_registration.cpp` |
+| Ore gate (deposits dig_immediate = 0 → pickaxe required) | `factory_rust/src/nodes.rs`, `src/tool.cpp` `getDigParams`, `src/factuanti/factory_bridge.cpp` `digFactuantiNode` |
+| Pickaxe tool caps + durability (wear per dig) | `factory_rust/src/content/items.rs` `tool_spec`, `src/factuanti/node_registration.cpp`, `src/factuanti/factory_bridge.cpp` (wear) |
+| Wood/charcoal fuel (1/2 heat, same EU per heat) | `factory_rust/src/sim/machine.rs` `fuel_heat`, `factory_rust/src/sim/mod.rs` `energy_burn_plan` |
+| Dig routing to the native bridge (no Lua fallback) | `src/network/serverpackethandler.cpp` (INTERACT_DIGGING_COMPLETED), `src/factuanti/factory_bridge.cpp:660` |
 | F07 manual-dig yield (node kept, raw grade item, drained batch) | `factory_rust/src/sim/mod.rs` `dry_run_manual_dig`, `factory_rust/src/content/ores.rs` (`raw_item_name`) |
 | Tier-1 craft set (unique multisets) | `factory_rust/src/content/crafts.rs:52`, `src/factuanti/craft_registration.cpp` |
 | Shapeless per-slot matching + last-registration tie-break | `src/craftdef.cpp:1044` |
@@ -267,7 +292,8 @@ steam chain (boiler → steam turbine) is deeper progression (WP7+) that this sl
 touch. The early-game slice it builds on **is** playable now:
 
 - [x] **Stage 0 — Environment**: `make factuanti-testworld` + stock client connect (§1).
-- [x] **Stage 1 — Manual gathering**: stone/coal/iron by hand on v6 (M2) — Tier-2 proven
+- [x] **Stage 1 — Manual gathering**: wood by hand + stone; coal/iron with the wooden
+      pickaxe on v6 (M2), ore gate proven (bare hand refused) — Tier-2 proven
       (`survival_bootstrap`).
 - [x] **Stage 2 — Tier-1 crafts**: furnace/generator/purifier/chest from 27 stone (M3) —
       Tier-2 proven.

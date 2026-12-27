@@ -1271,9 +1271,11 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 							L"Inventory full — ore deposit left unchanged."));
 					SendInventory(player, true);
 				}
-				// RefusedEmpty / corrupt / non-committed: fail closed, no
-				// mutation, node kept — the fixup below reverts the predicted
-				// removal (no chat: not an inventory refusal).
+				// RefusedEmpty / RefusedNotDiggable / corrupt /
+				// non-committed: fail closed, no mutation, node kept — the
+				// fixup below reverts the predicted removal (no chat: not an
+				// inventory refusal; the ore gate mirrors the anti-cheat
+				// "not diggable with tool" silence above).
 			}
 #endif
 		}

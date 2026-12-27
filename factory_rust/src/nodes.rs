@@ -76,6 +76,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Recipe-machine inventory sizes are 4/4, matching the sim's durable
         // machine-inventory model (`Machine.input`/`output` are fixed
@@ -115,6 +116,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:assembler_mk1"),
@@ -144,6 +146,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Belts
         NodeDefPod {
@@ -174,6 +177,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Electricity
         NodeDefPod {
@@ -204,6 +208,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:generator_coal"),
@@ -233,6 +238,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Storage
         NodeDefPod {
@@ -263,6 +269,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 8,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Natural resource
         NodeDefPod {
@@ -293,6 +300,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 10,
+            dig_immediate: 0, // ore gate: pickaxe required
+            ..NodeDefPod::default()
         },
         // Minimal terrain (for mapgen — phases 0-3)
         //
@@ -320,6 +329,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Cobble: solid stone variant — the mapgen dungeon wall node
         // (mapgen_cobble). Mirrors stone (Normal, cracky 3, no item drop).
@@ -344,6 +354,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Lava: static liquid placeholder for mapgen caves
         // (mapgen_lava_source) — like water_source (Liquid drawtype, no fluid
@@ -369,6 +380,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 0,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:dirt"),
@@ -391,6 +403,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:dirt_with_grass"),
@@ -413,6 +426,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:sand"),
@@ -435,12 +449,18 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Water: static placeholder (liquid drawtype, no fluid simulation
         // in phases 0-3 — liquid_type stays LIQUID_NONE on the C++ side).
         NodeDefPod {
             name: store_string("factuanti:water_source"),
             description: store_string("Water"),
+            // Not diggable (base-Luanti semantics): digging a liquid source
+            // hung the stock client (liquid mesh rebuild on source removal);
+            // the native dig gate refuses water instead, hand nor tool.
+            diggable: false,
+            dig_immediate: 0,
             drawtype: NodeDrawType::Liquid,
             tiles: [tile("factuanti_water.png"); 6],
             is_ground_content: false,
@@ -459,10 +479,14 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 0,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:river_water_source"),
             description: store_string("River Water"),
+            // Not diggable, like water_source (above).
+            diggable: false,
+            dig_immediate: 0,
             drawtype: NodeDrawType::Liquid,
             tiles: [tile("factuanti_river_water.png"); 6],
             is_ground_content: false,
@@ -481,6 +505,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 0,
+            ..NodeDefPod::default()
         },
         // Fluids (phase 4b)
         //
@@ -509,6 +534,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:pump"),
@@ -538,6 +564,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:tank"),
@@ -560,6 +587,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: true, // level gauge (phase 5)
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:boiler"),
@@ -589,6 +617,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:steam_turbine"),
@@ -618,6 +647,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Advanced logistics (phase 5b)
         //
@@ -647,6 +677,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: true, // filter configuration (phase 5b)
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:merger"),
@@ -669,6 +700,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false, // no configuration
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:splitter"),
@@ -691,6 +723,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: true, // priority configuration (phase 5b)
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Resource deposits (phase 6)
         //
@@ -698,6 +731,12 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
         // drop_item_id: the ore item (content/items.rs registry). Actual
         // deposit generation + drill extraction are phase 6b — here:
         // definitions + manual mining (drops).
+        //
+        // Ore gate (forest & tools wave): EVERY deposit carries
+        // dig_immediate = 0 — the bare hand cannot mine ore (the engine
+        // getDigParams falls through to the wielded tool's group caps); a
+        // wooden pickaxe (or better) opens the gate. Terrain keeps the
+        // dig_immediate = 2 default (hand-mineable bootstrap).
         NodeDefPod {
             name: store_string("factuanti:ore_coal"),
             description: store_string("Coal Deposit"),
@@ -718,7 +757,9 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_input_size: 0,
             inventory_output_size: 0,
             has_formspec: false,
-            drop_item_id: 2, // coal
+            drop_item_id: 2,  // coal
+            dig_immediate: 0, // ore gate: pickaxe required
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:ore_copper"),
@@ -741,6 +782,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 11, // copper_ore
+            dig_immediate: 0, // ore gate: pickaxe required
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:ore_limestone"),
@@ -763,6 +806,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 12, // limestone
+            dig_immediate: 0, // ore gate: pickaxe required
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:ore_silica"),
@@ -785,6 +830,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 33, // silica
+            dig_immediate: 0, // ore gate: pickaxe required
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:ore_silver"),
@@ -807,6 +854,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 50, // silver_ore
+            dig_immediate: 0, // ore gate: pickaxe required
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:ore_gold"),
@@ -829,6 +878,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 70, // gold_ore
+            dig_immediate: 0, // ore gate: pickaxe required
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:ore_uranium"),
@@ -851,6 +902,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 80, // uranium_ore
+            dig_immediate: 0, // ore gate: pickaxe required
+            ..NodeDefPod::default()
         },
         // Phase 6 machines
         NodeDefPod {
@@ -874,6 +927,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:mixer"),
@@ -896,6 +950,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:refinery"),
@@ -918,6 +973,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:enricher"),
@@ -940,6 +996,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 4,
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Phase 6b: raw ore purifier — separates the useful concentrate
         // from crushed gangue (recipes: 4 raw -> concentrate + gangue).
@@ -967,6 +1024,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 4, // concentrate + gangue (separate slots)
             has_formspec: true,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         // Renewable energy (phase 6)
         //
@@ -996,6 +1054,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:wind_turbine"),
@@ -1018,6 +1077,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
         },
         NodeDefPod {
             name: store_string("factuanti:battery"),
@@ -1040,6 +1100,85 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: -1,
+            ..NodeDefPod::default()
+        },
+        // Forest & tools wave: trees. The v6 mapgen treegen places them
+        // through the mapgen_tree / mapgen_leaves / mapgen_apple aliases
+        // (registerContentAliases on the C++ side); the sapling is the
+        // player-placeable replant. Hand-diggable (dig_immediate = 2 —
+        // wood is the bootstrap resource, no tool required).
+        NodeDefPod {
+            name: store_string("factuanti:tree_trunk"),
+            description: store_string("Tree Trunk"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_tree_trunk.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 2,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 5,          // wood
+            drop_chance_item_id: 321, // sapling
+            drop_chance_percent: 15,
+            ..NodeDefPod::default()
+        },
+        NodeDefPod {
+            name: store_string("factuanti:tree_leaves"),
+            description: store_string("Tree Leaves"),
+            drawtype: NodeDrawType::Normal,
+            tiles: [tile("factuanti_tree_leaves.png"); 6],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 1,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 0,          // nothing (the sapling chance is the yield)
+            drop_chance_item_id: 321, // sapling
+            drop_chance_percent: 10,
+            ..NodeDefPod::default()
+        },
+        NodeDefPod {
+            name: store_string("factuanti:tree_sapling"),
+            description: store_string("Tree Sapling"),
+            drawtype: NodeDrawType::Plantlike,
+            tiles: [tile("factuanti_tree_sapling.png"); 6],
+            is_ground_content: false,
+            walkable: false,
+            light_propagates: true,
+            light_source: 0,
+            group_cracky: 1,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: -1, // the sapling itself
+            ..NodeDefPod::default()
         },
     ]
 }
@@ -1061,12 +1200,20 @@ pub fn get_item_definitions() -> Vec<ItemDefPod> {
         if node_registry.get(item.name).is_some() {
             continue; // node-backed: registered via the node path
         }
+        // Forest & tools wave: the pickaxes carry the engine tool
+        // capabilities (item_type = 1 → ITEM_TOOL on the C++ side, which
+        // builds the ToolCapabilities from these fields).
+        let tool = crate::content::items::tool_spec(item.name);
         defs.push(ItemDefPod {
             name: store_string(item.name),
             description: store_string(item.display_name),
             inventory_image: store_string(item.texture),
             stack_max: item.stack_max,
-            item_type: 0, // craft
+            item_type: if tool.is_some() { 1 } else { 0 },
+            tool_maxlevel: tool.map_or(0, |t| t.maxlevel),
+            tool_uses: tool.map_or(0, |t| t.uses),
+            tool_punch_interval: tool.map_or(0.0, |t| t.punch_interval),
+            tool_dig_times: tool.map_or([0.0; 5], |t| t.dig_times),
         });
     }
     defs

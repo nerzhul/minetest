@@ -546,5 +546,19 @@ pub fn load_all_recipes(items: &ItemRegistry) -> Vec<Recipe> {
         MachineType::Mixer,
     );
 
+    // Forest & tools wave: charcoal — the refined wood fuel (furnace).
+    // Wood burns at 1 heat (a quarter of purified coal: 4x the items per
+    // heat, the same EU per heat); charcoal concentrates it at 2 heat.
+    // APPENDED LAST: every machine recipe index above stays put (the e2e
+    // scenarios select recipes by their CHG index).
+    b.add(
+        "factuanti:wood",
+        1,
+        "factuanti:charcoal",
+        1,
+        30,
+        MachineType::Furnace,
+    );
+
     b.recipes
 }

@@ -137,6 +137,10 @@ pub const MINER_CYCLE_TICKS: u32 = 60;
 /// with a yield proportional to its purity.
 pub const ITEM_COAL: u16 = 2;
 
+// Forest & tools wave: wood and charcoal (content/items.rs registry).
+pub const ITEM_WOOD: u16 = 5;
+pub const ITEM_CHARCOAL: u16 = 9;
+
 // Phase 6b: fuel table (boiler).
 //
 // Heat units (purified coal equivalent = 4) produced per item unit. A boil
@@ -156,6 +160,12 @@ pub fn fuel_heat(item_id: u16) -> u32 {
         ITEM_RAW_COAL_RICH => 3,   // raw coal 75 %
         ITEM_RAW_COAL_NORMAL => 2, // raw coal 50 %
         ITEM_RAW_COAL_IMPURE => 1, // raw coal 25 %
+        // Forest & tools wave: wood burns at 1 heat — a quarter of purified
+        // coal, so a fueled machine consumes 4x the wood items per heat for
+        // the SAME EU output (EU_PER_FUEL_HEAT is unchanged); charcoal is
+        // the refined wood fuel at 2 heat.
+        ITEM_WOOD => 1,
+        ITEM_CHARCOAL => 2,
         _ => 0,
     }
 }

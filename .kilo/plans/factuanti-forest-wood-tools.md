@@ -6,6 +6,19 @@ deposit, wood/charcoal fuel, bootstrap + `SURVIVAL.md` + `survival_bootstrap` re
 (wood → pickaxe → coal, gate proven, wear observed). Phase 2 (diverse biomes) remains a
 separate follow-up decision (§3).
 
+**Post-wave fixes (2026-12-27):**
+- water/river water not diggable anymore (`diggable = false` + `dig_immediate = 0` on the
+  liquid pods, new `NodeDefPod.diggable` field) — digging a liquid source hung the stock
+  client; base-Luanti semantics restored. Water textures regenerated translucent (they
+  were opaque near-black RGB with no alpha channel).
+- world-storage FFI serialized (`STORAGE_LOCK`): the single rusqlite connection was used
+  concurrently by the server thread (block save) and Emerge threads (block load) →
+  "RefCell already mutably borrowed" panic/abort.
+- e2e harness survival seed pinned to 777 (verified forest-adjacent; random seeds could
+  spawn in treeless zones → flaky forest hunt); override via `FACTUANTI_SURVIVAL_SEED`.
+- driver fixes: true 3-node interaction reach (was over-estimated 6.5), hotbar compaction
+  (hotbar_itemcount = 8; stacks past slot 7 cannot be wielded), seek/chop robustness.
+
 **Goal:** make the world *boisé* (Luanti-style forests), add a wood-based early system and a
 tool progression, so the bootstrap becomes **gather wood → craft a wooden pickaxe → mine the
 first coal (→ M0 → Tier 1) → machines**. Wood becomes an alternative fuel: consumed ~4× faster

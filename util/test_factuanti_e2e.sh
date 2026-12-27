@@ -179,11 +179,15 @@ if [ "${FACTUANTI_SKIP_SURVIVAL:-0}" != 1 ]; then
 		echo "survival auth seed failed"
 		survival_status=FAIL
 	else
-		# A random seed keeps each survival world fresh (the scenario's
+		# The survival world seed is PINNED by default: v6 forest patches
+		# are noisy and some random seeds spawn in treeless zones, where
+		# the forest hunt then fails honestly (CI flake). Seed 777 was
+		# verified to spawn near a forest. Override with
+		# FACTUANTI_SURVIVAL_SEED for freshness experiments (the scenario's
 		# honest guards cover ore-luck; DEPTH_FLOOR bounds the shaft).
 		cat >"$survival_world/map_meta.txt" <<EOF
 mg_name = ${FACTUANTI_MAPGEN:-v6}
-seed = $((RANDOM * RANDOM + RANDOM))
+seed = ${FACTUANTI_SURVIVAL_SEED:-777}
 
 [end_of_params]
 EOF

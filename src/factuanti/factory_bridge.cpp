@@ -22,6 +22,7 @@
 #include "util/string.h"
 
 #include <cstring>
+#include <random>
 #include <stdexcept>
 
 namespace factuanti {
@@ -676,6 +677,42 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 
 	const IItemDefManager *itemdef = env->getGameDef()->getItemDefManager();
 
+	// --- Forest & tools wave: the engine dig rules gate Factuanti nodes -----
+	// getDigParams decides diggability from the node groups (the ore
+	// deposits carry dig_immediate = 0) and the wielded tool's group caps;
+	// a dig that is not diggable with the tool NOR the bare hand is refused
+	// before any mutation — the ore gate (pickaxe required) is authoritative
+	// on this native path in every mode (the multiplayer anti-cheat path
+	// already refuses such digs before the call). The engine wear formula
+	// (DigParams.wear) is applied to the wielded tool on success only.
+	ItemStack selected_item, hand_item;
+	const ItemStack tool_item =
+			digger->getWieldedItem(&selected_item, &hand_item);
+	const ToolCapabilities &toolcap =
+			tool_item.getToolCapabilities(itemdef, &hand_item);
+	DigParams dig_params = getDigParams(ndef->get(node).groups,
+			&toolcap, tool_item.wear);
+	if (!dig_params.diggable) {
+		// The engine fallback: the bare hand.
+		dig_params = getDigParams(ndef->get(node).groups,
+				&hand_item.getToolCapabilities(itemdef));
+	}
+	if (!dig_params.diggable) {
+		infostream << "Factuanti: dig refused — " << name << " at ("
+				<< pos.X << "," << pos.Y << "," << pos.Z
+				<< ") is not diggable with the wielded tool" << std::endl;
+		return FactuantiDigResult::RefusedNotDiggable;
+	}
+	// Tool wear: the wielded pickaxe loses durability per successful dig;
+	// a tool that overflows its wear is removed by ItemStack::addWear.
+	auto apply_tool_wear = [&]() {
+		if (dig_params.wear > 0 && !selected_item.empty()) {
+			if (selected_item.addWear(
+					static_cast<s32>(dig_params.wear), itemdef))
+				digger->setWieldedItem(selected_item);
+		}
+	};
+
 	// --- Ore deposits: the locked drained batch is the single authority -----
 	// F07: the manual dig routes through `factory_batch_prepare_locked` /
 	// `factory_batch_commit_locked` under `SimWriteTransaction`. Rust owns the
@@ -728,8 +765,11 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 		// keeps the node — fail closed.
 		switch (outcome.manual_dig_decision) {
 		case 1: // Extract
-			if (committed)
+			if (committed) {
+				// The pickaxe wore down on this dig (forest & tools wave).
+				apply_tool_wear();
 				return FactuantiDigResult::OreExtracted;
+			}
 			break; // planned but not committed: fail closed, node kept.
 		case 2: // RefusedInventoryFull
 			return FactuantiDigResult::RefusedInventoryFull;
@@ -766,6 +806,36 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 		warningstream << "Factuanti: dig drop '" << drop_name
 				<< "' is not a known item" << std::endl;
 	}
+
+	// Chance drop (forest & tools wave: tree trunk/leaves → sapling):
+	// rolled per dig, same inventory path as the main drop.
+	if (info->drop_chance_percent > 0 &&
+			info->drop_chance_item_id > 0 && bridge) {
+		const std::string chance_name =
+				bridge->itemIdToName(info->drop_chance_item_id);
+		if (!chance_name.empty() && itemdef->isKnown(chance_name)) {
+			static thread_local std::mt19937 chance_rng{
+					std::random_device{}()};
+			std::uniform_int_distribution<u32> roll(0, 99);
+			if (roll(chance_rng) < info->drop_chance_percent) {
+				const ItemStack drop_stack(chance_name, 1, 0, itemdef);
+				Inventory *inv = digger->getInventory();
+				if (inv) {
+					const ItemStack leftover =
+							inv->addItem("main", drop_stack);
+					if (!leftover.empty()) {
+						warningstream << "Factuanti: inventory full while "
+								<< "digging " << name << " — "
+								<< leftover.count << " " << chance_name
+								<< " lost" << std::endl;
+					}
+				}
+			}
+		}
+	}
+
+	// The dig succeeded: the wielded tool wore down (pickaxe durability).
+	apply_tool_wear();
 
 	return FactuantiDigResult::Dug;
 }

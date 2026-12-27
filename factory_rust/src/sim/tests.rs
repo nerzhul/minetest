@@ -3436,6 +3436,59 @@ fn fuel_table_purity_yield() {
     assert_eq!(fuel_heat(ITEM_RAW_COAL_IMPURE), 1);
     assert_eq!(fuel_heat(999), 0, "item non combustible");
     assert_eq!(BOIL_FUEL_HEAT, 4, "1 ébullition = 1 équivalent charbon");
+    // Forest & tools wave: wood burns at 1 heat (a quarter of purified coal
+    // — 4x the items per heat, the SAME EU per heat), charcoal at 2.
+    assert_eq!(fuel_heat(super::machine::ITEM_WOOD), 1);
+    assert_eq!(fuel_heat(super::machine::ITEM_CHARCOAL), 2);
+}
+
+#[test]
+fn wood_burns_four_items_per_boil_same_heat_as_coal() {
+    // The burn PLAN is the fuel decision: the same 4-heat budget consumes
+    // 4 wood items (1 heat each) where purified coal consumes 1 (4 heat) —
+    // identical EU output (heat * EU_PER_FUEL_HEAT), 4x the consumption
+    // ("wood burns faster", same generator power).
+    use super::machine::{Machine, ITEM_CHARCOAL, ITEM_WOOD};
+    let mut wood_machine = Machine::new(bp(0, 0, 0), MachineType::Generator);
+    wood_machine.input[0] = ItemStack {
+        item_id: ITEM_WOOD,
+        count: 16,
+    };
+    let wood_plan = super::energy_burn_plan(&wood_machine, BOIL_FUEL_HEAT);
+    let wood_burned: u32 = wood_plan.iter().map(|&(_, _, c)| c as u32).sum();
+    let wood_heat: u32 = wood_plan
+        .iter()
+        .map(|&(_, item, c)| fuel_heat(item) * c as u32)
+        .sum();
+    assert_eq!(wood_burned, 4, "4 wood items per 4-heat boil");
+    assert_eq!(wood_heat, BOIL_FUEL_HEAT, "the plan delivers the budget");
+
+    let mut coal_machine = Machine::new(bp(0, 0, 0), MachineType::Generator);
+    coal_machine.input[0] = ItemStack {
+        item_id: ITEM_COAL,
+        count: 16,
+    };
+    let coal_plan = super::energy_burn_plan(&coal_machine, BOIL_FUEL_HEAT);
+    let coal_burned: u32 = coal_plan.iter().map(|&(_, _, c)| c as u32).sum();
+    let coal_heat: u32 = coal_plan
+        .iter()
+        .map(|&(_, item, c)| fuel_heat(item) * c as u32)
+        .sum();
+    assert_eq!(coal_burned, 1, "1 coal item per 4-heat boil");
+    assert_eq!(
+        coal_heat, wood_heat,
+        "identical heat per boil = identical EU"
+    );
+
+    // Charcoal: 2 items for the boil (the refined wood fuel, heat 2).
+    let mut charcoal_machine = Machine::new(bp(0, 0, 0), MachineType::Generator);
+    charcoal_machine.input[0] = ItemStack {
+        item_id: ITEM_CHARCOAL,
+        count: 16,
+    };
+    let charcoal_plan = super::energy_burn_plan(&charcoal_machine, BOIL_FUEL_HEAT);
+    let charcoal_burned: u32 = charcoal_plan.iter().map(|&(_, _, c)| c as u32).sum();
+    assert_eq!(charcoal_burned, 2, "2 charcoal items per 4-heat boil");
 }
 
 #[test]

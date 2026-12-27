@@ -106,6 +106,10 @@ pub unsafe extern "C" fn factory_world_map_save_block(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     if data.is_null() != (len == 0) {
         return ERR_INVALID;
     }
@@ -131,6 +135,10 @@ pub unsafe extern "C" fn factory_world_map_load_block(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     match h.storage.load_block(x, y, z) {
         Ok(Some(bytes)) => {
             if bytes.len() > out_cap {
@@ -164,6 +172,10 @@ pub unsafe extern "C" fn factory_world_map_delete_block(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     match h.storage.delete_block(x, y, z) {
         Ok(true) => OK,
         Ok(false) => ABSENT,
@@ -188,6 +200,10 @@ pub unsafe extern "C" fn factory_world_map_list_blocks(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let blocks = match h.storage.list_blocks() {
         Ok(b) => b,
         Err(_) => return ERR_IO,
@@ -229,6 +245,10 @@ pub unsafe extern "C" fn factory_world_modstorage_set(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(modname) = c_str(modname) else {
         return ERR_INVALID;
     };
@@ -259,6 +279,10 @@ pub unsafe extern "C" fn factory_world_modstorage_get(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(modname) = c_str(modname) else {
         return ERR_INVALID;
     };
@@ -299,6 +323,10 @@ pub unsafe extern "C" fn factory_world_modstorage_has(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(modname) = c_str(modname) else {
         return ERR_INVALID;
     };
@@ -325,6 +353,10 @@ pub unsafe extern "C" fn factory_world_modstorage_remove(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(modname) = c_str(modname) else {
         return ERR_INVALID;
     };
@@ -349,6 +381,10 @@ pub unsafe extern "C" fn factory_world_modstorage_remove_mod(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(modname) = c_str(modname) else {
         return ERR_INVALID;
     };
@@ -444,6 +480,10 @@ pub unsafe extern "C" fn factory_world_modstorage_list_mods(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     if out.is_null() {
         return ERR_INVALID;
     }
@@ -558,6 +598,10 @@ pub unsafe extern "C" fn factory_world_modstorage_get_entries(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(modname) = c_str(modname) else {
         return ERR_INVALID;
     };
@@ -660,6 +704,10 @@ pub unsafe extern "C" fn factory_world_modstorage_get_keys(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(modname) = c_str(modname) else {
         return ERR_INVALID;
     };
@@ -711,6 +759,10 @@ pub unsafe extern "C" fn factory_world_auth_get(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(name) = c_str(name) else {
         return ERR_INVALID;
     };
@@ -899,6 +951,10 @@ pub unsafe extern "C" fn factory_world_auth_delete(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(name) = c_str(name) else {
         return ERR_INVALID;
     };
@@ -919,6 +975,10 @@ pub unsafe extern "C" fn factory_world_auth_list_names(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     if out.is_null() {
         return ERR_INVALID;
     }
@@ -939,6 +999,10 @@ pub unsafe extern "C" fn factory_world_auth_reload(handle: *mut WorldHandle) -> 
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     h.storage.reload();
     OK
 }
@@ -1074,6 +1138,10 @@ pub unsafe extern "C" fn factory_world_player_remove(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(name) = c_str(name) else {
         return ERR_INVALID;
     };
@@ -1094,6 +1162,10 @@ pub unsafe extern "C" fn factory_world_player_list(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     if out.is_null() {
         return ERR_INVALID;
     }
@@ -1267,6 +1339,10 @@ pub unsafe extern "C" fn factory_world_player_load(
     let Some(h) = handle.as_ref() else {
         return ERR_INVALID;
     };
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread and the Emerge
+    // threads both call these entries.
+    let _storage_guard = super::storage_lock();
     let Some(name) = c_str(name) else {
         return ERR_INVALID;
     };

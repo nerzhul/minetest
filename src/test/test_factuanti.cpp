@@ -66,17 +66,40 @@ static_assert(offsetof(SimDeltaPod, payload) == 16,
 		"ABI: SimDeltaPod::payload offset");
 static_assert(sizeof(SimItemStackPod) == 4, "ABI: SimItemStackPod");
 
-// NodeDefPod (phase 1 + groupes factory_fluid/logistics phases 4b/5b) :
-// 152 octets (les champs i16 absorbent le padding), group_factory_fluid à
-// l'offset 134, group_factory_logistics à l'offset 136 (mesuré côté Rust
-// #[repr(C)]).
-static_assert(sizeof(NodeDefPod) == 152, "ABI: NodeDefPod");
+// NodeDefPod (phase 1 + groupes factory_fluid/logistics phases 4b/5b +
+// forest & tools wave dig_immediate/drop_chance) : 160 octets (les champs
+// i16 absorbent le padding), group_factory_fluid à l'offset 134,
+// group_factory_logistics à l'offset 136, drop_item_id à l'offset 150
+// (mesuré côté Rust #[repr(C)] — dig_pod_layout).
+static_assert(sizeof(NodeDefPod) == 160, "ABI: NodeDefPod");
+static_assert(offsetof(NodeDefPod, diggable) == 157,
+		"ABI: NodeDefPod::diggable offset");
 static_assert(offsetof(NodeDefPod, group_factory_fluid) == 134,
 		"ABI: NodeDefPod::group_factory_fluid offset");
 static_assert(offsetof(NodeDefPod, group_factory_logistics) == 136,
 		"ABI: NodeDefPod::group_factory_logistics offset");
 static_assert(offsetof(NodeDefPod, drop_item_id) == 150,
 		"ABI: NodeDefPod::drop_item_id offset (phase 6)");
+static_assert(offsetof(NodeDefPod, dig_immediate) == 152,
+		"ABI: NodeDefPod::dig_immediate offset (forest & tools)");
+static_assert(offsetof(NodeDefPod, drop_chance_item_id) == 154,
+		"ABI: NodeDefPod::drop_chance_item_id offset (forest & tools)");
+static_assert(offsetof(NodeDefPod, drop_chance_percent) == 156,
+		"ABI: NodeDefPod::drop_chance_percent offset (forest & tools)");
+
+// ItemDefPod (forest & tools wave : tool_maxlevel/tool_uses/
+// tool_punch_interval/tool_dig_times après item_type) : 56 octets.
+static_assert(sizeof(ItemDefPod) == 56, "ABI: ItemDefPod");
+static_assert(offsetof(ItemDefPod, item_type) == 28,
+		"ABI: ItemDefPod::item_type offset");
+static_assert(offsetof(ItemDefPod, tool_maxlevel) == 29,
+		"ABI: ItemDefPod::tool_maxlevel offset");
+static_assert(offsetof(ItemDefPod, tool_uses) == 30,
+		"ABI: ItemDefPod::tool_uses offset");
+static_assert(offsetof(ItemDefPod, tool_punch_interval) == 32,
+		"ABI: ItemDefPod::tool_punch_interval offset");
+static_assert(offsetof(ItemDefPod, tool_dig_times) == 36,
+		"ABI: ItemDefPod::tool_dig_times offset");
 
 // Ore PODs (F07): the C++ mirrors in ore_registration.h must match the Rust
 // #[repr(C)] layout (guarded by pod_layout_matches_cpp_abi on the Rust side).

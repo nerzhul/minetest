@@ -367,7 +367,7 @@ private:
 		const v3f position = m_pos;
 		const v3f speed(0, 0, 0);
 		const s32 pitch = m_pitch;
-		const s32 yaw = 0;
+		const s32 yaw = m_yaw;
 		const u32 key_pressed = 0;
 		const u8 fov = static_cast<u8>(
 				std::fmin(255.0f, 72.0f * (M_PI / 180.0f) * 80.0f));
@@ -714,7 +714,26 @@ private:
 		if (it == m_block_nodes.end())
 			return CONTENT_IGNORE;
 		const u32 i = static_cast<u32>(offset.Z) * MAP_BLOCKSIZE *
-						MAP_BLOCKSIZE +
+				MAP_BLOCKSIZE +
+				static_cast<u32>(offset.Y) * MAP_BLOCKSIZE +
+				static_cast<u32>(offset.X);
+		if (i >= it->second.size())
+			return CONTENT_IGNORE;
+		return it->second[i];
+	}
+
+	/// The parsed-block mirror content at `pos` WITHOUT the optimistic
+	/// prediction overlay — the server-truth view used to recheck a dig
+	/// that yielded nothing (the overlay holds the driver's own prediction).
+	content_t parsedContentAt(const v3s16 &pos) const
+	{
+		v3s16 block, offset;
+		getContainerPosWithOffset(pos, MAP_BLOCKSIZE, block, offset);
+		const auto it = m_block_nodes.find(block);
+		if (it == m_block_nodes.end())
+			return CONTENT_IGNORE;
+		const u32 i = static_cast<u32>(offset.Z) * MAP_BLOCKSIZE *
+				MAP_BLOCKSIZE +
 				static_cast<u32>(offset.Y) * MAP_BLOCKSIZE +
 				static_cast<u32>(offset.X);
 		if (i >= it->second.size())
@@ -760,12 +779,17 @@ private:
 	/// the node-extent tolerance (2.6 nodes) of the eye position (feet +
 	/// (0.5, 1.625, 0.5)). A small safety margin keeps the approximation
 	/// conservative: d^2 <= 42 node^2 (the exact bound is 43.56).
+	/// Server-true reach: the anti-cheat interact check allows
+	/// `getToolRange() + 2.6 * BS` = 4 + 26 = 30 engine units (BS=10 here)
+	/// = 3.0 nodes from the eye position to the pointed node corner. The
+	/// old 42 (6.5 nodes) over-estimated it: digs beyond the server reach
+	/// are refused ("too far") and the node prediction fixup oscillates.
 	bool reachableFromFeet(const v3s16 &feet, const v3s16 &pos) const
 	{
 		const f32 dx = pos.X - feet.X - 0.5f;
 		const f32 dy = pos.Y - feet.Y - 1.625f;
 		const f32 dz = pos.Z - feet.Z - 0.5f;
-		return dx * dx + dy * dy + dz * dz <= 42.0f;
+		return dx * dx + dy * dy + dz * dz <= 7.84f;
 	}
 
 	/// The node position the driver currently stands in (the feet node of
@@ -808,12 +832,15 @@ private:
 
 	/// Mirror of Client::interact with a digging action (the pointed node
 	/// rides in the packet; the server anti-cheat pairs START and
-	/// COMPLETED on the same position).
-	void sendInteractDig(u8 action, const PointedThing &pointed)
+	/// COMPLETED on the same position). The wield index selects the hotbar
+	/// slot the server resolves as the wielded item for this interaction
+	/// (0 = the bare hand; the ore gate needs the pickaxe slot).
+	void sendInteractDig(u8 action, const PointedThing &pointed,
+			u16 wield_index = 0)
 	{
 		NetworkPacket pkt(TOSERVER_INTERACT, 1 + 2 + 0);
 		pkt << action;
-		pkt << (u16) 0 /* wield index: the empty-hand slot */;
+		pkt << wield_index;
 
 		std::ostringstream pointed_os(std::ios::binary);
 		pointed.serialize(pointed_os);
@@ -845,17 +872,18 @@ private:
 	/// prediction the stock client applies, corrected by the server's
 	/// ADDNODE fixup when the dig was refused or the node is kept (F07).
 	DigOutcome digNodeAt(const v3s16 &pos, u32 pacing_ms = 560,
-			std::map<std::string, u32> *delta_out = nullptr)
+			std::map<std::string, u32> *delta_out = nullptr,
+			u16 wield_index = 0)
 	{
 		const PointedThing pointed(pos, pos + v3s16(0, 1, 0), pos,
 				v3f(0, 0, 0), v3f(0, 1, 0), /*box_id=*/0, /*distSq=*/0.0f,
 				PointabilityType::POINTABLE_NOT);
 		m_digs_sent++;
-		sendInteractDig(INTERACT_START_DIGGING, pointed);
+		sendInteractDig(INTERACT_START_DIGGING, pointed, wield_index);
 		pumpFor(pacing_ms);
 		const std::map<std::string, u32> before = mainListTotals();
 		const content_t content_before = nodeContentAt(pos);
-		sendInteractDig(INTERACT_DIGGING_COMPLETED, pointed);
+		sendInteractDig(INTERACT_DIGGING_COMPLETED, pointed, wield_index);
 		// Optimistic prediction (stock-client behaviour): the node is air
 		// until the server corrects it.
 		applyNodeAt(pos, CONTENT_AIR);
@@ -1194,9 +1222,13 @@ private:
 					"factuanti:refinery", "factuanti:enricher",
 					"factuanti:solar_panel", "factuanti:wind_turbine",
 					"factuanti:battery", "factuanti:power_pole",
-					"factuanti:ore_limestone", "factuanti:ore_silica",
-					"factuanti:ore_silver", "factuanti:ore_gold",
-					"factuanti:ore_uranium", "air"})
+				"factuanti:ore_limestone", "factuanti:ore_silica",
+				"factuanti:ore_silver", "factuanti:ore_gold",
+				"factuanti:ore_uranium",
+				// Forest & tools wave: the trees (the survival bootstrap
+				// hunts trunks and chops them).
+				"factuanti:tree_trunk", "factuanti:tree_leaves",
+				"factuanti:tree_sapling", "air"})
 				m_content_ids[name] = m_nodedef->getId(name);
 			m_got_nodedef = true;
 			log("NODEDEF: factuanti:chest content id=" +
@@ -1476,7 +1508,15 @@ private:
 			const v3s16 feet = feetNode();
 			std::vector<v3s16> coal_nodes = scanReachable(feet, coal_ore_id, 4);
 			if (!coal_nodes.empty()) {
-				const std::string yielded = mineOreNode(coal_nodes[0], 1);
+				// The ore gate (forest & tools wave): the bare hand cannot
+				// mine ore — wield the wooden pickaxe for the coal dig.
+				const s16 pick = ensureWoodenPickaxe();
+				if (pick < 0) {
+					log("M0: no wooden pickaxe for the ore gate");
+					return false;
+				}
+				const std::string yielded = mineOreNode(coal_nodes[0], 1,
+						static_cast<u16>(pick));
 				if (!yielded.empty()) {
 					// M0 fires from the F07 commit; give check_milestones
 					// (server-side, next poll) a moment before the caller
@@ -1731,7 +1771,7 @@ private:
 		//    MEET_ADDNODE map-edit event the native placement raised).
 		const v3s16 feet = floatToInt(m_spawn_pos, BS);
 		m_expect_place_pos = feet;
-		const s16 chest_slot = mainSlotOf("factuanti:chest");
+		const s16 chest_slot = ensureHotbarSlot("factuanti:chest");
 		if (chest_slot < 0)
 			return fail("chest vanished from the inventory after giveme");
 		const bool confirmed = placeNode(static_cast<u16>(chest_slot), feet,
@@ -1849,8 +1889,8 @@ private:
 		// Place both machines (authoritative ADDNODE confirmations). The
 		// wield slot is resolved by name (the inventory may carry leftovers
 		// from earlier scenarios).
-		const s16 gen_slot = mainSlotOf("factuanti:generator_coal");
-		const s16 furn_slot = mainSlotOf("factuanti:furnace_mk1");
+		const s16 gen_slot = ensureHotbarSlot("factuanti:generator_coal");
+		const s16 furn_slot = ensureHotbarSlot("factuanti:furnace_mk1");
 		if (gen_slot < 0 || furn_slot < 0)
 			return fail("machine items vanished from the inventory");
 		if (!placeNode(static_cast<u16>(gen_slot), feet,
@@ -2143,6 +2183,109 @@ private:
 
 	/// Collect the reachable node positions of a content id near the feet
 	/// (parsed blocks within one block of the feet), nearest first.
+	/// Count of a content id across the whole parsed mirror (diagnostic:
+	/// the forest hunt logs it to tell "no tree streamed" from "no tree
+	/// generated").
+	u32 mirrorCount(content_t id) const
+	{
+		u32 n = 0;
+		for (const auto &entry : m_block_nodes)
+			for (u16 c : entry.second)
+				if (c == id)
+					n++;
+		return n;
+	}
+
+	/// Nearest node of a content id across the whole parsed mirror
+	/// (CONTENT_IGNORE when none streamed yet) — the forest hunt seeks
+	/// toward it: the server streams blocks inside the sight cone, so a
+	/// trunk seen at distance is walkable-to even when out of reach.
+	/// Trunk bases grow at ground + 1..+4: the first pass keeps only the
+	/// ground-level band (a canopy node 8 nodes above the feet is not
+	/// walkable-to); the unrestricted pass is the fallback.
+	v3s16 nearestMirrorNode(content_t id, const v3s16 &from,
+			bool banded = true,
+			const std::vector<v3s16> *exclude = nullptr) const
+	{
+		v3s16 best{-32768, -32768, -32768};
+		f32 best_d2 = 1e30f;
+		for (u32 pass = 0; pass < 2; pass++) {
+			if (pass == 1 && !banded)
+				break;
+			const bool banded_pass = banded && pass == 0;
+			best_d2 = 1e30f;
+			best = v3s16{-32768, -32768, -32768};
+			for (const auto &entry : m_block_nodes) {
+				const v3s16 &block = entry.first;
+				const std::vector<u16> &contents = entry.second;
+				for (u32 i = 0; i < contents.size(); i++) {
+					if (contents[i] != id)
+						continue;
+					const u32 lz = i / (MAP_BLOCKSIZE * MAP_BLOCKSIZE);
+					const u32 ly = (i / MAP_BLOCKSIZE) % MAP_BLOCKSIZE;
+					const u32 lx = i % MAP_BLOCKSIZE;
+					const v3s16 pos(block.X * MAP_BLOCKSIZE +
+									static_cast<s16>(lx),
+							block.Y * MAP_BLOCKSIZE +
+									static_cast<s16>(ly),
+							block.Z * MAP_BLOCKSIZE +
+									static_cast<s16>(lz));
+					if (exclude &&
+							std::find(exclude->begin(), exclude->end(),
+									pos) != exclude->end())
+						continue; // poisoned (ghost) trunk
+					const s32 dy = pos.Y - from.Y;
+					if (banded_pass && (dy < -1 || dy > 5))
+						continue; // canopy: not walkable-to from here
+					const f32 fdx = static_cast<f32>(pos.X - from.X);
+					const f32 fdy = static_cast<f32>(dy);
+					const f32 fdz = static_cast<f32>(pos.Z - from.Z);
+					const f32 d2 = fdx * fdx + fdy * fdy + fdz * fdz;
+					if (d2 < best_d2) {
+						best_d2 = d2;
+						best = pos;
+					}
+				}
+			}
+			if (best.X != -32768)
+				break;
+		}
+		return best;
+	}
+
+	/// Declare a walk toward a mirror target: 3 nodes on the dominant
+	/// horizontal axis plus a vertical step when the target sits outside
+	/// the reach band (forests grow on higher terrain). Axes the player is
+	/// already adjacent on are not walked (a target 1-2 nodes away would
+	/// otherwise limit-cycle the walk across it); the vertical step closes
+	/// the height gap until the target is inside the hand reach. The server
+	/// is non-physical for players — declared moves are the driver's only
+	/// locomotion, exactly like its fall declarations.
+	void walkToward(const v3s16 &target)
+	{
+		const v3s16 feet = feetNode();
+		const s32 dx = target.X - feet.X;
+		const s32 dz = target.Z - feet.Z;
+		const s32 dy = target.Y - feet.Y;
+		if (dy > 2)
+			m_pos.Y += 2 * BS;
+		else if (dy < 0)
+			m_pos.Y -= 2 * BS;
+		if (std::abs(dx) > 2 || std::abs(dz) > 2) {
+			v3s16 dir;
+			if (std::abs(dx) >= std::abs(dz))
+				dir = v3s16(dx >= 0 ? 1 : -1, 0, 0);
+			else
+				dir = v3s16(0, 0, dz >= 0 ? 1 : -1);
+			m_pos.X += dir.X * 3 * BS;
+			m_pos.Z += dir.Z * 3 * BS;
+		}
+		sendPlayerPos();
+		pumpFor(600);
+		sendPlayerPos();
+		pumpFor(600);
+	}
+
 	std::vector<v3s16> scanReachable(const v3s16 &feet, content_t id,
 			u32 max_results = 12) const
 	{
@@ -2242,14 +2385,32 @@ private:
 	/// Mine a KEPT ore node `digs` times (F07: the node persists; every dig
 	/// yields one raw unit through the drained batch + an inventory resync).
 	/// The first dig's inventory delta reveals the raw grade item
-	/// (e.g. factuanti:raw_coal_normal). Returns the observed raw item name
-	/// ("" when no yield was observed).
-	std::string mineOreNode(const v3s16 &pos, u32 digs)
+	/// (e.g. factuanti:raw_coal_normal). `wield_index` selects the hotbar
+	/// slot of the wielded tool — the ore gate (forest & tools wave) needs
+	/// the pickaxe slot; 0 (the bare hand) is refused on ore. Returns the
+	/// observed raw item name ("" when no yield was observed).
+	std::string mineOreNode(const v3s16 &pos, u32 digs,
+			u16 wield_index = 0)
 	{
+		// The tool dig is paced for the engine dig time (the wooden
+		// pickaxe mines ore in 1.2 s); the bare hand keeps the 0.5 s
+		// dig_immediate pacing.
+		const u32 pacing = wield_index != 0 ? 1100 : 560;
 		std::string yield_item;
 		for (u32 i = 0; i < digs; i++) {
 			std::map<std::string, u32> delta;
-			const DigOutcome outcome = digNodeAt(pos, 560, &delta);
+			DigOutcome outcome = DigOutcome::Uncertain;
+			// A dig refused by the anti-cheat LagPool ("too fast") keeps the
+			// node and yields nothing — wait for the pool to recover and
+			// retry (bounded: an honest blocker, never a bypass).
+			for (u32 attempt = 0; attempt < 3; attempt++) {
+				outcome = digNodeAt(pos, pacing, &delta, wield_index);
+				if (outcome == DigOutcome::Kept && delta.empty()) {
+					pumpFor(1200);
+					continue;
+				}
+				break;
+			}
 			if (outcome != DigOutcome::Kept) {
 				// The node did not stay (removed or uncertain): the deposit
 				// node is gone — stop mining it.
@@ -2333,16 +2494,23 @@ private:
 	/// F09 Tier-2 survival acquisition scenario: the early-game loop with
 	/// NO /give, NO creative and NO direct FFI — the stock client's
 	/// survival path on a v6 world:
+	///   0. hand-chop tree trunks (wood is hand-diggable; the dig drops
+	///      factuanti:wood + a sapling chance) and craft the wooden
+	///      pickaxe (wood x3) — the tool that opens the ore gate;
 	///   1. hand-dig stone/terrain while descending a shaft (the dig drop
-	///      path) and fall-predict like the stock client;
-	///   2. find + mine the coal/iron deposits (F07 manual-dig yield through
-	///      the drained batch; the ore nodes are KEPT);
+	///      path) and fall-predict like the stock client; prove the ore
+	///      gate at the first coal node (the bare hand is refused, the
+	///      pickaxe mines);
+	///   2. find + mine the coal/iron deposits WITH THE PICKAXE (F07
+	///      manual-dig yield through the drained batch; the ore nodes are
+	///      KEPT);
 	///   3. craft the Tier-1 bootstrap through the engine craft grid
 	///      (furnace + generator + purifier + chest from 27 stone) and place
 	///      the machine stack;
 	///   4. power the furnace with MINED raw coal, purify the raw iron and
 	///      smelt the concentrate -> ingot;
-	///   5. conservation asserted at every phase.
+	///   5. conservation asserted at every phase (stone, wood, purifier
+	///      batch, furnace, generator fuel) + the pickaxe wear.
 	int runSurvivalBootstrap()
 	{
 		const auto t_start = std::chrono::steady_clock::now();
@@ -2350,7 +2518,7 @@ private:
 		// (each paced by the anti-cheat dig LagPool) and runs two 60-tick
 		// machine cycles. An impure coal deposit weighs 3-4x the digs of a
 		// rich one, so the budget covers the worst plausible grade.
-		const auto t_deadline = t_start + std::chrono::minutes(20);
+		const auto t_deadline = t_start + std::chrono::minutes(28);
 
 		if (!connectAndJoin())
 			return 1;
@@ -2384,13 +2552,248 @@ private:
 					std::to_string(gen_id) + " furn=" +
 					std::to_string(furn_id) + " purif=" +
 					std::to_string(purif_id) + " chest=" +
-					std::to_string(chest_id));
+					std::to_string(chest_id) + " trunk=" +
+					std::to_string(contentId("factuanti:tree_trunk")) +
+					" leaves=" +
+					std::to_string(contentId("factuanti:tree_leaves")) +
+					" sapling=" +
+					std::to_string(contentId("factuanti:tree_sapling")));
 
 		log("survival: spawn claimed at (" + std::to_string(m_pos.X) + "," +
 				std::to_string(m_pos.Y) + "," + std::to_string(m_pos.Z) +
 				") feet=(" + std::to_string(feetNode().X) + "," +
 				std::to_string(feetNode().Y) + "," +
 				std::to_string(feetNode().Z) + ")");
+
+		// --- Phase 0: the forest & the first tool (forest & tools wave) ----
+		// The bootstrap starts with WOOD: hand-chop tree trunks (wood is
+		// hand-diggable; the dig drops factuanti:wood + a sapling chance),
+		// craft the wooden pickaxe (wood x3) — the tool that opens the ore
+		// gate. The gate itself (the bare hand cannot mine ore) is proven
+		// in phase 1 at the first coal node, before the pickaxe touches it.
+		const content_t trunk_id = contentId("factuanti:tree_trunk");
+		if (trunk_id == CONTENT_IGNORE)
+			return fail("survival: tree_trunk missing from nodedef");
+		const std::string WOOD = "factuanti:wood";
+		const std::string PICK = "factuanti:pickaxe_wood";
+		const u32 WOOD_TARGET = 3; // the wooden pickaxe recipe
+
+		u32 digs = 0;
+		const u32 wood_at_join = mainItemCount(WOOD);
+		u32 wood_chopped = 0;
+		u32 wood_consumed = 0;
+
+		if (mainItemCount(PICK) >= 1) {
+			log("survival: wooden pickaxe already held — skipping the "
+					"forest phase");
+		} else {
+			std::vector<v3s16> trunks;
+			// Seek loop: scan for reachable trunks; when none is reachable
+			// but trunks were STREAMED (the mirror), walk toward the
+			// nearest one (dominant axis, 3 nodes per step); when nothing
+			// was streamed yet, sweep the view (the server sends blocks
+			// only inside the sight cone) and rotate the walk direction to
+			// discover the forest.
+			const v3s16 walk_dirs[4] = {
+				v3s16(1, 0, 0), v3s16(0, 0, 1), v3s16(-1, 0, 0),
+				v3s16(0, 0, -1),
+			};
+			u32 stall_steps = 0;
+			for (u32 step = 0; step < 96 && trunks.empty(); step++) {
+				const v3s16 feet = feetNode();
+				trunks = scanReachable(feet, trunk_id, 4);
+				if (!trunks.empty())
+					break;
+				const v3s16 target = nearestMirrorNode(trunk_id, feet);
+				if (target.X != -32768) {
+					if (step % 8 == 0)
+						log("hunt: step " + std::to_string(step) +
+								" feet=(" + std::to_string(feet.X) + "," +
+								std::to_string(feet.Y) + "," +
+								std::to_string(feet.Z) + ") toward (" +
+								std::to_string(target.X) + "," +
+								std::to_string(target.Y) + "," +
+								std::to_string(target.Z) + ") — mirror "
+								"trunks=" +
+								std::to_string(mirrorCount(trunk_id)));
+					const v3s16 before = feet;
+					walkToward(target);
+					const v3s16 after = feetNode();
+					if (after == before) {
+						// No progress: the target is adjacent but out of
+						// reach (or stale) — detour along the leg direction
+						// to break the limit cycle.
+						if (++stall_steps >= 6) {
+							stall_steps = 0;
+							const v3s16 dir = walk_dirs[(step / 24) % 4];
+							m_pos.X += dir.X * 3 * BS;
+							m_pos.Z += dir.Z * 3 * BS;
+							sendPlayerPos();
+							pumpFor(600);
+							sendPlayerPos();
+							pumpFor(600);
+						}
+					} else {
+						stall_steps = 0;
+					}
+					if (step % 8 == 0) {
+						const v3s16 done = feetNode();
+						log("hunt: step " + std::to_string(step) +
+								" walked to (" + std::to_string(done.X) +
+								"," + std::to_string(done.Y) + "," +
+								std::to_string(done.Z) + ")");
+					}
+				} else {
+					// Nothing streamed yet: sweep the view every 2nd step
+					// and walk a 72-node leg per direction (the stream
+					// radius is ~32 nodes — a forest beyond it is only
+					// discovered by walking into it).
+					if (step % 2 == 0) {
+						for (s32 yaw : {0, 9000, 18000, 27000}) {
+							m_yaw = yaw;
+							m_pitch = 1500; // slightly up: trunk bases
+							sendPlayerPos();
+							pumpFor(120);
+							sendPlayerPos();
+							pumpFor(120);
+						}
+						m_yaw = 0;
+						trunks = scanReachable(feet, trunk_id, 4);
+						if (!trunks.empty())
+							break;
+						if (nearestMirrorNode(trunk_id, feet).X != -32768)
+							continue; // next step seeks it
+					}
+					const v3s16 dir = walk_dirs[(step / 24) % 4];
+					m_pos.X += dir.X * 3 * BS;
+					m_pos.Z += dir.Z * 3 * BS;
+					sendPlayerPos();
+					pumpFor(600);
+					sendPlayerPos();
+					pumpFor(600);
+				}
+			}
+			if (trunks.empty()) {
+				record(false, elapsedMsSince(t_start), "survival-bootstrap",
+						"phase=forest failure=\"no wood within the hunt "
+						"budget\"");
+				return fail("survival: no forest near spawn (hunt budget "
+						"exhausted)");
+			}
+			log("survival: forest found — chopping trunks");
+
+			// (b) Chop: dig trunks by hand until the wood target. A tree
+			// is taller than the hand reach: when no trunk is in reach but
+			// trunks were streamed, walk toward the nearest one and keep
+			// chopping. A dig that yields no wood at a trunk node poisons
+			// it (the mirror view can be stale — the server already removed
+			// the node) and the loop moves on.
+			u32 rounds = 0;
+			u32 chop_stall = 0;
+			std::vector<v3s16> poisoned;
+			while (mainItemCount(WOOD) - wood_at_join < WOOD_TARGET &&
+					rounds < 60) {
+				rounds++;
+				const v3s16 feet = feetNode();
+				std::vector<v3s16> live;
+				for (const v3s16 &p : scanReachable(feet, trunk_id, 12))
+					if (std::find(poisoned.begin(), poisoned.end(), p) ==
+							poisoned.end())
+						live.push_back(p);
+				if (live.empty()) {
+					const v3s16 target = nearestMirrorNode(trunk_id, feet,
+							true, &poisoned);
+					if (target.X == -32768) {
+						log("chop: no streamed trunk left — mirror trunks=" +
+								std::to_string(mirrorCount(trunk_id)));
+						break;
+					}
+					log("chop: round " + std::to_string(rounds) +
+							" seek to (" + std::to_string(target.X) + "," +
+							std::to_string(target.Y) + "," +
+							std::to_string(target.Z) + ")");
+					const v3s16 before = feet;
+					walkToward(target);
+					if (feetNode() == before && ++chop_stall >= 4) {
+						// Stalled next to the target: it is a ghost (the
+						// server removed it, the mirror did not refresh) —
+						// poison it and seek the next trunk.
+						chop_stall = 0;
+						poisoned.push_back(target);
+					} else if (feetNode() != before) {
+						chop_stall = 0;
+					}
+					continue;
+				}
+				std::map<std::string, u32> delta;
+				const content_t content_before = nodeContentAt(live[0]);
+				const DigOutcome outcome =
+						digNodeAt(live[0], 560, &delta);
+				digs++;
+				const auto wood_it = delta.find(WOOD);
+				const u32 wood_gain = wood_it == delta.end() ? 0 :
+						wood_it->second;
+				wood_chopped += wood_gain;
+				log("chop: round " + std::to_string(rounds) + " at (" +
+						std::to_string(live[0].X) + "," +
+						std::to_string(live[0].Y) + "," +
+						std::to_string(live[0].Z) + ") content " +
+						std::to_string(content_before) + "->" +
+						std::to_string(nodeContentAt(live[0])) +
+						" outcome=" +
+						(outcome == DigOutcome::Removed ? "Removed" :
+							outcome == DigOutcome::Kept ? "Kept" :
+							"Uncertain") + " wood=+" +
+						std::to_string(wood_gain) + " held=" +
+						std::to_string(mainItemCount(WOOD)));
+				if (outcome != DigOutcome::Removed)
+					log("warning: trunk dig at (" +
+							std::to_string(live[0].X) + "," +
+							std::to_string(live[0].Y) + "," +
+							std::to_string(live[0].Z) +
+							") kept/uncertain");
+				if (wood_gain == 0) {
+					// Suspected ghost: the server resends dirty blocks only
+					// inside the sight cone — sweep the view and re-read the
+					// mirror before trusting it. If the node is gone there,
+					// the dig simply missed; otherwise poison it.
+					for (s32 yaw : {0, 9000, 18000, 27000}) {
+						m_yaw = yaw;
+						sendPlayerPos();
+						pumpFor(120);
+					}
+					m_yaw = 0;
+					if (parsedContentAt(live[0]) != trunk_id)
+						continue;
+					poisoned.push_back(live[0]);
+					pumpFor(800);
+				}
+			}
+				if (mainItemCount(WOOD) - wood_at_join < WOOD_TARGET) {
+					record(false, elapsedMsSince(t_start),
+							"survival-bootstrap",
+							"phase=forest failure=\"not enough wood after "
+							"chopping\"");
+					return fail("survival: chopped wood but not enough (" +
+							std::to_string(
+									mainItemCount(WOOD) - wood_at_join) +
+							" of " + std::to_string(WOOD_TARGET) + ")");
+				}
+
+			// (c) Craft the wooden pickaxe (wood x3, shapeless).
+			if (!craftItem(PICK, WOOD, WOOD_TARGET))
+				return fail("survival: wooden pickaxe craft failed");
+			wood_consumed = WOOD_TARGET;
+			log("survival: crafted the wooden pickaxe (" +
+					std::to_string(mainItemCount(WOOD)) + " wood left, " +
+					std::to_string(
+							mainItemCount("factuanti:tree_sapling")) +
+					" saplings)");
+		}
+		// The descent looks straight down again (the forest phase swept
+		// the view horizontally to stream the trunk bases).
+		m_pitch = 9000;
+		m_yaw = 0;
 
 		// --- Phase 1: descent + acquisition ------------------------------
 		// Targets: 27 stone (furnace 8 + generator 9 + purifier 6 + chest
@@ -2406,7 +2809,7 @@ private:
 		// safety net should the generator run dry before the ingot.
 		const u32 STONE_TARGET = 27;
 		const u32 IRON_BATCH = 4;
-		const u32 COAL_BUDGET_HEAT = 600; // 120 machine ticks + idle burn
+		const u32 COAL_BUDGET_HEAT = 450; // generator fuel for the smelt phase
 		const u32 MAX_DIGS = 1200;
 		const s16 DEPTH_FLOOR = -60; // honest stop: no infinite shaft
 
@@ -2414,7 +2817,6 @@ private:
 		// resumed run may carry stock from an earlier session).
 		const u32 stone_at_join = mainItemCount("factuanti:stone");
 		u32 stone_mined = 0;
-		u32 digs = 0;
 		u32 coal_need = 0; // feed budget in raw units (0 = grade unknown)
 		u32 coal_target = 0; // feed budget + reserve (mining target)
 		std::string coal_grade_item;
@@ -2425,6 +2827,8 @@ private:
 		std::string coal_sig; // last logged (grade, need) signature
 		u32 iron_mined = 0;
 		std::string iron_grade_item;
+		bool gate_proven = false;  // ore gate proof (first coal node)
+		bool wear_checked = false; // tool wear observation (first pickaxe yield)
 		bool phase1_ok = true;
 		std::string phase1_reason = "targets met";
 
@@ -2484,11 +2888,58 @@ private:
 					if (coalProbed(pos))
 						continue;
 					coal_probed.push_back(pos);
-					const std::string yielded = mineOreNode(pos, 1);
+					// THE GATE PROOF (forest & tools wave): the bare hand
+					// cannot mine ore — the dig is refused (anti-cheat
+					// "not diggable with tool"), the deposit is kept and
+					// no raw item yields. Proven once, on the first coal
+					// node, before the pickaxe touches it.
+					if (!gate_proven) {
+						std::map<std::string, u32> gate_delta;
+						const DigOutcome gate = digNodeAt(pos, 560,
+								&gate_delta,
+								static_cast<u16>(emptyHandSlot()));
+						digs++;
+						bool refused = gate == DigOutcome::Kept;
+						for (const auto &entry : gate_delta)
+							if (entry.first.rfind("factuanti:raw_", 0) == 0)
+								refused = false;
+						if (!refused) {
+							phase1_ok = false;
+							phase1_reason =
+									"ore gate broken: the bare hand mined ore";
+							break;
+						}
+						gate_proven = true;
+						log("survival: ore gate proven — the bare hand "
+								"cannot mine ore (dig refused, deposit "
+								"kept)");
+					}
+					const s16 pick = ensureHotbarSlot(PICK);
+					if (pick < 0) {
+						phase1_ok = false;
+						phase1_reason = "wooden pickaxe vanished";
+						break;
+					}
+					const std::string yielded = mineOreNode(pos, 1,
+							static_cast<u16>(pick));
 					digs++;
 					progressed = true;
 					if (yielded.empty())
 						continue;
+					// Tool wear (forest & tools wave): the pickaxe lost
+					// durability on this ore dig — the worn stack resyncs
+					// with the yield.
+					if (!wear_checked) {
+						wear_checked = true;
+						const u32 wear = mainItemWear(PICK);
+						if (wear == 0) {
+							phase1_ok = false;
+							phase1_reason = "tool wear not observed";
+							break;
+						}
+						log("survival: pickaxe wear observed (" +
+								std::to_string(wear) + ")");
+					}
 					const u32 heat = coalHeatOf(yielded);
 					if (heat == 0)
 						continue;
@@ -2525,9 +2976,16 @@ private:
 					}
 					const u32 have = coalGradeUnits();
 					if (have < coal_target) {
-						const u32 more = coal_target - have;
-						mineOreNode(coal_best_pos, more);
-						digs += more;
+						const s16 pick = ensureHotbarSlot(PICK);
+						if (pick < 0) {
+							phase1_ok = false;
+							phase1_reason = "wooden pickaxe vanished";
+						} else {
+							const u32 more = coal_target - have;
+							mineOreNode(coal_best_pos, more,
+									static_cast<u16>(pick));
+							digs += more;
+						}
 					}
 					progressed = true;
 				}
@@ -2538,9 +2996,16 @@ private:
 				std::vector<v3s16> iron_nodes =
 						scanReachable(feet, iron_ore_id, 4);
 				if (!iron_nodes.empty()) {
+					const s16 pick = ensureHotbarSlot(PICK);
+					if (pick < 0) {
+						phase1_ok = false;
+						phase1_reason = "wooden pickaxe vanished";
+						break;
+					}
 					const u32 batch = IRON_BATCH - iron_mined;
 					const std::string yielded =
-							mineOreNode(iron_nodes[0], batch);
+							mineOreNode(iron_nodes[0], batch,
+									static_cast<u16>(pick));
 					digs += batch;
 					if (!yielded.empty()) {
 						iron_grade_item = yielded;
@@ -2755,10 +3220,10 @@ private:
 				std::to_string(gen_pos.Y) + "," +
 				std::to_string(gen_pos.Z) + ")");
 
-		const s16 gen_slot = mainSlotOf("factuanti:generator_coal");
-		const s16 furn_slot = mainSlotOf("factuanti:furnace_mk1");
-		const s16 purif_slot = mainSlotOf("factuanti:purifier_mk1");
-		const s16 chest_slot = mainSlotOf("factuanti:chest");
+		const s16 gen_slot = ensureHotbarSlot("factuanti:generator_coal");
+		const s16 furn_slot = ensureHotbarSlot("factuanti:furnace_mk1");
+		const s16 purif_slot = ensureHotbarSlot("factuanti:purifier_mk1");
+		const s16 chest_slot = ensureHotbarSlot("factuanti:chest");
 		if (gen_slot < 0 || furn_slot < 0 || purif_slot < 0 ||
 				chest_slot < 0)
 			return fail("survival: a crafted machine vanished from the "
@@ -2940,6 +3405,16 @@ private:
 					std::to_string(m_stone_dug) + " left=" +
 					std::to_string(stone_left) + " consumed=" +
 					std::to_string(stone_consumed);
+		// Wood (forest & tools wave): everything chopped was either held or
+		// consumed by the wooden pickaxe craft — the sapling chance drops
+		// are extra and never counted here.
+		const u32 wood_left = mainItemCount("factuanti:wood");
+		if (wood_at_join + wood_chopped != wood_left + wood_consumed)
+			conservation_error = "wood conservation broken: join=" +
+					std::to_string(wood_at_join) + " chopped=" +
+					std::to_string(wood_chopped) + " left=" +
+					std::to_string(wood_left) + " consumed=" +
+					std::to_string(wood_consumed);
 		// Purifier batch: 4 raw -> concentrate + gangue (the grade yield
 		// table: impure 1+3, normal 2+2, rich 3+1, pure 4+0).
 		if (concentrate_total + gangue_total != IRON_BATCH)
@@ -2965,6 +3440,10 @@ private:
 				"stone_mined=" + std::to_string(stone_mined) +
 				" stone_dug=" + std::to_string(m_stone_dug) +
 				" stone_left=" + std::to_string(stone_left) +
+				" wood_chopped=" + std::to_string(wood_chopped) +
+				" wood_left=" + std::to_string(wood_left) +
+				" gate_proven=" + (gate_proven ? "1" : "0") +
+				" wear=" + std::to_string(mainItemWear(PICK)) +
 				" coal_grade='" + coal_grade_item + "'" +
 				" coal_fed=" + std::to_string(coal_fed_total) +
 				" coal_left=" + std::to_string(gen_coal_left) +
@@ -3172,10 +3651,10 @@ private:
 		// the belt's target before the belt exists. Every candidate position
 		// must be KNOWN and clearable (a kept ore node blocks it — the
 		// combination is skipped, never blind-dug into).
-		const s16 miner_slot = mainSlotOf("factuanti:miner_mk1");
-		const s16 belt_slot = mainSlotOf("factuanti:belt_mk1");
-		const s16 chest_slot = mainSlotOf("factuanti:chest");
-		const s16 gen_slot = mainSlotOf("factuanti:generator_coal");
+		const s16 miner_slot = ensureHotbarSlot("factuanti:miner_mk1");
+		const s16 belt_slot = ensureHotbarSlot("factuanti:belt_mk1");
+		const s16 chest_slot = ensureHotbarSlot("factuanti:chest");
+		const s16 gen_slot = ensureHotbarSlot("factuanti:generator_coal");
 		if (miner_slot < 0 || belt_slot < 0 || chest_slot < 0 ||
 				gen_slot < 0)
 			return fail("automation: a given machine vanished from the "
@@ -3635,7 +4114,7 @@ private:
 			};
 			bool place_ok = true;
 			for (const Place &pl : places) {
-				const s16 slot = mainSlotOf(pl.name);
+				const s16 slot = ensureHotbarSlot(pl.name);
 				if (slot < 0) {
 					log("steam_slice: '" + std::string(pl.name) +
 							"' vanished from the inventory");
@@ -3803,7 +4282,7 @@ private:
 		// --- Locked placement refused at ceiling 0 ------------------------
 		if (!giveItem("factuanti:furnace_mk1", 1))
 			return fail("f10_gates: furnace item not received");
-		const s16 furn_slot = mainSlotOf("factuanti:furnace_mk1");
+		const s16 furn_slot = ensureHotbarSlot("factuanti:furnace_mk1");
 		if (furn_slot < 0)
 			return fail("f10_gates: the furnace item vanished");
 		const v3s16 feet = feetNode();
@@ -3868,7 +4347,7 @@ private:
 
 		// --- The same placement now succeeds --------------------------------
 		// The refused placement left the item in the inventory.
-		const s16 furn_slot2 = mainSlotOf("factuanti:furnace_mk1");
+		const s16 furn_slot2 = ensureHotbarSlot("factuanti:furnace_mk1");
 		if (furn_slot2 < 0)
 			return fail("f10_gates: the furnace item vanished after M0");
 		v3s16 placed{0, 0, 0};
@@ -3965,6 +4444,114 @@ private:
 				return static_cast<s16>(i);
 		}
 		return -1;
+	}
+
+	/// Move a main-list stack between slots (the stock drag&drop equivalent)
+	/// and let the mirror resync.
+	bool moveMainSlot(s16 from, s16 to, u32 count)
+	{
+		sendInventoryActionMove(playerLocation(), "main", from,
+				playerLocation(), "main", to,
+				static_cast<u16>(count));
+		pumpFor(600);
+		return true;
+	}
+
+	/// The hotbar slot holding `name`, compacted into the hotbar when the
+	/// stack landed past it. hotbar_itemcount is 8 while the main list is
+	/// longer: a stack beyond slot 7 cannot be wielded (the server ignores
+	/// out-of-hotbar wield indices), so placement and mining with it would
+	/// silently fail. Empty hotbar slots take the stack; when none is free a
+	/// foreign occupant is parked at the stack's old slot first (swap).
+	s16 ensureHotbarSlot(const std::string &name)
+	{
+		const s16 hotbar = 8;
+		s16 slot = mainSlotOf(name);
+		if (slot < 0)
+			return -1;
+		if (slot < hotbar)
+			return slot;
+		const InventoryList *main = m_inventory.getList("main");
+		if (!main)
+			return -1;
+		s16 target = -1;
+		for (s16 i = 0; i < hotbar; i++) {
+			if (main->getItem(i).count == 0) {
+				target = i;
+				break;
+			}
+		}
+		if (target < 0) {
+			for (s16 i = 0; i < hotbar; i++) {
+				if (main->getItem(i).count > 0 &&
+						main->getItem(i).name != name) {
+					target = i;
+					break;
+				}
+			}
+			if (target < 0)
+				return -1;
+			moveMainSlot(target, slot, main->getItem(target).count);
+		}
+		const u32 count = main->getItem(slot).count;
+		if (count == 0)
+			return -1;
+		moveMainSlot(slot, target, count);
+		slot = mainSlotOf(name);
+		return (slot >= 0 && slot < hotbar) ? slot : -1;
+	}
+
+	/// A hotbar slot holding NOTHING — the true bare hand. Wield index 0 is
+	/// hotbar slot 0, which the bootstrap fills with the wooden pickaxe; the
+	/// ore-gate proof must dig with an actually empty slot or it proves the
+	/// pickaxe, not the hand.
+	s16 emptyHandSlot() const
+	{
+		const InventoryList *main = m_inventory.getList("main");
+		if (!main)
+			return 0;
+		const u32 hotbar = 8;
+		const u32 lim = std::min<u32>(main->getSize(), hotbar);
+		for (u32 i = 0; i < lim; i++) {
+			if (main->getItem(i).count == 0)
+				return static_cast<s16>(i);
+		}
+		for (u32 i = lim; i < main->getSize(); i++) {
+			if (main->getItem(i).count == 0)
+				return static_cast<s16>(i);
+		}
+		return static_cast<s16>(main->getSize() - 1);
+	}
+
+	/// Wear of the named item's stack in the main list (0 when absent).
+	/// The tool-wear observation: the server writes the worn stack back to
+	/// the main list (ItemStack::addWear + setWieldedItem) and resyncs it.
+	u32 mainItemWear(const std::string &name) const
+	{
+		const InventoryList *main = m_inventory.getList("main");
+		if (!main)
+			return 0;
+		for (u32 i = 0; i < main->getSize(); i++) {
+			const ItemStack &stack = main->getItem(i);
+			if (stack.count > 0 && stack.name == name)
+				return stack.wear;
+		}
+		return 0;
+	}
+
+	/// The wooden pickaxe slot for the ore gate (forest & tools wave): the
+	/// bare hand cannot mine ore, so the M0-firing scenarios wield the
+	/// pickaxe for the coal dig — /give it when the inventory lacks one
+	/// (these scenarios already /give their materials; the pickaxe is the
+	/// tier-0 bootstrap tool). Returns -1 when unavailable.
+	s16 ensureWoodenPickaxe()
+	{
+		s16 slot = ensureHotbarSlot("factuanti:pickaxe_wood");
+		if (slot >= 0)
+			return slot;
+		if (!giveItem("factuanti:pickaxe_wood", 1))
+			return -1;
+		return ensureHotbarSlot("factuanti:pickaxe_wood");
 	}
 
 	/// /giveme an item and wait until the main list holds at least `count`
@@ -4233,6 +4820,7 @@ private:
 	/// survival scenarios look DOWN while descending (a real digger does —
 	/// the blocks under the feet are otherwise never sent).
 	s32 m_pitch = 0;
+	s32 m_yaw = 0;
 	bool m_got_privileges = false;
 	std::set<std::string> m_privileges;
 	Inventory m_inventory{nullptr};

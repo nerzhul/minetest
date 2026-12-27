@@ -96,6 +96,17 @@ extern "C" void nodeRegisterCallback(const NodeDefPod *pod)
 	f.light_propagates = pod->light_propagates;
 	f.light_source = pod->light_source;
 
+	// Forest & tools wave: the bare-hand dig gate. The ContentFeatures
+	// constructor defaults every node to dig_immediate = 2 (hand-diggable);
+	// the ore deposits carry 0 from Rust — getDigParams then falls through
+	// to the wielded tool's group caps, so a pickaxe is required to mine
+	// them (the engine "not diggable with tool" check).
+	f.groups["dig_immediate"] = pod->dig_immediate;
+	// The liquids carry diggable = false: the native "not diggable at all"
+	// switch (base-Luanti semantics — water is not diggable, hand nor tool;
+	// digging a liquid source used to hang the stock client).
+	f.diggable = pod->diggable;
+
 	// Groupes
 	if (pod->group_cracky != 0)
 		f.groups["cracky"] = pod->group_cracky;
@@ -148,6 +159,8 @@ extern "C" void nodeRegisterCallback(const NodeDefPod *pod)
 		info.inventory_output_size = pod->inventory_output_size;
 		info.has_formspec = pod->has_formspec;
 		info.drop_item_id = pod->drop_item_id;
+		info.drop_chance_item_id = pod->drop_chance_item_id;
+		info.drop_chance_percent = pod->drop_chance_percent;
 
 		// Chaque node est aussi un item (comme core.register_node en Lua) :
 		// type ITEM_NODE, sans inventory_image (le client rend le node
@@ -211,6 +224,32 @@ extern "C" void itemRegisterCallback(const ItemDefPod *pod)
 	// 0 = item normal (craft), 1 = outil, 2 = module (→ craft)
 	def.type = (pod->item_type == 1) ? ITEM_TOOL : ITEM_CRAFT;
 
+	// Forest & tools wave: the pickaxes carry the engine tool capabilities
+	// — group caps for "cracky" (the ore deposits, rating 3) and
+	// "dig_immediate" (the terrain nodes, rating 2 — the cap shortens the
+	// 0.5 s hand dig too), with the tier maxlevel and the durability (uses;
+	// the engine wear formula applies it per dig). The ItemDefinition owns
+	// the heap-allocated capabilities (deleted by its destructor;
+	// registerItem copies them).
+	if (pod->tool_maxlevel > 0) {
+		ToolGroupCap cap;
+		cap.maxlevel = pod->tool_maxlevel;
+		cap.uses = pod->tool_uses;
+		for (int rating = 1; rating <= 4; rating++) {
+			const float t = pod->tool_dig_times[rating];
+			if (t > 0.0f)
+				cap.times.emplace_back(rating, t);
+		}
+		if (!cap.times.empty()) {
+			ToolGCMap groupcaps;
+			groupcaps["cracky"] = cap;
+			groupcaps["dig_immediate"] = cap;
+			def.tool_capabilities = new ToolCapabilities(
+					pod->tool_punch_interval, /*max_drop_level=*/3,
+					groupcaps);
+		}
+	}
+
 	g_itemdef_target->registerItem(def);
 	g_items_registered++;
 
@@ -247,6 +286,15 @@ u32 registerContentAliases(IWritableItemDefManager *itemdef)
 	// (flat) n'utilise que stone + water ; on couvre aussi les alias de
 	// base (Mapgen), de la rivière et des grottes/donjons v6 (lava_source,
 	// cobble) pour les mapgens terrain.
+	//
+	// Forest & tools wave: the TREE aliases the v6 treegen resolves
+	// (make_tree / make_jungletree / make_pine_tree — without them the v6
+	// world logs "Treegen: Mapgen alias 'mapgen_tree' is invalid!" and
+	// grows no trees). Phase 1: a single species — every forested biome
+	// shares the same Factuanti trunk/leaves pair (diverse biomes via
+	// mgv7/BiomeManager are the phase-2 decision). mapgen_apple (the v6
+	// apple-tree fruit node) is an extra leaves node: no fruit node in
+	// phase 1.
 	static const struct {
 		const char *alias;
 		const char *target;
@@ -259,6 +307,13 @@ u32 registerContentAliases(IWritableItemDefManager *itemdef)
 		{"mapgen_sand",              "factuanti:sand"},
 		{"mapgen_lava_source",       "factuanti:lava_source"},
 		{"mapgen_cobble",            "factuanti:cobble"},
+		{"mapgen_tree",              "factuanti:tree_trunk"},
+		{"mapgen_leaves",            "factuanti:tree_leaves"},
+		{"mapgen_apple",             "factuanti:tree_leaves"},
+		{"mapgen_jungletree",        "factuanti:tree_trunk"},
+		{"mapgen_jungleleaves",      "factuanti:tree_leaves"},
+		{"mapgen_pine_tree",         "factuanti:tree_trunk"},
+		{"mapgen_pine_needles",      "factuanti:tree_leaves"},
 	};
 
 	u32 count = 0;

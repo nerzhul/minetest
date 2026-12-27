@@ -81,6 +81,22 @@ pub struct WorldStorage {
     conn: Connection,
 }
 
+/// Serializes access to the single sqlite connection. rusqlite's Connection
+/// is !Sync (its internal RefCell panics — "already mutably borrowed" — on
+/// concurrent borrows) and the engine calls the storage FFI from several
+/// threads at once: the server thread saves blocks on unload / players on
+/// shutdown while the Emerge threads load blocks. Without this lock a save
+/// racing a load aborts the process.
+pub static STORAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take the storage serialization guard (poison-tolerant: a poisoned lock
+/// still serializes instead of cascading the failure).
+pub fn storage_lock() -> std::sync::MutexGuard<'static, ()> {
+    STORAGE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl WorldStorage {
     /// Open (creating on a fresh world) the unified `<world>/world.sqlite`,
     /// apply the durability pragmas, and create the combined schema

@@ -21,6 +21,56 @@ pub struct GameItem {
     pub tier: u8,
 }
 
+/// Tool capabilities of a pickaxe (forest & tools wave). The engine
+/// `getDigParams` maps these to dig time and wear:
+/// - leveldiff = maxlevel - node level (0 for Factuanti nodes); a group cap
+///   with maxlevel >= leveldiff makes the node diggable, and leveldiff > 1
+///   divides the dig time (the tier speed-up).
+/// - wear per dig = 65536 / (uses * 3^leveldiff) (the engine formula); a
+///   tool that overflows its wear is removed.
+/// - `dig_times` feeds BOTH the "cracky" cap (the ore deposits, rating 3)
+///   and the "dig_immediate" cap (the terrain nodes, rating 2 — the cap
+///   shortens the 0.5 s hand dig too).
+#[derive(Clone, Copy, Debug)]
+pub struct ToolSpec {
+    pub maxlevel: u8,
+    pub uses: u16,
+    pub punch_interval: f32,
+    /// Dig time (seconds) per node group rating — index = rating (0..=4).
+    pub dig_times: [f32; 5],
+}
+
+/// The tool spec of an item name (None for a plain item). The single source
+/// for the C++ ToolCapabilities build (nodes.rs get_item_definitions).
+pub fn tool_spec(name: &str) -> Option<ToolSpec> {
+    match name {
+        // Wood: leveldiff 1 (no division) — 0.45 s terrain (vs 0.5 hand),
+        // 0.9 s ore; 300 uses (900 effective digs at leveldiff 1: a tool
+        // lasts a whole early-game session, then breaks).
+        "factuanti:pickaxe_wood" => Some(ToolSpec {
+            maxlevel: 1,
+            uses: 300,
+            punch_interval: 0.6,
+            dig_times: [0.0, 1.2, 0.45, 0.9, 0.9],
+        }),
+        // Stone: leveldiff 2 (times / 2) — 0.3 s terrain, 0.6 s ore.
+        "factuanti:pickaxe_stone" => Some(ToolSpec {
+            maxlevel: 2,
+            uses: 600,
+            punch_interval: 0.6,
+            dig_times: [0.0, 1.2, 0.6, 1.2, 1.2],
+        }),
+        // Iron: leveldiff 3 (times / 3) — 0.2 s terrain, 0.4 s ore.
+        "factuanti:pickaxe_iron" => Some(ToolSpec {
+            maxlevel: 3,
+            uses: 1500,
+            punch_interval: 0.6,
+            dig_times: [0.0, 1.2, 0.6, 1.2, 1.2],
+        }),
+        _ => None,
+    }
+}
+
 pub struct ItemRegistry {
     items: Vec<GameItem>,
 }
@@ -34,6 +84,52 @@ impl ItemRegistry {
                 name: "factuanti:coal",
                 display_name: "Coal",
                 texture: "factuanti_item_coal.png",
+                stack_max: 999,
+                tier: 0,
+            },
+            // Forest & tools wave: wood (hand-chopped from tree trunks —
+            // the fuel/feedstock and the first pickaxe material), the
+            // pickaxe progression (wood → stone → iron; the wooden pickaxe
+            // is the bootstrap tool that opens the ore gate) and charcoal
+            // (the refined wood fuel, furnace recipe).
+            GameItem {
+                id: 5,
+                name: "factuanti:wood",
+                display_name: "Wood",
+                texture: "factuanti_item_wood.png",
+                stack_max: 999,
+                tier: 0,
+            },
+            GameItem {
+                id: 6,
+                name: "factuanti:pickaxe_wood",
+                display_name: "Wooden Pickaxe",
+                texture: "factuanti_item_pickaxe_wood.png",
+                stack_max: 1,
+                tier: 0,
+            },
+            GameItem {
+                id: 7,
+                name: "factuanti:pickaxe_stone",
+                display_name: "Stone Pickaxe",
+                texture: "factuanti_item_pickaxe_stone.png",
+                stack_max: 1,
+                tier: 0,
+            },
+            GameItem {
+                id: 8,
+                name: "factuanti:pickaxe_iron",
+                display_name: "Iron Pickaxe",
+                texture: "factuanti_item_pickaxe_iron.png",
+                stack_max: 1,
+                // Tier 1: the iron ingot input is an M0 (coal) product.
+                tier: 1,
+            },
+            GameItem {
+                id: 9,
+                name: "factuanti:charcoal",
+                display_name: "Charcoal",
+                texture: "factuanti_item_charcoal.png",
                 stack_max: 999,
                 tier: 0,
             },
@@ -804,5 +900,57 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), n, "duplicate registry ids");
+    }
+
+    /// Forest & tools wave: the wood/pickaxe/charcoal entries and their tool
+    /// capabilities. The wooden pickaxe and its wood inputs are tier 0 (the
+    /// bootstrap is craftable at ceiling 0); the iron pickaxe is tier 1 (its
+    /// iron_ingot input is an M0 product).
+    #[test]
+    fn forest_tool_items_and_tool_specs() {
+        let reg = ItemRegistry::load();
+        assert_eq!(reg.name_to_id("factuanti:wood"), 5);
+        assert_eq!(reg.name_to_id("factuanti:pickaxe_wood"), 6);
+        assert_eq!(reg.name_to_id("factuanti:pickaxe_stone"), 7);
+        assert_eq!(reg.name_to_id("factuanti:pickaxe_iron"), 8);
+        assert_eq!(reg.name_to_id("factuanti:charcoal"), 9);
+        // The sapling (node-backed, forest wave) resolves too.
+        assert_eq!(reg.name_to_id("factuanti:tree_sapling"), 321);
+
+        let wood = reg.get_by_name("factuanti:wood").unwrap();
+        assert_eq!(wood.tier, 0);
+        assert_eq!(wood.stack_max, 999);
+        for (name, tier) in [
+            ("factuanti:pickaxe_wood", 0u8),
+            ("factuanti:pickaxe_stone", 0),
+            ("factuanti:pickaxe_iron", 1),
+        ] {
+            let item = reg.get_by_name(name).unwrap();
+            assert_eq!(item.tier, tier, "{name} tier");
+            assert_eq!(item.stack_max, 1, "{name} does not stack");
+            assert!(tool_spec(name).is_some(), "{name} carries tool caps");
+        }
+        // Plain items carry no tool spec.
+        assert!(tool_spec("factuanti:wood").is_none());
+        assert!(tool_spec("factuanti:coal").is_none());
+        // The tool specs: the tier ladder (leveldiff 1/2/3) and finite
+        // durability on every pickaxe.
+        let wood_spec = tool_spec("factuanti:pickaxe_wood").unwrap();
+        assert_eq!(wood_spec.maxlevel, 1);
+        assert!(wood_spec.uses > 0);
+        assert!(wood_spec.dig_times[3] > 0.0, "ore dig time set");
+        let iron_spec = tool_spec("factuanti:pickaxe_iron").unwrap();
+        assert_eq!(iron_spec.maxlevel, 3);
+        assert!(iron_spec.uses > wood_spec.uses, "iron lasts longer");
+
+        // Rule U1 (F10): the bootstrap chain is craftable at ceiling 0 —
+        // wood (5), the wooden pickaxe (6) and the stone pickaxe (7) are
+        // tier 0; the iron pickaxe (8) needs ceiling >= 1 (M0).
+        use crate::content::progression::item_unlocked;
+        assert!(item_unlocked(5, 0), "wood unlocked at ceiling 0");
+        assert!(item_unlocked(6, 0), "wooden pickaxe unlocked at ceiling 0");
+        assert!(item_unlocked(7, 0), "stone pickaxe unlocked at ceiling 0");
+        assert!(!item_unlocked(8, 0), "iron pickaxe locked at ceiling 0");
+        assert!(item_unlocked(8, 1), "iron pickaxe unlocked at ceiling 1");
     }
 }

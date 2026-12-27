@@ -63,6 +63,23 @@ pub fn load_all_crafts() -> Vec<CraftDef> {
         craft("factuanti:chest", 1, &[("factuanti:stone", 4)]),
         craft("factuanti:generator_coal", 1, &[("factuanti:stone", 9)]),
         craft("factuanti:purifier_mk1", 1, &[("factuanti:stone", 6)]),
+        // --- Forest & tools wave: the pickaxe progression. The wooden
+        // pickaxe is the bootstrap tool (wood is hand-chopped from tree
+        // trunks — no machine, no prior tool); it opens the ore gate (every
+        // deposit requires a pickaxe). Stone/iron scale from the terrain and
+        // smelting chains; unique input multisets (the engine resolves a
+        // shapeless tie by last registration — see above). ---
+        craft("factuanti:pickaxe_wood", 1, &[("factuanti:wood", 3)]),
+        craft(
+            "factuanti:pickaxe_stone",
+            1,
+            &[("factuanti:stone", 3), ("factuanti:wood", 2)],
+        ),
+        craft(
+            "factuanti:pickaxe_iron",
+            1,
+            &[("factuanti:iron_ingot", 3), ("factuanti:wood", 2)],
+        ),
         // --- Component hand-crafts (break the assembler<->electronics cycle:
         // gear/wire come from plates, never from a machine output). ---
         craft("factuanti:gear", 2, &[("factuanti:iron_plate", 1)]),
@@ -311,6 +328,9 @@ mod tests {
             "factuanti:chest",
             "factuanti:generator_coal",
             "factuanti:purifier_mk1",
+            "factuanti:pickaxe_wood",
+            "factuanti:pickaxe_stone",
+            "factuanti:pickaxe_iron",
             "factuanti:gear",
             "factuanti:wire",
             "factuanti:belt_mk1",
