@@ -132,7 +132,14 @@ impl FluidNode {
         Self {
             pos,
             node_type: FluidNodeType::Turbine,
-            fluid_type: FluidType::Steam,
+            // An empty turbine carries NO fluid: it must not drain the
+            // network's water as "steam" (the increment-0 spike caught
+            // exactly that — the initial Steam label made a fresh turbine
+            // eat water for EU until it drained to zero, flipped to None,
+            // adopted Water and died). Steam arrives as a NETWORK state:
+            // the consumption check pairs the own label with
+            // network_carries_steam.
+            fluid_type: FluidType::None,
             volume: 0,
             capacity: 200,
             pump_rate: 0,
@@ -335,8 +342,20 @@ impl FluidGridManager {
             .collect();
 
         for pos in turbine_positions {
+            // Steam arrives as a NETWORK state: the boiler boils its own
+            // node while equalisation spreads the volume — the turbine
+            // consumes while its network carries steam (its own label may
+            // lag the boil by a tick). Computed before the mutable borrow.
+            let steam_available = {
+                let own_steam = self
+                    .nodes
+                    .get(&pos)
+                    .map(|n| n.fluid_type == FluidType::Steam)
+                    .unwrap_or(false);
+                own_steam || self.network_carries_steam(pos)
+            };
             if let Some(node) = self.nodes.get_mut(&pos) {
-                if node.fluid_type == FluidType::Steam && node.volume > 0 {
+                if steam_available && node.volume > 0 {
                     let steam_consumed = node.volume.min(5); // 5 units/tick max
                     node.volume -= steam_consumed;
                     let eu = steam_consumed * node.eu_per_steam;
@@ -362,6 +381,28 @@ impl FluidGridManager {
         turbine_eu
     }
 
+    /// True when any member of `pos`'s network carries Steam. The boiler
+    /// boils its own node (type → Steam) while equalisation spreads the
+    /// volume — a turbine downstream consumes while the NETWORK carries
+    /// steam, even when its own label still reads Water (the boil is
+    /// recent and the adoption lags a tick).
+    fn network_carries_steam(&self, pos: BlockPos) -> bool {
+        let Some(&net_id) = self.pos_to_network.get(&pos) else {
+            return false;
+        };
+        let Some(network) = self.networks.get(&net_id) else {
+            return false;
+        };
+        for &member in &network.members {
+            if let Some(node) = self.nodes.get(&member) {
+                if node.fluid_type == FluidType::Steam {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Equalises fluid levels in each network (communicating vessels).
     fn equalize_networks(&mut self, deltas: &mut Vec<SimDelta>) {
         let network_ids: Vec<u32> = self.networks.keys().copied().collect();
@@ -376,14 +417,22 @@ impl FluidGridManager {
                 continue;
             }
 
-            // Dominant fluid type of the network (first non-empty node
-            // found) — propagated to receiving nodes whose type is None
-            // (equalisation moves volume, not type).
-            let dominant_type = members
-                .iter()
-                .filter_map(|p| self.nodes.get(p))
-                .find(|n| n.fluid_type != FluidType::None)
-                .map(|n| n.fluid_type);
+            // Dominant fluid type of the network — STEAM OUTRANKS WATER:
+            // the boiler's boil must out-rank the pump's water so the
+            // None-type receivers adopt steam while the boiler boils (the
+            // turbine's own check — network_carries_steam — sees it too).
+            let mut dominant_type: Option<FluidType> = None;
+            for p in &members {
+                if let Some(node) = self.nodes.get(p) {
+                    if node.fluid_type == FluidType::Steam {
+                        dominant_type = Some(FluidType::Steam);
+                        break;
+                    }
+                    if node.fluid_type == FluidType::Water && dominant_type.is_none() {
+                        dominant_type = Some(FluidType::Water);
+                    }
+                }
+            }
 
             // Compute the target level (mean weighted by capacity)
             let total_volume: u32 = members

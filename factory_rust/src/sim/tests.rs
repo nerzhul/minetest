@@ -62,6 +62,9 @@ fn add_and_remove_machine() {
 #[test]
 fn recipe_validation() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let furnace = BlockPos { x: 0, y: 0, z: 0 };
     let miner = BlockPos { x: 100, y: 0, z: 0 };
 
@@ -218,6 +221,9 @@ fn furnace_completes_cycle() {
     // Non-regression test for the plan's snapshot: progress must PERSIST
     // between async ticks, otherwise no cycle ever completes.
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = BlockPos { x: 0, y: 0, z: 0 };
     sim.add_machine(p, MachineType::Furnace);
     power_machine(&mut sim, p);
@@ -271,6 +277,9 @@ fn hint_only_worker_defers_cycle_mutation_to_commit() {
     // drained-batch commit (mirrored here by `apply_ready_cycles`) owns the
     // authoritative mutation.
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = BlockPos { x: 0, y: 0, z: 0 };
     sim.add_machine(p, MachineType::Furnace);
     power_machine(&mut sim, p);
@@ -338,6 +347,9 @@ fn hint_only_worker_defers_cycle_mutation_to_commit() {
 #[test]
 fn furnace_emits_cycle_complete_delta() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = BlockPos { x: 0, y: 0, z: 0 };
     sim.add_machine(p, MachineType::Furnace);
     power_machine(&mut sim, p);
@@ -736,6 +748,9 @@ fn manual_dig_exhaustion_flags_the_last_unit() {
 #[test]
 fn furnace_no_input_state_delta() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = BlockPos { x: 0, y: 0, z: 0 };
     sim.add_machine(p, MachineType::Furnace);
     power_machine(&mut sim, p);
@@ -758,6 +773,9 @@ fn furnace_no_input_state_delta() {
 #[test]
 fn furnace_output_full_state() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = BlockPos { x: 0, y: 0, z: 0 };
     sim.add_machine(p, MachineType::Furnace);
     power_machine(&mut sim, p);
@@ -810,6 +828,9 @@ fn furnace_output_full_state() {
 #[test]
 fn purifier_count_aware_no_truncation() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = BlockPos { x: 0, y: 0, z: 0 };
     sim.add_machine(p, MachineType::Purifier);
     power_machine(&mut sim, p);
@@ -994,6 +1015,9 @@ fn delta_sequence_is_ordered() {
     //  ticks 2..59 : MachineProgress(n)
     //  tick 60 : MachineProgress(60) + CycleComplete
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = BlockPos { x: 0, y: 0, z: 0 };
     sim.add_machine(p, MachineType::Furnace);
     power_machine(&mut sim, p);
@@ -1096,6 +1120,9 @@ fn wait_for_worker(sim: &FactorySim) {
 #[test]
 fn stale_results_and_deltas_dropped_together() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = BlockPos { x: 0, y: 0, z: 0 };
     sim.add_machine(p, MachineType::Furnace);
     power_machine(&mut sim, p);
@@ -1138,6 +1165,9 @@ fn stale_results_and_deltas_dropped_together() {
 #[test]
 fn same_generation_publishes_exactly_once() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = BlockPos { x: 0, y: 0, z: 0 };
     sim.add_machine(p, MachineType::Furnace);
     power_machine(&mut sim, p);
@@ -1741,6 +1771,9 @@ fn machine_without_power_goes_nopower() {
 #[test]
 fn powered_machine_ticks_normally() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     // The drill is hint-only since F07 (its extraction runs through the
     // drained batch), so this verifies a POWERED recipe machine produces on
     // the synchronous reference path instead.
@@ -1871,6 +1904,9 @@ fn generator_powers_adjacent_machines() {
     // Critère de sortie phase 4 : générateur + poteaux + machines
     // interconnectées → tout le monde est alimenté.
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     // Générateur en (0,0,0)
     sim.add_machine(bp(0, 0, 0), MachineType::Generator);
     // Poteaux en (1..7, 0, 0)
@@ -2015,9 +2051,13 @@ fn fluid_boiler_converts_water_to_steam() {
 #[test]
 fn fluid_turbine_produces_eu() {
     let mut sim = sim_with_threads();
-    // Turbine avec de la vapeur injectée directement
+    // Turbine avec de la vapeur injectée directement — le label ET le
+    // volume (une turbine neuve porte None : la vapeur doit être injectée,
+    // jamais déduite d'un label initial — voir fluid_steam_chain_end_to_end).
     sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Turbine);
-    sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap().volume = 10;
+    let turbine_node = sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap();
+    turbine_node.fluid_type = FluidType::Steam;
+    turbine_node.volume = 10;
 
     sim.tick_blocking();
 
@@ -2039,6 +2079,76 @@ fn fluid_turbine_produces_eu() {
     // La vapeur a été consommée (10 - 5 = 5 restants)
     let turbine = sim.fluid_grid.get_node(bp(0, 0, 0)).unwrap();
     assert_eq!(turbine.volume, 5);
+}
+
+#[test]
+fn fluid_steam_chain_end_to_end() {
+    // The steam slice's live geometry (increment-0 spike): pump → pipe →
+    // boiler → pipe → turbine, the boiler fuelled through the SAME sync
+    // path the C++ formspec refresh uses (sync_machine_inventories — not
+    // machine_put_input). The chain must deliver: water equalisation →
+    // boil → steam → turbine EU, with the coal actually consumed.
+    let mut sim = sim_with_threads();
+    let pump = bp(0, 0, 0);
+    let pipe1 = bp(1, 0, 0);
+    let boiler = bp(2, 0, 0);
+    let pipe2 = bp(3, 0, 0);
+    let turbine = bp(4, 0, 0);
+    sim.add_fluid_node(pump, FluidNodeType::Pump);
+    sim.add_fluid_node(pipe1, FluidNodeType::Pipe);
+    sim.add_fluid_node(boiler, FluidNodeType::Boiler);
+    sim.add_fluid_node(pipe2, FluidNodeType::Pipe);
+    sim.add_fluid_node(turbine, FluidNodeType::Turbine);
+    sim.add_machine(boiler, MachineType::Boiler);
+
+    // Fuel through the sync path (the live route).
+    let coal_stack = ItemStack {
+        item_id: ITEM_COAL,
+        count: 20,
+    };
+    sim.sync_machine_inventories(boiler, &[coal_stack, ItemStack::EMPTY], &[]);
+    assert_eq!(
+        sim.machines.get(&boiler).unwrap().input[0].count,
+        20,
+        "the sync must land the boiler fuel"
+    );
+
+    // Tick long enough for: water equalisation, the 100-tick boil, steam
+    // distribution and turbine consumption.
+    for _ in 0..600 {
+        sim.tick_blocking();
+    }
+
+    // The boiler must have boiled (coal consumed).
+    let coal_left: u32 = sim
+        .machines
+        .get(&boiler)
+        .unwrap()
+        .input
+        .iter()
+        .map(|s| {
+            if s.item_id == ITEM_COAL {
+                s.count as u32
+            } else {
+                0
+            }
+        })
+        .sum();
+    assert!(
+        coal_left < 20,
+        "the boiler must consume coal through the chain (got {} left)",
+        coal_left
+    );
+
+    // The turbine must have produced EU (steam arrived and was consumed).
+    let mut buffer = vec![SimDelta::dummy(); 512];
+    let n = sim.poll_deltas(&mut buffer);
+    let eu: u32 = buffer[..n]
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::TurbinePowerOutput)
+        .map(|d| unsafe { d.payload.turbine_power.eu_produced })
+        .sum();
+    assert!(eu > 0, "the steam chain must deliver EU to the turbine");
 }
 
 #[test]
@@ -2111,7 +2221,11 @@ fn fluid_chain_pump_boiler_turbine() {
 fn fluid_state_change_delta_emitted() {
     let mut sim = sim_with_threads();
     sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Turbine);
-    sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap().volume = 3;
+    // La vapeur doit être injectée (label + volume) — une turbine neuve
+    // porte None (le label Steam initial mangeait l'eau du réseau).
+    let node = sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap();
+    node.fluid_type = FluidType::Steam;
+    node.volume = 3;
 
     sim.tick_blocking();
     let mut buffer = vec![SimDelta::dummy(); 64];
@@ -2789,6 +2903,66 @@ fn milestone_build_machine_fires() {
     assert!(ids.contains(&1), "le jalon Steam Power doit se déclencher");
 }
 
+// === F10 enforcement gates (steam-slice increment 1) =========================
+
+#[test]
+fn f10_tier1_locked_until_m0() {
+    let mut sim = sim_with_threads();
+    // Fresh world: ceiling 0 — the tier-1 content is locked.
+    assert_eq!(sim.tech_ceiling(), 0);
+    // Iron ore (id 10, tier 1) is locked at ceiling 0; tier-0 coal is not.
+    assert!(!sim.is_item_unlocked(10));
+    assert!(sim.is_item_unlocked(2));
+
+    // M0 (coal discovery) lifts the ceiling to 1 through the real counters.
+    sim.note_ore_mined(2);
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let _ = sim.poll_deltas(&mut buffer);
+    assert_eq!(sim.tech_ceiling(), 1);
+    assert!(sim.is_item_unlocked(10));
+}
+
+#[test]
+fn f10_locked_recipe_selection_refused() {
+    let mut sim = sim_with_threads();
+    let pos = bp(5, 64, -5);
+    sim.add_machine(pos, MachineType::Furnace);
+    // The first furnace recipe (iron_ore -> iron_ingot) uses tier-1 items:
+    // the selection is refused at ceiling 0 — the single mutation chokepoint.
+    let iron_recipe = sim
+        .recipes
+        .all()
+        .iter()
+        .find(|r| r.machine_type == MachineType::Furnace)
+        .map(|r| r.id)
+        .expect("a furnace recipe exists");
+    assert!(!sim.set_machine_recipe(pos, iron_recipe));
+    // After M0 the same selection applies.
+    sim.note_ore_mined(2);
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let _ = sim.poll_deltas(&mut buffer);
+    assert!(sim.set_machine_recipe(pos, iron_recipe));
+}
+
+#[test]
+fn f10_production_counts_committed_batches_not_hints() {
+    // F10 step 5: the ProduceItem accounting rides the COMMITTED batch
+    // results — a hint-only cycle that never commits counts nothing. The
+    // full batch-path proof lives in the FFI persistence tests; here the
+    // sim-side contract is pinned: note_item_produced feeds the counters
+    // and the milestone reads them.
+    let mut sim = sim_with_threads();
+    sim.note_item_produced(73, 1); // M4: ProduceItem(processor, 1)
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    let _ = sim.poll_deltas(&mut buffer);
+    let ids: Vec<u8> = buffer
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::MilestoneReached)
+        .map(|d| unsafe { d.payload.milestone }.milestone_id)
+        .collect();
+    assert!(ids.contains(&4), "M4 (processor produced) must fire");
+}
+
 #[test]
 fn solar_dynamic_generator_day_night() {
     let mut sim = sim_with_threads();
@@ -2811,9 +2985,16 @@ fn solar_dynamic_generator_day_night() {
 #[test]
 fn turbine_eu_injected_into_power_grid() {
     let mut sim = sim_with_threads();
-    // Turbine avec 10 vapeur → consomme 5 → 25 EU (5 EU/unité)
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
+    // Turbine avec 10 vapeur → consomme 5 → 25 EU (5 EU/unité). La
+    // vapeur doit être injectée (label + volume) — une turbine neuve
+    // porte None (elle ne mange jamais l'eau du réseau).
     sim.add_fluid_node(bp(0, 0, 0), FluidNodeType::Turbine);
-    sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap().volume = 10;
+    let turbine_node = sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap();
+    turbine_node.fluid_type = FluidType::Steam;
+    turbine_node.volume = 10;
 
     sim.tick_blocking();
 
@@ -2849,6 +3030,9 @@ fn battery_charge_rate_capped() {
 #[test]
 fn electric_furnace_smelts_faster() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     // Four électrique : recette ore→ingot à 30 ticks (2x le four base)
     let pos = bp(0, 0, 0);
     sim.add_machine(pos, MachineType::ElectricFurnace);
@@ -2915,6 +3099,102 @@ fn boiler_consumes_coal_per_boil() {
     assert_eq!(boiler.fluid_type, FluidType::Steam);
 }
 
+#[test]
+fn boiler_boil_hint_reaches_poll_output() {
+    // Increment-0 spike regression: the boil's energy-burn hint must publish
+    // on the PUBLIC delta queue — drained by poll_deltas in the SAME tick —
+    // NOT inside the generation-gated worker result. The gated result dies
+    // whenever the ~2 Hz formspec sync bumps the generation mid-tick (the
+    // spike: coal_left froze at its loaded value because the gated hint was
+    // dropped with the stale results). The Server polls right after
+    // requestTick and BEFORE the refresh sync, so the public-queue hint
+    // always reaches the batch — the bump that follows only purges the
+    // (already drained) queue and the stale worker snapshots.
+    let mut sim = sim_with_threads();
+    let boiler = bp(0, 0, 0);
+    sim.add_fluid_node(boiler, FluidNodeType::Boiler);
+    sim.add_machine(boiler, MachineType::Boiler);
+    {
+        let node = sim.fluid_grid.get_node_mut(boiler).unwrap();
+        node.fluid_type = FluidType::Water;
+        node.volume = 100;
+        // One heat unit short of the boil: the tick's fluid pass converts.
+        node.temperature = BOIL_TEMPERATURE - 1;
+    }
+    sim.machine_put_input(
+        boiler,
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 10,
+        },
+        0,
+    );
+
+    // The tick's fluid pass boils: the hint lands on the public queue and
+    // the worker is spawned. Poll IMMEDIATELY (the production order): the
+    // public-queue hint drains before any generation bump can purge it.
+    let _ = sim.request_tick(0.05);
+    let mut buffer = vec![SimDelta::dummy(); 256];
+    let n = sim.poll_deltas(&mut buffer);
+    let burn_hints = buffer[..n]
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::EnergyBurn)
+        .count();
+
+    assert!(
+        burn_hints > 0,
+        "the boil hint must reach the poll output (the batch) on the public \
+         delta queue, independent of the gated worker results"
+    );
+}
+
+#[test]
+fn sync_noop_does_not_bump_generation() {
+    // The ~2 Hz formspec refresh syncs every open machine UNCONDITIONALLY.
+    // A bump on every sync would invalidate the in-flight worker tick ~2x per
+    // second per open formspec and chronically drop its results (the
+    // steam-spike stall: the gated boil hints never reached the batch). The
+    // sync is a native→mirror reconciliation: a no-op reconciliation (the
+    // mirror already carries the native state) must NOT bump — a real
+    // divergence (the player moved items natively, a fuel projection ahead of
+    // the native store) still does (the worker snapshot was frozen against
+    // the old mirror).
+    let mut sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    sim.add_machine(pos, MachineType::Boiler);
+    let coal = ItemStack {
+        item_id: ITEM_COAL,
+        count: 20,
+    };
+
+    // First sync: lands the fuel (the mirror was empty) → a real divergence.
+    let g0 = sim.current_generation();
+    assert!(sim.sync_machine_inventories(pos, &[coal], &[]));
+    assert!(
+        sim.current_generation() > g0,
+        "a real divergence bumps the generation"
+    );
+
+    // Same native state: the reconciliation is a no-op → no bump.
+    let g1 = sim.current_generation();
+    assert!(sim.sync_machine_inventories(pos, &[coal], &[]));
+    assert_eq!(
+        sim.current_generation(),
+        g1,
+        "a no-op sync must not invalidate the in-flight tick"
+    );
+
+    // A real divergence still bumps (native-wins invalidation).
+    let g2 = sim.current_generation();
+    assert!(sim.sync_machine_inventories(pos, &[], &[]));
+    assert!(sim.current_generation() > g2);
+    assert_eq!(
+        sim.machines.get(&pos).unwrap().input[0].count,
+        0,
+        "the mirror follows the native store"
+    );
+}
+
 // ============================================================================
 // Phase 6b — Gisements de ressources : purification, gangue, combustibles
 // ============================================================================
@@ -2922,6 +3202,9 @@ fn boiler_consumes_coal_per_boil() {
 #[test]
 fn purifier_refines_raw_ore_into_concentrate_and_gangue() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = bp(0, 0, 0);
     sim.add_machine(p, MachineType::Purifier);
     power_machine(&mut sim, p);
@@ -2980,6 +3263,9 @@ fn purifier_refines_raw_ore_into_concentrate_and_gangue() {
 #[test]
 fn purifier_output_full_preserves_input() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = bp(0, 0, 0);
     sim.add_machine(p, MachineType::Purifier);
     power_machine(&mut sim, p);
@@ -3041,6 +3327,9 @@ fn purifier_output_full_preserves_input() {
 #[test]
 fn mixer_concrete_with_gangue() {
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = bp(0, 0, 0);
     sim.add_machine(p, MachineType::Mixer);
     power_machine(&mut sim, p);
@@ -3091,6 +3380,9 @@ fn mixer_concrete_with_stone() {
     // Stone is node-backed (id 3, F03); this verifies the aggregate recipe
     // resolves stone and the cycle completes. Water is the F21 fluid path.
     let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
     let p = bp(0, 0, 0);
     sim.add_machine(p, MachineType::Mixer);
     power_machine(&mut sim, p);

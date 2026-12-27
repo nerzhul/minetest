@@ -336,16 +336,16 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 		break;
 	}
 	case DTP_ENERGY_BURN: {
-		// F05/B1: a coal-generator energy-burn hint — hint-only. The Server
-		// drains these into runDrainedBatch as OP_KIND_ENERGY_BURN ops; the
-		// batch owns the authoritative native fuel decrement (field-scoped,
-		// CAS-revalidated, journaled once; native-wins). The C++ adapter NEVER
-		// applies the burn natively — the worker's mirror projection alone
-		// would be rolled back by the ~2 Hz native→mirror sync (the
-		// infinite-fuel bug). Capped like the transfer hints: a generator that
-		// keeps re-projecting a burn the batch has not committed yet can never
-		// grow without bound (the oldest hints are dropped, re-projected next
-		// tick).
+		// F05/B1: a fueled machine's energy-burn hint (coal generator per-tick
+		// re-projection, boiler per boil) — hint-only. The Server drains these
+		// into runDrainedBatch as OP_KIND_ENERGY_BURN ops; the batch owns the
+		// authoritative native fuel decrement (field-scoped, CAS-revalidated,
+		// journaled once; native-wins). The C++ adapter NEVER applies the burn
+		// natively — the worker's mirror projection alone would be rolled back
+		// by the ~2 Hz native→mirror sync (the infinite-fuel bug). Capped like
+		// the transfer hints: a source that keeps re-projecting a burn the
+		// batch has not committed yet can never grow without bound (the oldest
+		// hints are dropped, re-projected next tick).
 		if (m_pending_energy_burns.size() >= MAX_PENDING_ENERGY_BURNS)
 			m_pending_energy_burns.erase(m_pending_energy_burns.begin());
 		const EnergyBurnPayloadPod &eb = delta.payload.energy_burn;
@@ -634,6 +634,20 @@ void FactoryBridge::noteNodeBuilt(const std::string &node_name)
 	factory_note_node_built(m_handle, node_name.c_str());
 }
 
+bool FactoryBridge::nodeUnlocked(const std::string &node_name) const
+{
+	if (!m_handle)
+		return false; // fail closed on the Factuanti surface
+	return factory_node_unlocked_locked(m_handle, node_name.c_str()) != 0;
+}
+
+bool FactoryBridge::itemUnlocked(const std::string &item_name) const
+{
+	if (!m_handle)
+		return false; // fail closed on the Factuanti surface
+	return factory_item_unlocked_locked(m_handle, item_name.c_str()) != 0;
+}
+
 std::vector<std::string> FactoryBridge::drainMilestoneMessages()
 {
 	std::vector<std::string> messages;
@@ -896,6 +910,54 @@ bool vetoInventoryAction(const FactoryBridge *bridge,
 		}
 	}
 	return true;
+}
+
+bool vetoCraftAction(const FactoryBridge *bridge, InventoryManager *mgr,
+		IGameDef *gamedef, const ICraftAction &action)
+{
+	if (!mgr || !gamedef) {
+		return true; // engine-owned failure path (apply logs it)
+	}
+	Inventory *inv = mgr->getInventory(action.craft_inv);
+	if (!inv) {
+		return true; // ICraftAction::apply logs the missing inventory
+	}
+	InventoryList *grid = inv->getList("craft");
+	if (!grid) {
+		return true; // no craft grid: nothing Factuanti to gate
+	}
+
+	// The grid contents (item names) — the shapeless recipes match per
+	// slot, so the grid IS the recipe's input multiset.
+	std::vector<std::string> grid_names;
+	for (u32 i = 0; i < grid->getSize(); i++) {
+		const ItemStack &stack = grid->getItem(i);
+		if (stack.count > 0)
+			grid_names.push_back(stack.name);
+	}
+
+	// The engine's own matcher — the same function ICraftAction::apply
+	// uses (no second matcher, no semantics drift). No match → nothing to
+	// craft → allow.
+	ItemStack result;
+	std::vector<ItemStack> output_replacements;
+	if (!getCraftingResult(inv, result, output_replacements, false, gamedef))
+		return true;
+
+	if (!bridge || !bridge->getHandle()) {
+		// Fail closed on the Factuanti surface (a matched craft with no
+		// bridge cannot be unlock-checked).
+		return false;
+	}
+
+	// F10 rule U2: every grid input and the result must be unlocked. Items
+	// unknown to the Factuanti registry are engine-owned (itemUnlocked
+	// returns true for them — the veto never gates vanilla content).
+	for (const std::string &name : grid_names) {
+		if (!bridge->itemUnlocked(name))
+			return false;
+	}
+	return bridge->itemUnlocked(result.name);
 }
 
 } // namespace factuanti

@@ -142,10 +142,18 @@ public:
 			m_record_scenario = "survival-automation";
 			return runSurvivalAutomation();
 		}
+		if (m_opts.scenario == "steam_slice") {
+			m_record_scenario = "steam-slice";
+			return runSteamSlice();
+		}
+		if (m_opts.scenario == "f10_gates") {
+			m_record_scenario = "f10-gates";
+			return runF10Gates();
+		}
 		std::cerr << "driver: unknown scenario '" << m_opts.scenario
 				<< "' (this build implements 'spike', 'cycle', "
-				<< "'survival_bootstrap' and 'survival_automation')"
-				<< std::endl;
+				<< "'survival_bootstrap', 'survival_automation', "
+				<< "'steam_slice' and 'f10_gates')" << std::endl;
 		return 2;
 	}
 
@@ -1175,7 +1183,20 @@ private:
 					"factuanti:ore_coal", "factuanti:ore_iron",
 					"factuanti:ore_copper", "factuanti:water_source",
 					"factuanti:river_water_source", "factuanti:lava_source",
-					"air"})
+					// The steam/logistics/electric-era nodes (the steam
+					// slice and the later waves key their scenarios on
+					// these ids).
+					"factuanti:pipe", "factuanti:pump", "factuanti:tank",
+					"factuanti:boiler", "factuanti:steam_turbine",
+					"factuanti:sorter", "factuanti:merger",
+					"factuanti:splitter", "factuanti:electric_furnace",
+					"factuanti:assembler_mk1", "factuanti:mixer",
+					"factuanti:refinery", "factuanti:enricher",
+					"factuanti:solar_panel", "factuanti:wind_turbine",
+					"factuanti:battery", "factuanti:power_pole",
+					"factuanti:ore_limestone", "factuanti:ore_silica",
+					"factuanti:ore_silver", "factuanti:ore_gold",
+					"factuanti:ore_uranium", "air"})
 				m_content_ids[name] = m_nodedef->getId(name);
 			m_got_nodedef = true;
 			log("NODEDEF: factuanti:chest content id=" +
@@ -1435,20 +1456,134 @@ private:
 		}
 	}
 
+	/// F10: fire the M0 milestone (DiscoverOre coal) through a REAL coal
+	/// dig — the tier-1 content is locked at ceiling 0, so every scenario
+	/// that places tier-1 machines needs M0 first. Descends a bounded shaft
+	/// (scan for reachable coal, dig the node below the feet, fall, step
+	/// around kept ore) until a coal node is mined once; the milestone fires
+	/// from the F07 commit (check_milestones on the server's next poll) and
+	/// the raw coal yield joins the inventory. Returns false when no coal
+	/// was found within the dig budget (honest blocker — never a bypass).
+	bool fireM0ByDigging(u32 max_digs = 90)
+	{
+		m_pitch = 9000; // look down while digging (block visibility)
+		const content_t coal_ore_id = contentId("factuanti:ore_coal");
+		if (coal_ore_id == CONTENT_IGNORE) {
+			log("M0: the ore_coal id is missing from nodedef");
+			return false;
+		}
+		for (u32 i = 0; i < max_digs; i++) {
+			const v3s16 feet = feetNode();
+			std::vector<v3s16> coal_nodes = scanReachable(feet, coal_ore_id, 4);
+			if (!coal_nodes.empty()) {
+				const std::string yielded = mineOreNode(coal_nodes[0], 1);
+				if (!yielded.empty()) {
+					// M0 fires from the F07 commit; give check_milestones
+					// (server-side, next poll) a moment before the caller
+					// places tier-1 content.
+					pumpFor(600);
+					log("M0: coal mined (" + yielded +
+							") — the ceiling lifted");
+					return true;
+				}
+				// The dig yielded nothing (refused?): keep descending.
+			}
+			// No coal in reach: descend.
+			const v3s16 below = feet + v3s16(0, -1, 0);
+			const content_t c = nodeContentAt(below);
+			if (c != CONTENT_IGNORE && isPassableContent(c)) {
+				fallPredictAndDeclare();
+				continue;
+			}
+			if (c == CONTENT_IGNORE) {
+				pumpFor(800);
+				const content_t c2 = nodeContentAt(below);
+				if (c2 != CONTENT_IGNORE && isPassableContent(c2)) {
+					fallPredictAndDeclare();
+					continue;
+				}
+			}
+			if (isOreContent(nodeContentAt(below))) {
+				// A kept non-coal ore node blocks the shaft: step around it.
+				if (!escapeSideways())
+					return false;
+				continue;
+			}
+			digNodeAt(below);
+			fallPredictAndDeclare();
+		}
+		log("M0: no reachable coal within the dig budget");
+		return false;
+	}
+
 	// ------------------------------------------------------------------
-	// the spike scenario
+	// spike scenario
 	// ------------------------------------------------------------------
 
 	/// The shared Tier-2 connection path every scenario needs: bootstrap,
 	/// connect, INIT→HELLO, SRP login, AUTH_ACCEPT→INIT2→definitions,
 	/// CLIENT_READY→join burst, position announce + initial blocks. Calls
 	/// fail() (records + disconnects) and returns false on any failure.
+	/// Tear the connection down between join retries: the SRP user and the
+	/// connection are both re-created by the next attempt, and the join-burst
+	/// flags reset so a retry waits on THIS attempt's packets.
+	void dropConnection()
+	{
+		if (m_srp_user) {
+			srp_user_delete(static_cast<SRPUser *>(m_srp_user));
+			m_srp_user = nullptr;
+		}
+		if (m_con) {
+			m_con->Disconnect();
+			m_con.reset();
+		}
+		m_got_hello = false;
+		m_got_srp_s_b = false;
+		m_got_auth_accept = false;
+		m_got_move_player = false;
+		m_got_privileges = false;
+		m_got_inventory = false;
+	}
+
 	bool connectAndJoin()
 	{
 		bootstrapEngine();
 
+		// Stage-2 join race: when two scenarios share one server and the
+		// same player name, the new join can be processed while the PREVIOUS
+		// session is still being reaped — the server logs "player allocated
+		// to another client" and the join burst never completes. Retry the
+		// whole connect+join with a growing backoff; every other failure is
+		// final (recorded once through fail()).
+		for (int attempt = 1; ; attempt++) {
+			m_join_race = false;
+			if (tryConnectAndJoin())
+				return true;
+			if (!m_join_race) {
+				fail(m_failure);
+				return false;
+			}
+			if (attempt >= 6) {
+				fail("join burst incomplete after 6 attempts (stage-2 race "
+						"with the previous session's cleanup)");
+				return false;
+			}
+			log("stage-2 join race — retrying (" +
+					std::to_string(attempt + 1) + "/6) after " +
+					std::to_string(attempt * 2000) + "ms");
+			dropConnection();
+			std::this_thread::sleep_for(
+					std::chrono::milliseconds(attempt * 2000));
+		}
+	}
+
+	/// One connect+join attempt. On failure `m_failure` carries the reason
+	/// and `m_join_race` marks the retryable stage-2 race; this function
+	/// never records the run (the caller decides).
+	bool tryConnectAndJoin()
+	{
 		if (!connectToServer()) {
-			fail("connect");
+			m_failure = "connect";
 			return false;
 		}
 
@@ -1459,18 +1594,18 @@ private:
 			NetworkPacket pkt;
 			const bool got = waitForPacket(pkt, 10000, "TOCLIENT_HELLO");
 			if (!got || !m_got_hello) {
-				fail("waiting for TOCLIENT_HELLO" +
-						(m_access_denied ? ": " + m_denied_reason : ""));
+				m_failure = "waiting for TOCLIENT_HELLO" +
+						(m_access_denied ? ": " + m_denied_reason : "");
 				return false;
 			}
 		}
 		if (!(m_auth_mechs & AUTH_MECHANISM_SRP)) {
 			if (m_auth_mechs & AUTH_MECHANISM_FIRST_SRP)
-				fail("server offered FIRST_SRP only — the auth "
-						"seed did not take effect");
+				m_failure = "server offered FIRST_SRP only — the auth "
+						"seed did not take effect";
 			else
-				fail("server offered no SRP auth mechanism (mechs=" +
-						std::to_string(m_auth_mechs) + ")");
+				m_failure = "server offered no SRP auth mechanism (mechs=" +
+						std::to_string(m_auth_mechs) + ")";
 			return false;
 		}
 
@@ -1480,7 +1615,7 @@ private:
 				(const unsigned char *) m_opts.password.c_str(),
 				m_opts.password.length(), NULL, NULL);
 		if (!m_srp_user) {
-			fail("srp_user_new failed");
+			m_failure = "srp_user_new failed";
 			return false;
 		}
 		unsigned char *bytes_a = nullptr;
@@ -1489,7 +1624,7 @@ private:
 				static_cast<SRPUser *>(m_srp_user), NULL, NULL, 0,
 				(unsigned char **) &bytes_a, &len_a);
 		if (srp_res != SRP_OK || !bytes_a) {
-			fail("srp_user_start_authentication failed");
+			m_failure = "srp_user_start_authentication failed";
 			return false;
 		}
 		sendSrpBytesA(std::string(reinterpret_cast<const char *>(bytes_a),
@@ -1500,7 +1635,7 @@ private:
 			NetworkPacket pkt;
 			if (!waitForPacket(pkt, 10000, "TOCLIENT_SRP_BYTES_S_B") ||
 					!m_got_srp_s_b) {
-				fail("waiting for TOCLIENT_SRP_BYTES_S_B");
+				m_failure = "waiting for TOCLIENT_SRP_BYTES_S_B";
 				return false;
 			}
 		}
@@ -1510,8 +1645,8 @@ private:
 			NetworkPacket pkt;
 			if (!waitForPacket(pkt, 10000, "TOCLIENT_AUTH_ACCEPT") ||
 					!m_got_auth_accept) {
-				fail("waiting for TOCLIENT_AUTH_ACCEPT" +
-						(m_access_denied ? ": " + m_denied_reason : ""));
+				m_failure = "waiting for TOCLIENT_AUTH_ACCEPT" +
+						(m_access_denied ? ": " + m_denied_reason : "");
 				return false;
 			}
 		}
@@ -1523,16 +1658,16 @@ private:
 							m_got_movement && m_got_csm;
 				}, 15000, "definitions");
 			if (!defs_ok) {
-				fail("definitions not complete (nodedef=" +
+				m_failure = "definitions not complete (nodedef=" +
 						std::to_string(m_got_nodedef) + " media=" +
 						std::to_string(m_got_media_announce) +
 						" movement=" + std::to_string(m_got_movement) +
-						" csm=" + std::to_string(m_got_csm) + ")");
+						" csm=" + std::to_string(m_got_csm) + ")";
 				return false;
 			}
 		}
 		if (m_chest_content == CONTENT_IGNORE) {
-			fail("factuanti:chest missing from the server nodedef");
+			m_failure = "factuanti:chest missing from the server nodedef";
 			return false;
 		}
 
@@ -1544,17 +1679,20 @@ private:
 							m_got_inventory;
 				}, 15000, "join");
 			if (!joined) {
-				fail("join burst incomplete (move_player=" +
+				// The retryable stage-2 race (the server reaps the previous
+				// session's player allocation asynchronously).
+				m_join_race = true;
+				m_failure = "join burst incomplete (move_player=" +
 						std::to_string(m_got_move_player) +
 						" privileges=" + std::to_string(m_got_privileges) +
 						" inventory=" + std::to_string(m_got_inventory) +
-						")");
+						")";
 				return false;
 			}
 		}
 		if (!m_privileges.count("interact") || !m_privileges.count("privs")) {
-			fail("player privileges incomplete (interact/privs "
-					"missing — the auth seed is wrong)");
+			m_failure = "player privileges incomplete (interact/privs "
+					"missing — the auth seed is wrong)";
 			return false;
 		}
 
@@ -1680,12 +1818,19 @@ private:
 		if (gen_content == CONTENT_IGNORE || furn_content == CONTENT_IGNORE)
 			return fail("generator/furnace missing from the server nodedef");
 
+		// F10: the tier-1 machines are LOCKED at ceiling 0 — fire M0 with a
+		// real coal dig before placing (the prospecting moves the player;
+		// the placement re-reads the current feet afterwards).
+		if (!fireM0ByDigging())
+			return fail("cycle: could not fire M0 (no coal within the dig "
+					"budget)");
+
 		// The generator goes at the player's feet, the furnace stacked on
 		// top (vertically adjacent -> same power network). The confirmed
 		// positions come from the authoritative ADDNODE confirmations (the
 		// engine resolves under/above; a previous scenario may have left a
 		// node at the feet, shifting the target to `above`).
-		const v3s16 feet = floatToInt(m_spawn_pos, BS);
+		const v3s16 feet = feetNode();
 		v3s16 gen_pos{0, 0, 0};
 		v3s16 furn_pos{0, 0, 0};
 
@@ -3359,6 +3504,397 @@ private:
 	}
 
 	// ------------------------------------------------------------------
+	// steam_slice — increment-0 grounding spike (WP5+WP6 plan)
+	// ------------------------------------------------------------------
+
+	/// Tier-2 mechanics spike for the steam age: prove the whole chain over
+	/// the real protocol on a v6 world —
+	///   pump (infinite water source) → pipe → boiler (coal + water boils
+	///   into steam) → pipe → steam turbine (steam → EU) → power grid →
+	///   purifier (25 EU draw — an exact single-turbine match) runs its
+	///   batch → concentrate in the output.
+	/// The purifier concentrate is the client-observable proof: the fluid
+	/// deltas carry no metadata event (GAP — recorded below), so the boiler
+	/// water/steam is invisible to the client and the chain is only visible
+	/// through the machine the turbine powers. The machines are /give inputs
+	/// (the Tier-2 mechanics convention); the no-/give acquisition path is
+	/// the increment-4 `steam_survival` scenario's job.
+	int runSteamSlice()
+	{
+		const auto t_start = std::chrono::steady_clock::now();
+		m_record_scenario = "steam-slice";
+
+		if (!connectAndJoin())
+			return 1;
+
+		m_pos = m_spawn_pos;
+		// Look down while clearing (the server culls block sends outside
+		// the camera sight cone).
+		m_pitch = 9000;
+
+		// --- content ids ------------------------------------------------
+		const content_t pump_id = contentId("factuanti:pump");
+		const content_t pipe_id = contentId("factuanti:pipe");
+		const content_t boiler_id = contentId("factuanti:boiler");
+		const content_t turbine_id = contentId("factuanti:steam_turbine");
+		const content_t purifier_id = contentId("factuanti:purifier_mk1");
+		if (pump_id == CONTENT_IGNORE || pipe_id == CONTENT_IGNORE ||
+				boiler_id == CONTENT_IGNORE || turbine_id == CONTENT_IGNORE ||
+				purifier_id == CONTENT_IGNORE)
+			return fail("steam_slice: required node ids missing from "
+					"nodedef");
+
+		// --- /give the mechanics inputs ----------------------------------
+		if (!giveItem("factuanti:pump", 1) ||
+				!giveItem("factuanti:pipe", 4) ||
+				!giveItem("factuanti:boiler", 1) ||
+				!giveItem("factuanti:steam_turbine", 1) ||
+				!giveItem("factuanti:purifier_mk1", 1) ||
+				!giveItem("factuanti:coal", 20) ||
+				!giveItem("factuanti:raw_iron_ore_normal", 4))
+			return fail("steam_slice: a /give failed");
+
+		// --- F10: fire M0 before the tier-1 placements -------------------
+		// The purifier/turbine/boiler/pump/pipe are tier-1 nodes — locked
+		// at ceiling 0. Prospect for a real coal dig (the milestone fires
+		// from the F07 commit); the player ends up at the shaft bottom and
+		// the geometry below re-reads the current feet.
+		if (!fireM0ByDigging())
+			return fail("steam_slice: could not fire M0 (no coal within the "
+					"dig budget)");
+
+		// --- geometry: a straight fluid line at feet level ----------------
+		// The purifier (feet) and the turbine (feet+dir) are 6-adjacent —
+		// the power grid chains them. The fluid line runs
+		// turbine → pipe → boiler → pipe → pump: every 6-adjacent fluid
+		// node joins one network (fluid.rs NEIGHBOR_OFFSETS), the pump is
+		// an infinite water source and the turbine consumes steam for EU.
+		// Clearing happens BEFORE any placement, and the whole direction
+		// is retried on the opposite side — a failed direction leaves
+		// harmless holes but never consumes a machine item.
+		const v3s16 feet = feetNode();
+		bool built = false;
+		v3s16 purifier_pos{0, 0, 0}, turbine_pos{0, 0, 0}, pipe1_pos{0, 0, 0},
+				boiler_pos{0, 0, 0}, pipe2_pos{0, 0, 0}, pump_pos{0, 0, 0};
+
+		for (const int dir : {1, -1}) {
+			const v3s16 step(static_cast<s16>(dir), 0, 0);
+			purifier_pos = feet;
+			turbine_pos = feet + step;
+			pipe1_pos = turbine_pos + step;
+			boiler_pos = pipe1_pos + step;
+			pipe2_pos = boiler_pos + step;
+			pump_pos = pipe2_pos + step;
+
+			const v3s16 positions[6] = {purifier_pos, turbine_pos,
+				pipe1_pos, boiler_pos, pipe2_pos, pump_pos};
+
+			// 1. Clear every position (digging is idempotent).
+			bool clear_ok = true;
+			for (const v3s16 &pos : positions) {
+				content_t c = nodeContentAt(pos);
+				if (c == CONTENT_IGNORE) {
+					pumpFor(600);
+					c = nodeContentAt(pos);
+				}
+				if (c == CONTENT_IGNORE) {
+					log("steam_slice: direction " +
+							std::to_string(dir) +
+							" — a position never became visible");
+					clear_ok = false;
+					break;
+				}
+				if (!isPassableContent(c)) {
+					const DigOutcome outcome = digNodeAt(pos);
+					if (outcome != DigOutcome::Removed) {
+						log("steam_slice: direction " +
+								std::to_string(dir) +
+								" — a position could not be cleared");
+						clear_ok = false;
+						break;
+					}
+					pumpFor(150);
+				}
+			}
+			if (!clear_ok)
+				continue;
+
+			// 2. Place the six nodes.
+			struct Place {
+				v3s16 pos;
+				const char *name;
+				content_t id;
+			};
+			const Place places[6] = {
+				{purifier_pos, "factuanti:purifier_mk1", purifier_id},
+				{turbine_pos, "factuanti:steam_turbine", turbine_id},
+				{pipe1_pos, "factuanti:pipe", pipe_id},
+				{boiler_pos, "factuanti:boiler", boiler_id},
+				{pipe2_pos, "factuanti:pipe", pipe_id},
+				{pump_pos, "factuanti:pump", pump_id},
+			};
+			bool place_ok = true;
+			for (const Place &pl : places) {
+				const s16 slot = mainSlotOf(pl.name);
+				if (slot < 0) {
+					log("steam_slice: '" + std::string(pl.name) +
+							"' vanished from the inventory");
+					place_ok = false;
+					break;
+				}
+				v3s16 confirmed{0, 0, 0};
+				if (!placeNode(static_cast<u16>(slot), pl.pos,
+							pl.pos + v3s16(0, 1, 0), pl.id, 15000,
+							pl.name, &confirmed)) {
+					log("steam_slice: " + std::string(pl.name) +
+							" placement not confirmed");
+					place_ok = false;
+					break;
+				}
+				log("steam_slice: placed " + std::string(pl.name) + " at (" +
+						std::to_string(confirmed.X) + "," +
+						std::to_string(confirmed.Y) + "," +
+						std::to_string(confirmed.Z) + ")");
+			}
+			if (place_ok) {
+				built = true;
+				break;
+			}
+		}
+		if (!built)
+			return fail("steam_slice: no clearable fluid-line geometry "
+					"around the spawn");
+
+		// --- fuel the boiler (its formspec must stay open for the 2 Hz
+		// inventory sync — opening the purifier below does not close it) ---
+		interactUseAt(boiler_pos);
+		const std::string boiler_form = formspecFormname(boiler_pos);
+		if (!waitFor([this, boiler_form] {
+				return m_formspec_names_seen.count(boiler_form) > 0;
+			}, 10000, "boiler formspec"))
+			return fail("steam_slice: boiler formspec never arrived");
+		if (!moveToMachine("factuanti:coal", 20, boiler_pos))
+			return fail("steam_slice: coal load into the boiler failed");
+		// The boiler's input mirror needs a nodemeta round-trip before the
+		// baseline is read (the engine metadata is the authority; the
+		// snapshot lags the main-side confirmation by one sync burst).
+		waitFor([this, boiler_pos] {
+				return snapshotTotal(machineInv(boiler_pos).input) >= 20;
+			}, 5000, "boiler fuel snapshot");
+		const u32 coal_before =
+				snapshotTotal(machineInv(boiler_pos).input);
+		log("steam_slice: boiler fuelled with " +
+				std::to_string(coal_before) + " coal");
+
+		// --- the purifier: recipe + raw iron ------------------------------
+		// The server validates a submit against the peer's LAST-SHOWN
+		// formspec — the purifier is (re)opened right before its submit.
+		interactUseAt(purifier_pos);
+		const std::string purif_form = formspecFormname(purifier_pos);
+		if (!waitFor([this, purif_form] {
+				return m_formspec_names_seen.count(purif_form) > 0;
+			}, 10000, "purifier formspec"))
+			return fail("steam_slice: purifier formspec never arrived");
+		sendFormspecSubmit(purif_form, {{"recipe_list", "CHG:6"}});
+		pumpFor(100);
+		if (!moveToMachine("factuanti:raw_iron_ore_normal", 4, purifier_pos))
+			return fail("steam_slice: raw iron load into the purifier "
+					"failed");
+
+		// --- wait for the chain -------------------------------------------
+		// First boil: water equalised into the boiler + 100 heat ticks +
+		// steam equalised to the turbine; the batch then needs 60 powered
+		// ticks (NoPower holds progress, so intermittent steam still
+		// completes it). Generous window.
+		const bool concentrate = waitFor([this, purifier_pos] {
+				return snapshotCount(machineInv(purifier_pos).output,
+						"factuanti:iron_ore") >= 1;
+			}, 300000, "purifier concentrate (steam chain)");
+
+		// --- observations for the gap record (non-fatal) ------------------
+		const u32 coal_left = snapshotTotal(machineInv(boiler_pos).input);
+		const bool coal_burned = coal_left < coal_before;
+		log("steam_slice: boiler coal " + std::to_string(coal_before) +
+				" -> " + std::to_string(coal_left) +
+				(coal_burned ? " (boils happened)" : " (NOT burned!)"));
+		// GAP (increment-0 record): DTP_FLUID_STATE_CHANGE writes
+		// fluid_type/fluid_level into the node metadata WITHOUT a change
+		// event (factory_bridge.cpp) — the client cannot observe the
+		// boiler water/steam directly; the chain is proven only through the
+		// powered machine's output.
+		// GAP (increment-0 record): the turbine EU injection is visible
+		// only through machines (DTP_TURBINE_POWER_OUTPUT is server-log
+		// only) — same reasoning.
+
+		if (!concentrate) {
+			// Diagnostic: the pump/turbine formspecs expose the RUST fluid
+			// state (Fluid: type + Level gauge) — dump them to localise the
+			// broken link (registration / network / steam / EU). The boiler
+			// is a MACHINE, so its formspec is the machine view (fuel
+			// list) — its fluid gauge hides behind the machine dispatch
+			// (recorded gap).
+			for (const v3s16 &probe_pos : {pump_pos, turbine_pos,
+					boiler_pos}) {
+				interactUseAt(probe_pos);
+				pumpFor(700);
+				log("steam_slice DIAG formspec at (" +
+						std::to_string(probe_pos.X) + "," +
+						std::to_string(probe_pos.Y) + "," +
+						std::to_string(probe_pos.Z) + "):\n" +
+						m_last_formspec);
+			}
+		}
+
+		const u64 duration_ms = elapsedMsSince(t_start);
+		const u32 concentrate_count =
+				snapshotCount(machineInv(purifier_pos).output,
+						"factuanti:iron_ore");
+		const std::string detail =
+				"coal_before=" + std::to_string(coal_before) +
+				" coal_left=" + std::to_string(coal_left) +
+				" coal_burned=" + (coal_burned ? "1" : "0") +
+				" concentrate=" + std::to_string(concentrate_count) +
+				" production=EXECUTED";
+		const bool pass = concentrate && coal_burned;
+		record(pass, duration_ms, "steam-slice",
+				pass ? detail : detail +
+						" error=\"steam chain incomplete\"");
+
+		if (m_srp_user)
+			srp_user_delete(static_cast<SRPUser *>(m_srp_user));
+		m_con->Disconnect();
+
+		std::cout << "driver: scenario steam_slice "
+				<< (pass ? "PASS" : "FAIL") << " in " << duration_ms
+				<< "ms (" << detail << ")" << std::endl;
+		if (!pass)
+			std::cerr << "driver: FAIL: the steam chain did not deliver EU "
+					"(no concentrate, or the boiler never burned)"
+					<< std::endl;
+		return pass ? 0 : 1;
+	}
+
+	// ------------------------------------------------------------------
+	// f10_gates — F10 stock-client gate scenario (increment 1)
+	// ------------------------------------------------------------------
+
+	/// The 11b F10 stock-client line on a FRESH world (ceiling 0): a new
+	/// player cannot place or craft locked content — the refusals are
+	/// observed over the stock protocol (no ADDNODE confirmation for the
+	/// placement; no craft result for the craft) — and a real coal dig fires
+	/// M0, lifting the ceiling so the SAME placement and craft then succeed.
+	/// (Recipe selection needs a placed machine — impossible at ceiling 0 by
+	/// design; the Rust tests cover the set_machine_recipe gate.)
+	int runF10Gates()
+	{
+		const auto t_start = std::chrono::steady_clock::now();
+		m_record_scenario = "f10-gates";
+
+		if (!connectAndJoin())
+			return 1;
+
+		m_pos = m_spawn_pos;
+		m_pitch = 9000;
+
+		const content_t furn_id = contentId("factuanti:furnace_mk1");
+		if (furn_id == CONTENT_IGNORE)
+			return fail("f10_gates: furnace_mk1 missing from nodedef");
+
+		// --- Locked placement refused at ceiling 0 ------------------------
+		if (!giveItem("factuanti:furnace_mk1", 1))
+			return fail("f10_gates: furnace item not received");
+		const s16 furn_slot = mainSlotOf("factuanti:furnace_mk1");
+		if (furn_slot < 0)
+			return fail("f10_gates: the furnace item vanished");
+		const v3s16 feet = feetNode();
+		v3s16 confirmed{0, 0, 0};
+		if (placeNode(static_cast<u16>(furn_slot), feet,
+				feet + v3s16(0, 1, 0), furn_id, 3000, "locked furnace",
+				&confirmed)) {
+			return fail("f10_gates: the LOCKED placement succeeded at "
+					"ceiling 0 (F10 U3 not enforced!)");
+		}
+		log("f10_gates: locked placement refused at ceiling 0 (U3 "
+				"verified)");
+
+		// --- Locked craft refused at ceiling 0 ----------------------------
+		// 8 stone -> furnace_mk1 (shapeless, one per grid slot): the output
+		// is tier-1, locked at ceiling 0 — the Craft action must be vetoed
+		// (no craftresult; the refused craft leaves the grid untouched).
+		if (!giveItem("factuanti:stone", 8))
+			return fail("f10_gates: stone not received");
+		const s16 stone_slot = mainSlotOf("factuanti:stone");
+		if (stone_slot < 0)
+			return fail("f10_gates: the stone vanished");
+		for (u16 i = 0; i < 8; i++) {
+			sendInventoryActionMove(playerLocation(), "main", stone_slot,
+					playerLocation(), "craft", static_cast<s16>(i), 1);
+		}
+		if (!waitFor([this] { return listTotal("craft") >= 8; }, 5000,
+				"craft grid fill"))
+			return fail("f10_gates: the craft grid did not fill");
+		sendInventoryActionCraft(1);
+		if (waitFor([this] {
+				return listCount("craftresult", 0) >= 1;
+			}, 3000, "locked craft result")) {
+			return fail("f10_gates: the LOCKED craft succeeded at ceiling 0 "
+					"(F10 U2 not enforced!)");
+		}
+		log("f10_gates: locked craft refused at ceiling 0 (U2 verified)");
+
+		// --- M0 by a real coal dig ----------------------------------------
+		if (!fireM0ByDigging())
+			return fail("f10_gates: M0 could not fire (no coal in budget)");
+		// The milestone fires server-side (check_milestones on the next
+		// poll) — give it a moment before the unlocked retries.
+		pumpFor(600);
+
+		// --- The same craft now succeeds -----------------------------------
+		// The refused craft left the grid untouched: re-submit it.
+		sendInventoryActionCraft(1);
+		const bool crafted = waitFor([this] {
+				return listCount("craftresult", 0) >= 1 &&
+						listItemName("craftresult", 0) ==
+								std::string("factuanti:furnace_mk1");
+			}, 10000, "unlocked craft result");
+		if (!crafted)
+			return fail("f10_gates: the craft still failed after M0");
+		log("f10_gates: the craft succeeded after M0 (U2 gate verified)");
+		sendInventoryActionMove(playerLocation(), "craftresult", 0,
+				playerLocation(), "main", -1, 1);
+		waitFor([this] {
+				return mainItemCount("factuanti:furnace_mk1") >= 2;
+			}, 5000, "craft result to main");
+
+		// --- The same placement now succeeds --------------------------------
+		// The refused placement left the item in the inventory.
+		const s16 furn_slot2 = mainSlotOf("factuanti:furnace_mk1");
+		if (furn_slot2 < 0)
+			return fail("f10_gates: the furnace item vanished after M0");
+		v3s16 placed{0, 0, 0};
+		const v3s16 now = feetNode();
+		if (!placeNode(static_cast<u16>(furn_slot2), now,
+				now + v3s16(0, 1, 0), furn_id, 15000, "unlocked furnace",
+				&placed))
+			return fail("f10_gates: the placement still failed after M0");
+		log("f10_gates: the placement succeeded after M0 (U3 gate verified)");
+
+		const u64 duration_ms = elapsedMsSince(t_start);
+		record(true, duration_ms, "f10-gates",
+				"locked placement+craft refused at ceiling 0; M0 fired by a "
+				"real coal dig; the same placement+craft succeeded after "
+				"production=EXECUTED");
+
+		if (m_srp_user)
+			srp_user_delete(static_cast<SRPUser *>(m_srp_user));
+		m_con->Disconnect();
+
+		std::cout << "driver: scenario f10_gates PASS in " << duration_ms
+				<< "ms" << std::endl;
+		return 0;
+	}
+
+	// ------------------------------------------------------------------
 	// helpers
 	// ------------------------------------------------------------------
 
@@ -3435,10 +3971,25 @@ private:
 	/// of it (name-based: robust against a persisted inventory).
 	bool giveItem(const std::string &item, u16 count)
 	{
-		sendChat("/giveme " + item + " " + std::to_string(count));
-		return waitFor([this, item, count] {
-				return mainItemCount(item) >= count;
-			}, 10000, "giveme " + item);
+		// The engine rate-limits player chat (chat_message_limit_per_10sec,
+		// second-resolution allowance recovery): a burst of /giveme commands
+		// can drop one. Pace the messages and retry once the allowance has
+		// recovered — a give is idempotent for the scenarios (the counts are
+		// snapshot-based).
+		for (int attempt = 0; attempt < 3; attempt++) {
+			sendChat("/giveme " + item + " " + std::to_string(count));
+			if (waitFor([this, item, count] {
+					return mainItemCount(item) >= count;
+				}, 10000, "giveme " + item)) {
+				std::this_thread::sleep_for(
+						std::chrono::milliseconds(1300));
+				return true;
+			}
+			log("give retry: '" + item + "' did not arrive (chat rate "
+					"limit?) — waiting 3 s");
+			std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+		}
+		return false;
 	}
 
 	/// INTERACT_USE aimed at a node (opens its machine formspec).
@@ -3667,6 +4218,10 @@ private:
 	u32 m_media_announce_bytes = 0;
 	content_t m_chest_content = CONTENT_IGNORE;
 	bool m_got_move_player = false;
+	/// Set when the stage-2 join burst failed (the retryable race with a
+	/// previous session's player-allocation cleanup — connectAndJoin
+	/// retries in that case only).
+	bool m_join_race = false;
 	v3f m_spawn_pos{0, 0, 0};
 	/// The driver's claimed position (the stock client predicts movement and
 	/// declares it; the server is non-physical for players). Initialized from

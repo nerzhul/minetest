@@ -373,6 +373,15 @@ void factory_set_time_of_day(FactoryHandle *handle, float time_of_day);
 void factory_note_ore_mined(FactoryHandle *handle, uint16_t ore_item_id);
 // Jalon BuildMachine : un node factory a été posé.
 void factory_note_node_built(FactoryHandle *handle, const char *node_name);
+// F10 règle U3 : le node peut-il être posé sous le plafond de progression
+// courant ? 1 = oui (placeable + unlock_tier <= ceiling), 0 = verrouillé.
+// Un node inconnu du registre Factuanti appartient au moteur (1).
+uint8_t factory_node_unlocked_locked(FactoryHandle *handle,
+		const char *node_name);
+// F10 règle U1 : l'item est-il déverrouillé sous le plafond courant ?
+// 1 = déverrouillé (ou inconnu du registre Factuanti = moteur), 0 = verrouillé.
+uint8_t factory_item_unlocked_locked(FactoryHandle *handle,
+		const char *item_name);
 
 // --- Phase 6b : gisements de ressources ---
 // Définit la cible d'une foreuse (gisement sous la machine). ore_item_id 0
@@ -435,8 +444,10 @@ class ServerEnvironment;
 class PlayerSAO;
 class Map;
 class IGameDef;
+class InventoryManager;
 
 struct InventoryAction;
+struct ICraftAction;
 
 namespace factuanti {
 
@@ -472,6 +483,15 @@ class FactoryBridge;
 /// when the action may apply.
 bool vetoInventoryAction(const FactoryBridge *bridge,
 		const InventoryAction *action);
+
+/// F10 rule U2: the typed craft veto for one player craft-grid craft. The
+/// engine matches the grid through getCraftingResult — the same function
+/// ICraftAction::apply uses, so there is no second matcher — and Rust
+/// decides the unlocks of every grid input and of the result. Items unknown
+/// to the Factuanti registry are engine-owned (allowed). Returns false when
+/// the craft is locked or the Factuanti surface fails closed.
+bool vetoCraftAction(const FactoryBridge *bridge, InventoryManager *mgr,
+		IGameDef *gamedef, const ICraftAction &action);
 
 class FactoryBridge {
 public:
@@ -605,6 +625,17 @@ public:
 
 	/// Jalon BuildMachine : un node factory a été posé.
 	void noteNodeBuilt(const std::string &node_name);
+
+	/// F10 rule U3: may the named node be placed under the current
+	/// progression ceiling? The Rust rule engine decides (registry
+	/// placeability + unlock_tier <= ceiling); C++ only applies the answer.
+	/// Nodes unknown to the Factuanti registry are engine-owned (true).
+	bool nodeUnlocked(const std::string &name) const;
+
+	/// F10 rule U1: is the named item unlocked under the current ceiling?
+	/// Items unknown to the Factuanti registry are engine-owned (true) —
+	/// the veto never gates non-Factuanti content.
+	bool itemUnlocked(const std::string &name) const;
 
 	/// Messages de jalons en attente de diffusion (remplis pendant
 	/// pollAndApplyDeltas, vidés par le Server qui les diffuse en chat).

@@ -625,11 +625,16 @@ impl ItemRegistry {
         ];
 
         // F03: derive node-backed entries from the node registry (the single
-        // source of truth for obtainable node items). display_name/texture/
-        // tier are unused for node-backed items — C++ skips their item
-        // registration (the node auto-registers the ITEM_NODE) and dropdowns
-        // render `name`. The authoritative fields (id, name, stack_max) come
-        // from NodeDef; non-obtainable nodes (item_ref None) are absent.
+        // source of truth for obtainable node items). display_name/texture are
+        // unused for node-backed items — C++ skips their item registration
+        // (the node auto-registers the ITEM_NODE) and dropdowns render
+        // `name`. The authoritative fields (id, name, stack_max, and the
+        // progression `tier`) come from NodeDef: the tier MUST mirror the
+        // node's `unlock_tier`, because the F10 rule-U2 gates (the craft veto
+        // beside the engine recipe match, and recipe selection) resolve a
+        // node-backed item through this registry — a hardcoded tier 0 would
+        // mark every machine craftable at ceiling 0 (the f10-gates spike).
+        // Non-obtainable nodes (item_ref None) are absent.
         for node in super::node_registry().all() {
             if let Some(id) = node.item_ref {
                 items.push(GameItem {
@@ -638,7 +643,7 @@ impl ItemRegistry {
                     display_name: node.name,
                     texture: "",
                     stack_max: node.stack_max,
-                    tier: 0,
+                    tier: node.unlock_tier,
                 });
             }
         }

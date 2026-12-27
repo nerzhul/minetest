@@ -56,13 +56,19 @@ worldpath="$(mktemp -d "${TMPDIR:-/tmp}/factuanti_e2e_t2.XXXXXX")"
 survival_world=""
 survival_pid=""
 cleanup() {
+	# The exit status that triggered this trap (an `exit N` below, or a
+	# signal death): the kill/wait/rm dance below can otherwise swallow it
+	# (observed: a FAIL run exiting 0), so it is captured here and re-exited
+	# explicitly — CI integrity requires a non-zero status on failure.
+	local rc=$?
 	# Shut the servers down (SIGTERM), then remove the throwaway worlds.
 	[ -n "${server_pid:-}" ] && kill "$server_pid" 2>/dev/null
-	wait "$server_pid" 2>/dev/null
+	wait "${server_pid:-0}" 2>/dev/null
 	[ -n "${survival_pid:-}" ] && kill "$survival_pid" 2>/dev/null
-	wait "$survival_pid" 2>/dev/null
+	wait "${survival_pid:-0}" 2>/dev/null
 	rm -rf "$worldpath"
 	[ -n "$survival_world" ] && rm -rf "$survival_world"
+	exit "$rc"
 }
 trap cleanup EXIT
 

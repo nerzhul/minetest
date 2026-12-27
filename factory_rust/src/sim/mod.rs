@@ -69,20 +69,6 @@ pub fn daylight_factor(time_of_day: f32) -> f32 {
     angle.sin().max(0.0)
 }
 
-/// Phase 6b: consumes `heat_needed` units of fuel heat from a machine's
-/// input slots (fuel_heat table). Items are consumed in slot order; a
-/// non-fuel stack is skipped. Returns the heat actually consumed
-/// (<= heat_needed).
-fn consume_fuel(machine: &mut Machine, heat_needed: u32) -> u32 {
-    let plan = energy_burn_plan(machine, heat_needed);
-    let heat: u32 = plan
-        .iter()
-        .map(|&(_, item, count)| fuel_heat(item) * count as u32)
-        .sum();
-    apply_energy_burn_plan(machine, &plan);
-    heat
-}
-
 /// F05/B1: the energy-burn PLAN for `heat_needed` heat units — the
 /// `(slot, item_id, count)` stacks a fueled machine would consume, in slot
 /// order, up to the heat budget. Pure computation (no mutation): the caller
@@ -323,20 +309,30 @@ impl FactorySim {
     }
 
     pub fn set_machine_recipe(&mut self, pos: BlockPos, recipe_id: u16) -> bool {
-        let Some(machine) = self.machines.get_mut(&pos) else {
+        let Some(machine_type) = self.machines.get(&pos).map(|m| m.machine_type) else {
             return false;
         };
-        let valid = self
+        let compatible = self
             .recipes
             .get(recipe_id)
-            .map(|r| r.machine_type == machine.machine_type)
+            .map(|r| r.machine_type == machine_type)
             .unwrap_or(false);
-        if valid {
-            machine.recipe_id = recipe_id;
-            machine.progress = 0;
-            self.bump_generation();
+        if !compatible {
+            return false;
         }
-        valid
+        // F10 rule U2: a recipe is selectable only when every item input
+        // and output is unlocked at the current ceiling. The formspec list
+        // stays index-stable (locked entries are marked in the view), so
+        // every typed submit revalidates here — this is the single mutation
+        // chokepoint for recipe selection.
+        if !self.is_recipe_unlocked(recipe_id) {
+            return false;
+        }
+        let machine = self.machines.get_mut(&pos).expect("machine checked");
+        machine.recipe_id = recipe_id;
+        machine.progress = 0;
+        self.bump_generation();
+        true
     }
 
     /// Adds an item to a machine's input inventory.
@@ -758,7 +754,13 @@ impl FactorySim {
                 continue;
             }
 
-            if node.fluid_type == FluidType::Water && node.volume > 0 && heat > 0 {
+            // The fire keeps converting while fuel and volume last — ANY
+            // fluid type boils (the increment-0 spike caught the Water-only
+            // condition stalling the boiler after the first boil). The boil
+            // hint publishes on the PUBLIC delta queue (see below), so it
+            // never depends on the tick window surviving the generation
+            // gate.
+            if node.volume > 0 && heat > 0 {
                 node.temperature = node.temperature.saturating_add(1);
                 if node.temperature >= BOIL_TEMPERATURE {
                     // Boil: min(volume, 100) converted to steam,
@@ -769,9 +771,37 @@ impl FactorySim {
                     node.temperature = 0;
                     node.volume += steam; // simplification: steam stays at the node
 
-                    // Consume the fuel (machine inventory)
-                    if let Some(machine) = self.machines.get_mut(&pos) {
-                        consume_fuel(machine, BOIL_FUEL_HEAT);
+                    // Consume the fuel through the energy-burn HINT path
+                    // (the generator's pattern): the drained batch owns the
+                    // authoritative native decrement + the mirror
+                    // reconciliation, so the engine metadata (the formspec
+                    // fuel list) stops diverging from the Rust mirror.
+                    //
+                    // The hint rides the PUBLIC delta queue, NOT the
+                    // generation-gated tick results: the boil's state changes
+                    // (the fluid conversion + the fuel projection below) are
+                    // applied unconditionally and the gate never rolls them
+                    // back, so the hint must publish with them. A gated hint
+                    // is dropped whenever any external mutation (the 2 Hz
+                    // formspec sync, a committed batch) lands during the tick
+                    // window — and a lost hint freezes the native fuel
+                    // accounting forever (increment-0 spike: coal_left frozen
+                    // at its loaded value while the boils happened). The hint
+                    // stays advisory: the drained batch validates native-wins
+                    // + CAS-revalidates, and the commit reconciles the mirror
+                    // to the native poststate (idempotent — never a second
+                    // blind decrement).
+                    let plan = match self.machines.get_mut(&pos) {
+                        Some(machine) => {
+                            let plan = energy_burn_plan(machine, BOIL_FUEL_HEAT);
+                            apply_energy_burn_plan(machine, &plan);
+                            plan
+                        }
+                        None => Vec::new(),
+                    };
+                    for &(slot, item, count) in &plan {
+                        self.delta_queue
+                            .push(SimDelta::energy_burn(pos, slot as i16, item, count));
                     }
 
                     deltas.push(SimDelta::fluid_state_change(
@@ -871,6 +901,14 @@ impl FactorySim {
         self.discovered_ores.insert(ore_item_id);
     }
 
+    /// F10 step 5: account `count` produced units of `item_id` — called by
+    /// `factory_batch_commit_locked` for the committed recipe cycles of a
+    /// durable batch (production accounting rides the ACTUAL batch results,
+    /// never the hints). Feeds the ProduceItem milestone counters.
+    pub fn note_item_produced(&mut self, item_id: u16, count: u64) {
+        *self.total_produced.entry(item_id).or_insert(0) += count;
+    }
+
     /// F07 manual-dig exhaustion (`factory_clear_miners_targeting_locked`):
     /// clear the target of every drill standing over `deposit_pos` (a drill at
     /// `deposit_pos + Y` targets the deposit below it). An exhausted deposit
@@ -942,28 +980,24 @@ impl FactorySim {
     //
     // Thin wrappers over the content::progression rule engine bound to this
     // sim's completed-milestone state. These are the Rust side the C++ adapter
-    // will call to refuse locked content. They are STAGED ahead of enforcement
-    // (which also needs F02, F08 and the node `unlock_tier` balance), so they
-    // carry a transitional `#[allow(dead_code)]` (the NodeRegistry pattern),
-    // removed once the adapter wires them.
+    // calls to refuse locked content (ENFORCED: the placement/craft/recipe
+    // gates query them before any mutation — no C++ unlock parser or table).
 
     /// The current progression ceiling: the maximum `unlocks_up_to_tier` over
     /// completed milestones (0 if none). Rule M1 makes this order-independent.
-    /// Consumed by the read-only tech-tree view and, later, enforcement.
+    /// Consumed by the read-only tech-tree view and the enforcement gates.
     pub fn tech_ceiling(&self) -> u8 {
         crate::content::progression::tech_ceiling(&self.completed_milestones)
     }
 
     /// Whether a specific milestone has been completed. Drives the read-only
-    /// tech-tree view (F10 step 7, via `build_tech_tree_formspec`) and, later,
-    /// enforcement.
+    /// tech-tree view (F10 step 7, via `build_tech_tree_formspec`).
     pub fn is_milestone_completed(&self, milestone_id: u8) -> bool {
         self.completed_milestones.contains(&milestone_id)
     }
 
     /// Rule U1: is this item unlocked at the current ceiling? (tier 0 items and
     /// `tier <= ceiling` are unlocked; unknown ids fail closed.)
-    #[allow(dead_code)] // F10: staged for enforcement.
     pub fn is_item_unlocked(&self, item_id: u16) -> bool {
         crate::content::progression::item_unlocked(item_id, self.tech_ceiling())
     }
@@ -971,7 +1005,6 @@ impl FactorySim {
     /// Rule U2 (item part): is this recipe unlocked at the current ceiling?
     /// Every used item input/output must be unlocked; fluid requirements are
     /// the F11 fluid network's concern.
-    #[allow(dead_code)] // F10: staged for enforcement.
     pub fn is_recipe_unlocked(&self, recipe_id: u16) -> bool {
         let Some(recipe) = self.recipes.get(recipe_id) else {
             return false;
@@ -1040,13 +1073,34 @@ impl FactorySim {
         let Some(machine) = self.machines.get_mut(&pos) else {
             return false;
         };
+        // The ~2 Hz formspec refresh syncs every open machine UNCONDITIONALLY
+        // — bumping on every sync would invalidate the in-flight worker tick
+        // ~2x per second per open formspec and chronically drop its results
+        // (the steam-spike stall: the gated boil hints never reached the
+        // batch). The sync is a native→mirror reconciliation: when the mirror
+        // already carries the native state the reconciliation is a no-op —
+        // skip the bump (nothing mutated, no tick needs invalidating). A real
+        // divergence (the player moved items natively, a fuel projection ahead
+        // of the native store) still bumps: the worker snapshot was frozen
+        // against the old mirror.
+        let mut changed = false;
         for (i, slot) in machine.input.iter_mut().enumerate() {
-            *slot = input.get(i).copied().unwrap_or(ItemStack::EMPTY);
+            let native = input.get(i).copied().unwrap_or(ItemStack::EMPTY);
+            if *slot != native {
+                *slot = native;
+                changed = true;
+            }
         }
         for (i, slot) in machine.output.iter_mut().enumerate() {
-            *slot = output.get(i).copied().unwrap_or(ItemStack::EMPTY);
+            let native = output.get(i).copied().unwrap_or(ItemStack::EMPTY);
+            if *slot != native {
+                *slot = native;
+                changed = true;
+            }
         }
-        self.bump_generation();
+        if changed {
+            self.bump_generation();
+        }
         true
     }
 
@@ -2158,20 +2212,14 @@ impl FactorySim {
         while count < buffer.len() {
             match self.delta_queue.pop() {
                 Some(delta) => {
-                    // Phase 6: production counting (ProduceItem milestones)
-                    // — delta drained, we read its payload. Phase 6b: up to
-                    // 2 outputs per cycle (concentrate + gangue).
-                    if delta.delta_type == DeltaType::CycleComplete {
-                        let payload = unsafe { delta.payload.cycle };
-                        for (item, count) in [
-                            (payload.output_item_0, payload.output_count_0),
-                            (payload.output_item_1, payload.output_count_1),
-                        ] {
-                            if item != 0 {
-                                *self.total_produced.entry(item).or_insert(0) += count as u64;
-                            }
-                        }
-                    }
+                    // F10 step 5: the production accounting MOVED to the
+                    // committed-batch path (PendingBatch.produced_items ->
+                    // note_item_produced inside factory_batch_commit_locked).
+                    // A CycleComplete delta is a HINT (the worker marks the
+                    // machine pending; the drained batch owns the actual
+                    // consumption/production) — counting it here would count
+                    // planned output, including cycles the batch later
+                    // refuses.
                     buffer[count] = delta;
                     count += 1;
                 }
@@ -2265,6 +2313,22 @@ impl FactorySim {
         // commit, so apply any cycle-completion poststates directly here (the
         // production async path applies them through `factory_batch_commit_locked`).
         self.apply_ready_cycles();
+    }
+
+    /// Test and Tier-2 scenario support (F10): mark every milestone
+    /// completed so the progression ceiling reaches its maximum (rule M1).
+    /// The machine/formspec/FFI mechanics tests exercise unlocked content;
+    /// the gates themselves are covered by the progression tests, which keep
+    /// the ceiling-0 baseline. The live path stays `check_milestones` (the
+    /// actual counters) — this helper only seeds the completed set.
+    /// `dead_code` is allowed for the lib target: the helper is consumed by
+    /// the in-crate test modules only (the private `sim` module hides it
+    /// from the crate boundary).
+    #[allow(dead_code)]
+    pub fn unlock_all_progression(&mut self) {
+        for milestone in crate::content::progression::load_milestones() {
+            self.completed_milestones.insert(milestone.id);
+        }
     }
 
     /// Apply the validated poststate of every machine whose recipe cycle is

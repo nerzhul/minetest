@@ -759,12 +759,25 @@ void Server::handleCommand_InventoryAction(NetworkPacket* pkt)
 	// repairs the client prediction (the engine's normal bad-prediction
 	// repair path).
 #ifdef BUILD_FACTUANTI_RUST
-	if (m_factory_bridge &&
-			!factuanti::vetoInventoryAction(m_factory_bridge.get(), a.get())) {
-		infostream << "TOSERVER_INVENTORY_ACTION: Factuanti veto denied for "
-				<< player->getName() << std::endl;
-		SendInventory(player, true);
-		return;
+	if (m_factory_bridge) {
+		// F10 rule U2: a craft is refused when the recipe's inputs or its
+		// result are locked — the engine matches the grid (the same
+		// getCraftingResult apply uses) and Rust decides the unlocks.
+		if (a->getType() == IAction::Craft &&
+				!factuanti::vetoCraftAction(m_factory_bridge.get(),
+						m_inventory_mgr.get(), this,
+						*static_cast<const ICraftAction *>(a.get()))) {
+			infostream << "TOSERVER_INVENTORY_ACTION: Factuanti craft veto "
+					"denied for " << player->getName() << std::endl;
+			SendInventory(player, true);
+			return;
+		}
+		if (!factuanti::vetoInventoryAction(m_factory_bridge.get(), a.get())) {
+			infostream << "TOSERVER_INVENTORY_ACTION: Factuanti veto denied for "
+					<< player->getName() << std::endl;
+			SendInventory(player, true);
+			return;
+		}
 	}
 #endif
 
@@ -1348,30 +1361,43 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 		// hooks. The wielded item is left untouched on any rejection.
 		if (!lua_handled && selected_item.has_value() &&
 				m_factory_bridge && m_env) {
-			const factuanti::PlacementOutcome outcome =
-					factuanti::tryNativeNodePlacement(m_env->getMap(),
-							*m_nodedef, *m_itemdef, playersao,
-							player->getName(), m_script.get(), pointed,
-							*selected_item);
-			if (outcome.attempted) {
-				if (outcome.success) {
-					if (playersao->setWieldedItem(*selected_item))
-						SendInventory(player, true);
-					prediction_success = had_prediction &&
-							outcome.prediction_matches;
-				} else {
-					// Rejected: revert the client prediction.
-					infostream << "Factuanti: native place rejected at under=("
-							<< pointed.node_undersurface.X << ","
-							<< pointed.node_undersurface.Y << ","
-							<< pointed.node_undersurface.Z << ") above=("
-							<< pointed.node_abovesurface.X << ","
-							<< pointed.node_abovesurface.Y << ","
-							<< pointed.node_abovesurface.Z
-							<< ") reject=" << (int)outcome.reject
-							<< " item=" << selected_item->name
-							<< std::endl;
-					prediction_success = false;
+			// F10 rule U3: locked content is refused server-side BEFORE any
+			// mutation — the Rust progression ceiling decides (registry
+			// placeability + unlock_tier <= ceiling); the client prediction
+			// is reverted through the stock bad-prediction repair below.
+			const bool factuanti_locked = factuanti_native_item &&
+					!m_factory_bridge->nodeUnlocked(selected_item->name);
+			if (factuanti_locked) {
+				infostream << "Factuanti: native place LOCKED (F10 U3): "
+						<< selected_item->name << std::endl;
+				prediction_success = false;
+			} else {
+				const factuanti::PlacementOutcome outcome =
+						factuanti::tryNativeNodePlacement(m_env->getMap(),
+								*m_nodedef, *m_itemdef, playersao,
+								player->getName(), m_script.get(), pointed,
+								*selected_item);
+				if (outcome.attempted) {
+					if (outcome.success) {
+						if (playersao->setWieldedItem(*selected_item))
+							SendInventory(player, true);
+						prediction_success = had_prediction &&
+								outcome.prediction_matches;
+					} else {
+						// Rejected: revert the client prediction.
+						infostream << "Factuanti: native place rejected at "
+								"under=("
+								<< pointed.node_undersurface.X << ","
+								<< pointed.node_undersurface.Y << ","
+								<< pointed.node_undersurface.Z << ") above=("
+								<< pointed.node_abovesurface.X << ","
+								<< pointed.node_abovesurface.Y << ","
+								<< pointed.node_abovesurface.Z
+								<< ") reject=" << (int)outcome.reject
+								<< " item=" << selected_item->name
+								<< std::endl;
+						prediction_success = false;
+					}
 				}
 			}
 		}

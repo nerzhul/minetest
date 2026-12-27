@@ -113,6 +113,12 @@ struct PendingBatch {
     /// extraction, never after a refusal or a read-only view (guide 11a F07
     /// step 8).
     discover_ores: Vec<u16>,
+    /// F10 step 5: the item production of this batch's committed recipe
+    /// cycles (item id -> total count, aggregated). `factory_batch_commit_locked`
+    /// reports it only after the commit is durable — production accounting
+    /// rides the ACTUAL batch results, never the hints (the ProduceItem
+    /// milestones count committed output, not planned output).
+    produced_items: Vec<(u16, u64)>,
     /// F07 manual dig: the deposits this batch exhausted (initialized zero
     /// counter). `factory_batch_commit_locked` clears every miner targeting
     /// each of them (`factory_clear_miners_targeting_locked`) once the commit
@@ -1418,6 +1424,13 @@ fn parse_machine_recipe_submit(
         recipe_id = Some(*available.get(idx1 - 1)?);
     }
     let recipe_id = recipe_id?; // no recipe_list → nothing to apply → refusal
+                                // F10 rule U2 revalidation: the index list stays stable (locked entries
+                                // are marked in the view, never renumbered), so a typed submit can
+                                // reference a locked recipe — refuse it here. The batch apply path
+                                // re-checks at set_machine_recipe (belt and suspenders).
+    if !sim.is_recipe_unlocked(recipe_id) {
+        return None;
+    }
     Some(SubmitPoststate::MachineRecipe { pos, recipe_id })
 }
 
@@ -5535,6 +5548,31 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             }
         }
 
+        // 9c. F10 step 5: the item production of this batch's committed
+        //     recipe cycles. A completed cycle produces exactly its recipe's
+        //     outputs (the poststate contract) — aggregated per item id and
+        //     reported by the commit only once it is durable (production
+        //     accounting rides the ACTUAL batch results, never the hints).
+        let mut produced_items: Vec<(u16, u64)> = Vec::new();
+        for (pos, _post) in &recipe_applied {
+            let recipe_id = match sim.machines.get(pos) {
+                Some(m) => m.recipe_id,
+                None => continue,
+            };
+            let Some(recipe) = sim.recipes.get(recipe_id) else {
+                continue;
+            };
+            for slot in recipe.outputs.iter() {
+                if slot.is_used() {
+                    let e = produced_items.iter_mut().find(|(id, _)| *id == slot.item);
+                    match e {
+                        Some((_, count)) => *count += u64::from(slot.count),
+                        None => produced_items.push((slot.item, u64::from(slot.count))),
+                    }
+                }
+            }
+        }
+
         // 10. Stash the pending batch + fill the out pod.
         // F04 step 11: the ACTUAL transfer results of this batch, reported
         // by `factory_transfer_result_locked` inside the commit's locked
@@ -5557,6 +5595,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             poststate_manifest,
             store_images: images.images.clone(),
             discover_ores,
+            produced_items,
             exhausted_deposits,
             transfer_results,
             logistics_config_changes,
@@ -5723,6 +5762,14 @@ pub unsafe extern "C" fn factory_batch_commit_locked(
                 // of record, so conservation holds regardless.
                 for deposit_pos in pending.exhausted_deposits {
                     sim.clear_miners_targeting_deposit(deposit_pos);
+                }
+                // F10 step 5: report the item production of this batch's
+                // committed recipe cycles — only now that the commit is
+                // durable (production accounting rides the ACTUAL batch
+                // results, never the hints). Feeds the ProduceItem
+                // milestones through the sim counters.
+                for (item_id, count) in pending.produced_items {
+                    sim.note_item_produced(item_id, count);
                 }
                 PERSIST_STATUS_OK
             }
@@ -6183,6 +6230,13 @@ mod ffi_persistence_tests {
         let mut out = zeroed::<FactoryRecoverOutPod>();
         let st =
             unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) };
+        // F10: mechanics tests exercise unlocked content (the gates are
+        // covered by the progression tests).
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            sim.unlock_all_progression();
+        }
         assert_eq!(st, PERSIST_STATUS_OK);
         assert_eq!(out.plan, 0, "proven-new world starts fresh");
 
@@ -7520,6 +7574,13 @@ mod ffi_persistence_tests {
             unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
             PERSIST_STATUS_OK
         );
+        // F10: mechanics tests exercise unlocked content (the gates are
+        // covered by the progression tests).
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            sim.unlock_all_progression();
+        }
 
         // Seed a furnace and its block's native pre-state (unique position so
         // the thread-local test store never collides with another case).
@@ -7683,6 +7744,13 @@ mod ffi_persistence_tests {
             unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
             PERSIST_STATUS_OK
         );
+        // F10: mechanics tests exercise unlocked content (the gates are
+        // covered by the progression tests).
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            sim.unlock_all_progression();
+        }
 
         // Seed a furnace with an input and save a snapshot.
         let pos = BlockPos {
@@ -9166,6 +9234,13 @@ mod ffi_persistence_tests {
             unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
             PERSIST_STATUS_OK
         );
+        // F10: mechanics tests exercise unlocked content (the gates are
+        // covered by the progression tests).
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            sim.unlock_all_progression();
+        }
 
         let pos = BlockPos { x: 3, y: 64, z: -5 };
         assert!(unsafe { factory_add_machine(handle, pos.x, pos.y, pos.z, 1) });
@@ -9430,6 +9505,83 @@ pub unsafe extern "C" fn factory_inventory_edit_veto_locked(
             return 0; // players never write machine output
         }
         1
+    }))
+    .unwrap_or(0)
+}
+
+/// F10 rule U3: may the named node be placed under the current progression
+/// ceiling?
+///
+/// Returns 1 only for a known Factuanti placeable node whose `unlock_tier`
+/// is within the sim's current ceiling (the maximum `unlocks_up_to_tier`
+/// over the completed milestones — rule M1). Nodes unknown to the Factuanti
+/// registry are engine-owned and return 1 (the veto never gates non-
+/// Factuanti content). Null handle/name or a caught panic denies
+/// (fail-closed for the Factuanti surface).
+///
+/// # Safety
+/// `handle` from `factory_init` (or null); `name` a valid NUL-terminated C
+/// string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_node_unlocked_locked(
+    handle: *mut FactoryHandle,
+    name: *const c_char,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || name.is_null() {
+            return 0; // fail closed
+        }
+        let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+            return 0;
+        };
+        let Some(sim) = sim_lock(handle) else {
+            return 0; // fail closed
+        };
+        let Some(node) = crate::content::node_registry().get(name) else {
+            return 1; // engine-owned content: not Factuanti-gated
+        };
+        if !node.placeable {
+            return 0;
+        }
+        u8::from(crate::content::progression::node_placeable(
+            node.unlock_tier,
+            sim.tech_ceiling(),
+        ))
+    }))
+    .unwrap_or(0)
+}
+
+/// F10 rule U1: is the named item unlocked under the current progression
+/// ceiling?
+///
+/// Returns 1 for tier-0 items (always available) and for items at or below
+/// the ceiling; 0 for a locked Factuanti item. Items unknown to the
+/// Factuanti registry are engine-owned and return 1. Null handle or a
+/// caught panic denies (fail-closed for the Factuanti surface); an invalid
+/// (non-UTF-8) name is engine-owned (1).
+///
+/// # Safety
+/// `handle` from `factory_init` (or null); `name` a valid NUL-terminated C
+/// string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_item_unlocked_locked(
+    handle: *mut FactoryHandle,
+    name: *const c_char,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || name.is_null() {
+            return 0; // fail closed
+        }
+        let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
+            return 1; // not a Factuanti identifier: engine-owned
+        };
+        let Some(sim) = sim_lock(handle) else {
+            return 0; // fail closed
+        };
+        let Some(item) = crate::content::item_registry().get_by_name(name) else {
+            return 1; // engine-owned content: not Factuanti-gated
+        };
+        u8::from(sim.is_item_unlocked(item.id))
     }))
     .unwrap_or(0)
 }

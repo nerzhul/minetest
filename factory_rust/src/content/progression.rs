@@ -181,17 +181,15 @@ pub fn load_milestones() -> Vec<Milestone> {
 // === Progression rules (F10, guide 11b) =====================================
 //
 // Pure functions over the ceiling + content tiers: the single Rust rule engine
-// for unlocks (rules U1/U2/U3). They are STAGED ahead of enforcement — the
-// C++ adapter that refuses locked crafts/placements/recipes before mutation is
-// a follow-up needing F02 (command adapter), F08 (persistence) and the node
-// `unlock_tier` balance. Until it wires these in they are unreferenced, so they
-// carry a transitional `#[allow(dead_code)]` (the NodeRegistry pattern), to be
-// removed once enforcement lands.
+// for unlocks (rules U1/U2/U3). ENFORCED (F10): the C++ adapter refuses locked
+// placements (factory_node_unlocked_locked), crafts (factory_item_unlocked_locked
+// beside the engine's own recipe match) and recipe selections (set_machine_recipe
+// + the formspec submit revalidation) before any mutation — these rules are the
+// single source of truth; no C++ unlock parser or table exists.
 
 /// The progression ceiling: the maximum `unlocks_up_to_tier` over completed
 /// milestones (0 if none). The maximum makes completion order irrelevant
 /// (rule M1) — completing M3 before M1 still yields ceiling 3.
-#[allow(dead_code)] // F10: staged for enforcement (see section note above).
 pub fn tech_ceiling(completed: &std::collections::HashSet<u8>) -> u8 {
     load_milestones()
         .iter()
@@ -204,7 +202,6 @@ pub fn tech_ceiling(completed: &std::collections::HashSet<u8>) -> u8 {
 /// Rule U1: an item is unlocked iff its tier is 0 (always available) or
 /// `<= ceiling`. The tier is resolved through the F03 unified registry, never a
 /// local map. An unknown id fails closed (locked).
-#[allow(dead_code)] // F10: staged for enforcement.
 pub fn item_unlocked(item_id: u16, ceiling: u8) -> bool {
     match crate::content::item_registry().get(item_id) {
         Some(item) => item.tier == 0 || item.tier <= ceiling,
@@ -214,7 +211,6 @@ pub fn item_unlocked(item_id: u16, ceiling: u8) -> bool {
 
 /// Rule U3: a node is placeable iff its `unlock_tier` is 0 (always placeable)
 /// or `<= ceiling`.
-#[allow(dead_code)] // F10: staged for enforcement (needs node unlock_tier).
 pub fn node_placeable(unlock_tier: u8, ceiling: u8) -> bool {
     unlock_tier == 0 || unlock_tier <= ceiling
 }
@@ -223,7 +219,6 @@ pub fn node_placeable(unlock_tier: u8, ceiling: u8) -> bool {
 /// is unlocked (rule U1). Fluid requirements (water/steam once their pump/
 /// boiler is unlocked) are the caller's concern — the F11 fluid network carries
 /// them; this covers the item slots only.
-#[allow(dead_code)] // F10: staged for enforcement.
 pub fn recipe_items_unlocked(item_ids: &[u16], ceiling: u8) -> bool {
     item_ids.iter().all(|&id| item_unlocked(id, ceiling))
 }
@@ -264,6 +259,26 @@ mod tests {
         assert!(item_unlocked(10, 4));
         // An unknown id fails closed (locked), never a fabricated unlock.
         assert!(!item_unlocked(60000, 4));
+    }
+
+    #[test]
+    fn rule_u1_node_backed_item_tiers_mirror_nodes() {
+        // A node-backed item's unified-registry tier MUST mirror the node's
+        // unlock_tier: the F10 rule-U2 gates (the craft veto beside the
+        // engine recipe match, and recipe selection) resolve a node item
+        // through this registry, so a hardcoded tier 0 would make every
+        // machine craftable at ceiling 0 (the f10-gates spike caught exactly
+        // that: a locked furnace_mk1 craft succeeded).
+        // chest (320) is a tier-0 node -> always unlocked.
+        assert!(item_unlocked(320, 0));
+        // furnace_mk1 (301), steam_turbine (316) and boiler (309) are tier-1
+        // nodes -> locked at ceiling 0, unlocked at >= 1.
+        assert!(!item_unlocked(301, 0));
+        assert!(item_unlocked(301, 1));
+        assert!(!item_unlocked(316, 0));
+        assert!(item_unlocked(316, 1));
+        assert!(!item_unlocked(309, 0));
+        assert!(item_unlocked(309, 1));
     }
 
     #[test]

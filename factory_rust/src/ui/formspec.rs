@@ -220,11 +220,16 @@ fn build_machine_formspec(
                     out_parts.push(fmt_slot(out.item, out.count));
                 }
             }
+            // F10 rule U2 (UX only): the index list stays stable — locked
+            // entries are marked, never removed or renumbered, so the
+            // server-side submit revalidation stays index-consistent.
+            let locked = !sim.is_recipe_unlocked(r.id);
             items.push(escape(&format!(
-                "{} -> {} ({} ticks)",
+                "{} -> {} ({} ticks){}",
                 in_parts.join(" + "),
                 out_parts.join(" + "),
-                r.time_ticks
+                r.time_ticks,
+                if locked { " [locked]" } else { "" }
             )));
         }
         fs.push_str(&format!(
@@ -539,6 +544,8 @@ mod tests {
     #[test]
     fn formspec_machine_content() {
         let mut sim = FactorySim::new(2);
+        // F10: mechanics tests exercise unlocked content.
+        sim.unlock_all_progression();
         let pos = bp(10, 5, -20);
         sim.add_machine(pos, MachineType::Furnace);
         // Power (generator at the machine position)
@@ -687,6 +694,8 @@ mod tests {
     #[test]
     fn apply_recipe_index_mapping() {
         let mut sim = FactorySim::new(2);
+        // F10: mechanics tests exercise unlocked content.
+        sim.unlock_all_progression();
         let pos = bp(0, 0, 0);
         sim.add_machine(pos, MachineType::Furnace);
 
