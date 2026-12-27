@@ -61,7 +61,21 @@ fn pos_str(pos: BlockPos) -> String {
 
 /// Entry point: formspec of the node at `pos` (name known via the C++).
 /// Returns None if the node has no formspec (or is unknown).
+#[cfg(test)]
 pub fn build_node_formspec(sim: &FactorySim, pos: BlockPos, node_name: &str) -> Option<String> {
+    build_node_formspec_for(sim, pos, node_name, "")
+}
+
+/// Access-aware node formspec (guidance plan §6-ter): the acting `player`
+/// gates what the machine formspec shows — `Private` hides it from non-owners
+/// (None), `Read` renders a labels-only variant, and only the owner sees the
+/// access controls. Non-machine nodes ignore the player.
+pub fn build_node_formspec_for(
+    sim: &FactorySim,
+    pos: BlockPos,
+    node_name: &str,
+    player: &str,
+) -> Option<String> {
     let info: &NodeFactuantiInfo = node_info(node_name)?;
     if !info.has_formspec {
         return None;
@@ -69,7 +83,19 @@ pub fn build_node_formspec(sim: &FactorySim, pos: BlockPos, node_name: &str) -> 
 
     // Machine of the simulation?
     if let Some(machine) = sim.get_machine(pos) {
-        return Some(build_machine_formspec(sim, machine, pos, info));
+        if !sim.machine_access_allows_view(pos, player) {
+            return None;
+        }
+        let read_only = !sim.machine_access_allows_modify(pos, player);
+        let show_owner_controls = !machine.owner.is_empty() && machine.owner == player;
+        return Some(build_machine_formspec(
+            sim,
+            machine,
+            pos,
+            info,
+            read_only,
+            show_owner_controls,
+        ));
     }
 
     // Logistics node (phase 5b): configuration formspec. (The merger has
@@ -131,22 +157,58 @@ pub fn build_tech_tree_formspec(sim: &FactorySim) -> String {
 }
 
 /// Formspec of a machine (furnace, miner, assembler) or a generator.
+fn access_text(access: crate::sim::MachineAccess) -> &'static str {
+    match access {
+        crate::sim::MachineAccess::All => "All (modify)",
+        crate::sim::MachineAccess::Read => "Read (view only)",
+        crate::sim::MachineAccess::Private => "Private (owner only)",
+    }
+}
+
 fn build_machine_formspec(
     sim: &FactorySim,
     machine: &Machine,
     pos: BlockPos,
     info: &NodeFactuantiInfo,
+    read_only: bool,
+    show_owner_controls: bool,
 ) -> String {
-    if machine.machine_type == MachineType::Generator {
-        return build_generator_formspec(sim, info, pos);
-    }
-
     let p = pos_str(pos);
     let recipe = if machine.recipe_id != u16::MAX {
         sim.recipes().get(machine.recipe_id)
     } else {
         None
     };
+
+    // Read-only view (access `Read` or non-owner): labels only — no operable
+    // field (no list, no textlist, no button) can be submitted through it.
+    if read_only {
+        let mut fs = String::new();
+        fs.push_str("size[9,6]");
+        fs.push_str(&format!("label[0,0;{} ({})", escape(&info.description), p));
+        fs.push_str(&format!(
+            "label[0,0.4;State: {}]",
+            state_text(machine.state)
+        ));
+        if let Some(r) = recipe {
+            let pct = (machine.progress * 100)
+                .checked_div(r.time_ticks)
+                .map_or(0, |v| v.min(100));
+            fs.push_str(&format!(
+                "label[0,0.8;Progress: {}% ({}/{})]",
+                pct, machine.progress, r.time_ticks
+            ));
+        }
+        fs.push_str(&format!(
+            "label[0,1.2;Access: {}]",
+            access_text(machine.access)
+        ));
+        return fs;
+    }
+
+    if machine.machine_type == MachineType::Generator {
+        return build_generator_formspec(sim, info, pos);
+    }
 
     let mut fs = String::new();
     fs.push_str("size[9,12]");
@@ -170,6 +232,18 @@ fn build_machine_formspec(
         if bar_width > 0 {
             fs.push_str(&format!("box[0,1.1;{},0.3;#44ff44]", bar_width));
         }
+    }
+
+    // Owner-only access controls (guidance plan §6-ter).
+    if show_owner_controls {
+        fs.push_str(&format!(
+            "label[0,5.9;Access: {}]",
+            access_text(machine.access)
+        ));
+        fs.push_str(&format!(
+            "textlist[0,6.2;8,1;access_list;{}]",
+            ["All (modify)", "Read (view only)", "Private (owner only)"].join(",")
+        ));
     }
 
     // Machine inventories — nodemeta lists (native drag & drop: the engine

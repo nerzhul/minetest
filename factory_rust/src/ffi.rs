@@ -1124,8 +1124,10 @@ pub unsafe extern "C" fn factory_get_node_formspec(
         return std::ptr::null();
     };
     let pos = BlockPos { x, y, z };
+    // Legacy caller (no acting player): treated as a non-owner non-player —
+    // access gates still apply (Read -> read-only, Private -> hidden).
     catch_unwind(AssertUnwindSafe(
-        || match crate::ui::formspec::build_node_formspec(&sim, pos, &name) {
+        || match crate::ui::formspec::build_node_formspec_for(&sim, pos, &name, "") {
             Some(fs) => FORMSPEC_BUFFER.with(|buf| {
                 let mut b = buf.borrow_mut();
                 *b = CString::new(fs).unwrap_or_else(|_| CString::new("").unwrap());
@@ -1351,6 +1353,11 @@ pub enum SubmitPoststate {
     /// A machine recipe selection — persisted through the machine record
     /// delta (SECTION_MACHINE_PROGRESS).
     MachineRecipe { pos: BlockPos, recipe_id: u16 },
+    /// A machine access-level change (owner-only submit).
+    MachineAccess {
+        pos: BlockPos,
+        access: crate::sim::MachineAccess,
+    },
     /// A logistics sorter/splitter config — applied inside the commit's
     /// locked scope (carried on the PendingBatch). The config is NOT part of
     /// the BELTS_LOGISTICS section format (a pre-existing persistence gap,
@@ -1364,6 +1371,12 @@ pub enum SubmitPoststate {
 /// The machine recipe field's known key (the only field a machine submit
 /// carries) and the logistics config's known keys.
 const SUBMIT_MACHINE_KEY: &str = "recipe_list";
+/// Reserved actor line: the C++ embeds the acting player as the FIRST line
+/// ("player=<name>") of a machine submit; the parser extracts it before the
+/// key loop and enforces the machine access level (guidance plan §6-ter).
+const SUBMIT_PLAYER_KEY: &str = "player";
+/// The owner-only access dropdown ("access_list=CHG:<1..3>").
+const SUBMIT_ACCESS_KEY: &str = "access_list";
 
 /// F02 step 6: STRICTLY parse the serialized "key=value\n" fields of a
 /// formspec submit. Returns the poststate on acceptance, or `None` on a
@@ -1375,10 +1388,29 @@ fn parse_formspec_submit(
     pos: BlockPos,
     fields_str: &str,
 ) -> Option<SubmitPoststate> {
+    // Extract the reserved actor line (the acting player) before the keys.
+    let mut actor: Option<&str> = None;
+    let mut body: Vec<&str> = Vec::new();
+    for line in fields_str.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix(SUBMIT_PLAYER_KEY)
+            .and_then(|r| r.strip_prefix('='))
+        {
+            if actor.is_none() {
+                actor = Some(rest);
+            }
+            continue;
+        }
+        body.push(line);
+    }
+    let body_joined = body.join("\n");
     if sim.machines.contains_key(&pos) {
-        parse_machine_recipe_submit(sim, pos, fields_str)
+        parse_machine_recipe_submit(sim, pos, &body_joined, actor.unwrap_or(""))
     } else if sim.logistics.get_node(pos).is_some() {
-        parse_logistics_config_submit(pos, fields_str)
+        parse_logistics_config_submit(pos, &body_joined)
     } else {
         None
     }
@@ -1390,7 +1422,13 @@ fn parse_machine_recipe_submit(
     sim: &crate::sim::FactorySim,
     pos: BlockPos,
     fields_str: &str,
+    actor: &str,
 ) -> Option<SubmitPoststate> {
+    // Access enforcement (guidance plan §6-ter): a non-owner may not operate
+    // a machine below modify access (Read refuses every submit, Private too).
+    if !sim.machine_access_allows_modify(pos, actor) {
+        return None;
+    }
     let machine_type = sim.machines.get(&pos)?.machine_type;
     let available: Vec<u16> = sim
         .recipes
@@ -1400,6 +1438,7 @@ fn parse_machine_recipe_submit(
         .map(|r| r.id)
         .collect();
     let mut recipe_id: Option<u16> = None;
+    let mut access: Option<crate::sim::MachineAccess> = None;
     for line in fields_str.split('\n') {
         if line.is_empty() {
             continue;
@@ -1407,6 +1446,27 @@ fn parse_machine_recipe_submit(
         let eq = line.find('=')?;
         let key = &line[..eq];
         let value = &line[eq + 1..];
+        if key == SUBMIT_ACCESS_KEY {
+            // Owner-only: the access dropdown never applies to anyone else.
+            let owner = sim.machine_owner(pos);
+            if owner.is_empty() || owner != actor {
+                return None;
+            }
+            let colon = value.find(':')?;
+            if &value[..colon] != "CHG" {
+                return None;
+            }
+            let idx1: usize = value[colon + 1..].parse().ok()?;
+            if !(1..=3).contains(&idx1) {
+                return None;
+            }
+            access = Some(match idx1 {
+                1 => crate::sim::MachineAccess::All,
+                2 => crate::sim::MachineAccess::Read,
+                _ => crate::sim::MachineAccess::Private,
+            });
+            continue;
+        }
         if key != SUBMIT_MACHINE_KEY {
             return None; // unknown key → strict refusal
         }
@@ -1423,7 +1483,10 @@ fn parse_machine_recipe_submit(
         // beyond it (CHG:99999) is refused.
         recipe_id = Some(*available.get(idx1 - 1)?);
     }
-    let recipe_id = recipe_id?; // no recipe_list → nothing to apply → refusal
+    if let Some(access) = access {
+        return Some(SubmitPoststate::MachineAccess { pos, access });
+    }
+    let recipe_id = recipe_id?; // no field → nothing to apply → refusal
                                 // F10 rule U2 revalidation: the index list stays stable (locked entries
                                 // are marked in the view, never renumbered), so a typed submit can
                                 // reference a locked recipe — refuse it here. The batch apply path
@@ -4667,6 +4730,13 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                     recipe_id,
                 }) => {
                     submit_recipes.push((recipe_pos, recipe_id));
+                    op_status[op_index] = OP_STATUS_APPLIED;
+                }
+                Some(SubmitPoststate::MachineAccess {
+                    pos: acc_pos,
+                    access,
+                }) => {
+                    sim.set_machine_access(acc_pos, access);
                     op_status[op_index] = OP_STATUS_APPLIED;
                 }
                 Some(SubmitPoststate::LogisticsConfig {
@@ -9625,6 +9695,451 @@ pub unsafe extern "C" fn factory_item_unlocked_locked(
         u8::from(sim.is_item_unlocked(item.id))
     }))
     .unwrap_or(0)
+}
+
+// === Guidance / quests (guidance plan G0/Q1) ==============================
+//
+// The bridge pushes gameplay events here at the three core chokepoints
+// (node placement F01/F03, node dig F07, production F04) plus inventory /
+// hand snapshots; the sim returns the newly completed feats and the guidance
+// view. Delivery (chat, HUD, guide form) stays on the C++ side through the
+// pending-queue pattern — no delta-ABI surface is added.
+
+/// Guidance state pod (by value): phase + objective progress.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GuidanceStatePod {
+    pub phase: u8,
+    pub obj_done: u32,
+    pub obj_total: u32,
+}
+
+/// Completed-feat list pod (leaked per call — the recap path is rare: join,
+/// guide-form open, phase change).
+#[repr(C)]
+pub struct QuestListPod {
+    pub count: u32,
+    pub ids: *const u16,
+    pub titles: *const *const std::os::raw::c_char,
+}
+
+fn ffi_cstr_to_string(ptr: *const std::os::raw::c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn guidance_pod(sim: &FactorySim, player: &str) -> GuidanceStatePod {
+    let view = sim.guidance_view(player);
+    GuidanceStatePod {
+        phase: view.phase,
+        obj_done: view.obj_done,
+        obj_total: view.obj_total,
+    }
+}
+
+/// Objective list pod (leaked per call): the current phase's objectives with
+/// their done flags — the guide form and recap render them.
+#[repr(C)]
+pub struct ObjectiveListPod {
+    pub count: u32,
+    pub texts: *const *const std::os::raw::c_char,
+    pub done: *const u8,
+}
+
+/// The item id the player currently holds (0 = none), fed by hand-swap
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have already been
+/// freed (null fails closed). `player` must be a NUL-terminated C string
+/// valid for the call (null fails closed). Any returned pod pointer is
+/// owned by the caller and must not be freed (process-lifetime leak by
+/// contract, like the milestone messages).
+/// events — the bridge cross-checks it against the native wield stack.
+#[no_mangle]
+pub unsafe extern "C" fn factory_quest_held(
+    handle: *mut FactoryHandle,
+    player: *const std::os::raw::c_char,
+) -> u16 {
+    let player = ffi_cstr_to_string(player);
+    let Some(sim) = sim_lock(handle) else {
+        return 0;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        sim.quest_book()
+            .and_then(|book| book.state(&player))
+            .map(|state| state.held)
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have already been
+/// freed (null fails closed). `player` must be a NUL-terminated C string
+/// valid for the call (null fails closed). Any returned pod pointer is
+/// owned by the caller and must not be freed (process-lifetime leak by
+/// contract, like the milestone messages).
+/// The objectives of the player's current phase with done flags.
+#[no_mangle]
+pub unsafe extern "C" fn factory_guidance_objective_list(
+    handle: *mut FactoryHandle,
+    player: *const std::os::raw::c_char,
+) -> *mut ObjectiveListPod {
+    let player = ffi_cstr_to_string(player);
+    let Some(sim) = sim_lock(handle) else {
+        return std::ptr::null_mut();
+    };
+    let view = sim.guidance_view(&player);
+    let completed = sim.quest_book_completed(&player);
+    let objectives = crate::sim::guidance::PHASE_OBJECTIVES[view.phase as usize];
+    let mut texts: Vec<*const std::os::raw::c_char> = Vec::with_capacity(objectives.len());
+    let mut done: Vec<u8> = Vec::with_capacity(objectives.len());
+    for obj in objectives {
+        texts.push(obj.text.as_ptr() as *const std::os::raw::c_char);
+        let is_done = match obj.done {
+            crate::sim::guidance::ObjectiveDone::Quest(id) => completed.contains(&id),
+            crate::sim::guidance::ObjectiveDone::Milestone(id) => sim.is_milestone_completed(id),
+        };
+        done.push(u8::from(is_done));
+    }
+    let pod = Box::new(ObjectiveListPod {
+        count: done.len() as u32,
+        texts: Box::leak(texts.into_boxed_slice()).as_ptr(),
+        done: Box::leak(done.into_boxed_slice()).as_ptr(),
+    });
+    Box::into_raw(pod)
+}
+
+/// Push a gameplay event for a player; returns the number of feats newly
+/// completed. kind: 0 = node dug (name), 1 = node placed (name),
+/// 2 = item crafted (id, count), 3 = inventory snapshot (id, count),
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have already been
+/// freed (null fails closed). `player` must be a NUL-terminated C string
+/// valid for the call (null fails closed). Any returned pod pointer is
+/// owned by the caller and must not be freed (process-lifetime leak by
+/// contract, like the milestone messages).
+/// 4 = hand swap (id). Unknown kinds fail closed (0).
+#[no_mangle]
+pub unsafe extern "C" fn factory_quest_event(
+    handle: *mut FactoryHandle,
+    player: *const std::os::raw::c_char,
+    kind: u8,
+    id: u16,
+    name: *const std::os::raw::c_char,
+    count: u32,
+) -> u32 {
+    let player = ffi_cstr_to_string(player);
+    if player.is_empty() {
+        return 0;
+    }
+    let event = match kind {
+        0 => crate::sim::quests::QuestEvent::NodeDug {
+            node: ffi_cstr_to_string(name),
+        },
+        1 => crate::sim::quests::QuestEvent::NodePlaced {
+            node: ffi_cstr_to_string(name),
+        },
+        2 => crate::sim::quests::QuestEvent::ItemCrafted { item: id, count },
+        3 => crate::sim::quests::QuestEvent::Inventory { item: id, count },
+        4 => crate::sim::quests::QuestEvent::HandSwap { item: id },
+        _ => return 0,
+    };
+    let Some(mut sim) = sim_lock(handle) else {
+        return 0;
+    };
+    catch_unwind(AssertUnwindSafe(|| sim.quest_event(&player, &event)))
+        .map(|newly| newly.len() as u32)
+        .unwrap_or(0)
+}
+
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have already been
+/// freed (null fails closed). `player` must be a NUL-terminated C string
+/// valid for the call (null fails closed). Any returned pod pointer is
+/// owned by the caller and must not be freed (process-lifetime leak by
+/// contract, like the milestone messages).
+/// Join a player to the quest book; returns the initial guidance view.
+#[no_mangle]
+pub unsafe extern "C" fn factory_guidance_join(
+    handle: *mut FactoryHandle,
+    player: *const std::os::raw::c_char,
+) -> GuidanceStatePod {
+    let player = ffi_cstr_to_string(player);
+    let Some(mut sim) = sim_lock(handle) else {
+        return GuidanceStatePod {
+            phase: 0,
+            obj_done: 0,
+            obj_total: 0,
+        };
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        sim.guidance_join(&player);
+        guidance_pod(&sim, &player)
+    }))
+    .unwrap_or(GuidanceStatePod {
+        phase: 0,
+        obj_done: 0,
+        obj_total: 0,
+    })
+}
+
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have already been
+/// freed (null fails closed). `player` must be a NUL-terminated C string
+/// valid for the call (null fails closed). Any returned pod pointer is
+/// owned by the caller and must not be freed (process-lifetime leak by
+/// contract, like the milestone messages).
+/// The current guidance view of a player (phase + objective progress).
+#[no_mangle]
+pub unsafe extern "C" fn factory_guidance_state(
+    handle: *mut FactoryHandle,
+    player: *const std::os::raw::c_char,
+) -> GuidanceStatePod {
+    let player = ffi_cstr_to_string(player);
+    let Some(sim) = sim_lock(handle) else {
+        return GuidanceStatePod {
+            phase: 0,
+            obj_done: 0,
+            obj_total: 0,
+        };
+    };
+    catch_unwind(AssertUnwindSafe(|| guidance_pod(&sim, &player))).unwrap_or(GuidanceStatePod {
+        phase: 0,
+        obj_done: 0,
+        obj_total: 0,
+    })
+}
+
+/// The completed-feat ids + titles of a player (guide-form recap list).
+/// The pod and its id vector are leaked for the process lifetime (the recap
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have already been
+/// freed (null fails closed). `player` must be a NUL-terminated C string
+/// valid for the call (null fails closed). Any returned pod pointer is
+/// owned by the caller and must not be freed (process-lifetime leak by
+/// contract, like the milestone messages).
+/// path is rare: join, guide-form open, phase change).
+#[no_mangle]
+pub unsafe extern "C" fn factory_quest_completed_list(
+    handle: *mut FactoryHandle,
+    player: *const std::os::raw::c_char,
+) -> *mut QuestListPod {
+    let player = ffi_cstr_to_string(player);
+    let Some(sim) = sim_lock(handle) else {
+        return std::ptr::null_mut();
+    };
+    let completed =
+        catch_unwind(AssertUnwindSafe(|| sim.quest_book_completed(&player))).unwrap_or_default();
+    let defs = sim.quest_defs();
+    let mut titles: Vec<*const std::os::raw::c_char> = Vec::with_capacity(completed.len());
+    for id in &completed {
+        let title = defs
+            .iter()
+            .find(|d| d.id == *id)
+            .map(|d| d.title.as_ptr() as *const std::os::raw::c_char)
+            .unwrap_or(std::ptr::null());
+        titles.push(title);
+    }
+    let ids: Vec<u16> = completed;
+    let pod = Box::new(QuestListPod {
+        count: ids.len() as u32,
+        ids: Box::leak(ids.into_boxed_slice()).as_ptr(),
+        titles: Box::leak(titles.into_boxed_slice()).as_ptr(),
+    });
+    Box::into_raw(pod)
+}
+
+// === Machine ownership + production credit (guidance plan §6-ter) =========
+//
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have already been
+/// freed (null fails closed). `player` must be a NUL-terminated C string
+/// valid for the call (null or empty fails closed).
+/// Set the machine owner (the placing player; empty = unowned).
+#[no_mangle]
+pub unsafe extern "C" fn factory_machine_set_owner(
+    handle: *mut FactoryHandle,
+    x: i16,
+    y: i16,
+    z: i16,
+    player: *const std::os::raw::c_char,
+) -> bool {
+    let player = ffi_cstr_to_string(player);
+    if player.is_empty() {
+        return false;
+    }
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        sim.set_machine_owner(BlockPos { x, y, z }, &player)
+    }))
+    .unwrap_or(false)
+}
+
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have already been
+/// freed (null fails closed). `player` must be a NUL-terminated C string
+/// valid for the call (null or empty fails closed).
+/// Set the machine access level for others (0 All, 1 Read, 2 Private).
+#[no_mangle]
+pub unsafe extern "C" fn factory_machine_set_access(
+    handle: *mut FactoryHandle,
+    x: i16,
+    y: i16,
+    z: i16,
+    access: u8,
+) -> bool {
+    let Some(access) = crate::sim::MachineAccess::from_u8(access) else {
+        return false;
+    };
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        sim.set_machine_access(BlockPos { x, y, z }, access)
+    }))
+    .unwrap_or(false)
+}
+
+/// The machine owner (leaked C string; empty = unowned).
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have been freed.
+#[no_mangle]
+pub unsafe extern "C" fn factory_machine_owner(
+    handle: *mut FactoryHandle,
+    x: i16,
+    y: i16,
+    z: i16,
+) -> *const std::os::raw::c_char {
+    let Some(sim) = sim_lock(handle) else {
+        return std::ptr::null();
+    };
+    let owner = catch_unwind(AssertUnwindSafe(|| sim.machine_owner(BlockPos { x, y, z })))
+        .unwrap_or_default();
+    match CString::new(owner) {
+        Ok(cs) => Box::leak(cs.into_boxed_c_str()).as_ptr(),
+        Err(_) => std::ptr::null(),
+    }
+}
+
+/// Access-aware node formspec for an acting player (guidance plan §6-ter):
+/// `Private` hides it from non-owners (null), `Read` renders labels only.
+///
+/// # Safety
+/// `handle` and `node_name` must be valid; the returned pointer is a static
+/// buffer reused across calls (copy before the next call).
+#[no_mangle]
+pub unsafe extern "C" fn factory_get_node_formspec_for(
+    handle: *mut FactoryHandle,
+    x: i16,
+    y: i16,
+    z: i16,
+    node_name: *const std::os::raw::c_char,
+    player: *const std::os::raw::c_char,
+) -> *const std::os::raw::c_char {
+    if handle.is_null() || node_name.is_null() {
+        return std::ptr::null();
+    }
+    let name = match std::ffi::CStr::from_ptr(node_name).to_str() {
+        Ok(s) => s.to_owned(),
+        Err(_) => return std::ptr::null(),
+    };
+    let player = ffi_cstr_to_string(player);
+    let Some(sim) = sim_lock(handle) else {
+        return std::ptr::null();
+    };
+    let pos = BlockPos { x, y, z };
+    catch_unwind(AssertUnwindSafe(
+        || match crate::ui::formspec::build_node_formspec_for(&sim, pos, &name, &player) {
+            Some(fs) => FORMSPEC_BUFFER.with(|buf| {
+                let mut b = buf.borrow_mut();
+                *b = CString::new(fs).unwrap_or_else(|_| CString::new("").unwrap());
+                b.as_ptr()
+            }),
+            None => std::ptr::null(),
+        },
+    ))
+    .unwrap_or(std::ptr::null())
+}
+
+/// Credit the production since the last call (owner attribution + fallbacks):
+/// returns the number of feat completions queued for the bridge to drain.
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have been freed.
+#[no_mangle]
+pub unsafe extern "C" fn factory_credit_production(handle: *mut FactoryHandle) -> u32 {
+    let Some(mut sim) = sim_lock(handle) else {
+        return 0;
+    };
+    catch_unwind(AssertUnwindSafe(|| sim.credit_production())).unwrap_or(0)
+}
+
+/// A queued quest completion: player + feat id + title.
+#[repr(C)]
+pub struct QuestCompletionPod {
+    pub count: u32,
+    pub players: *const *const std::os::raw::c_char,
+    pub ids: *const u16,
+    pub titles: *const *const std::os::raw::c_char,
+}
+
+/// Drain the queued quest completions (chat delivery by the bridge).
+///
+/// # Safety
+/// `handle` must come from `factory_init()`; the returned pod and its
+/// contents are leaked for the process lifetime (completions are rare).
+#[no_mangle]
+pub unsafe extern "C" fn factory_quest_drain_completions(
+    handle: *mut FactoryHandle,
+) -> *mut QuestCompletionPod {
+    let Some(mut sim) = sim_lock(handle) else {
+        return std::ptr::null_mut();
+    };
+    let drained =
+        catch_unwind(AssertUnwindSafe(|| sim.quest_drain_completions())).unwrap_or_default();
+    let defs = sim.quest_defs();
+    let mut players: Vec<*const std::os::raw::c_char> = Vec::with_capacity(drained.len());
+    let mut ids: Vec<u16> = Vec::with_capacity(drained.len());
+    let mut titles: Vec<*const std::os::raw::c_char> = Vec::with_capacity(drained.len());
+    for (player, id) in &drained {
+        players.push(
+            Box::leak(
+                CString::new(player.clone())
+                    .unwrap_or_default()
+                    .into_boxed_c_str(),
+            )
+            .as_ptr(),
+        );
+        ids.push(*id);
+        titles.push(
+            defs.iter()
+                .find(|d| d.id == *id)
+                .map(|d| d.title.as_ptr() as *const std::os::raw::c_char)
+                .unwrap_or(std::ptr::null()),
+        );
+    }
+    let pod = Box::new(QuestCompletionPod {
+        count: ids.len() as u32,
+        players: Box::leak(players.into_boxed_slice()).as_ptr(),
+        ids: Box::leak(ids.into_boxed_slice()).as_ptr(),
+        titles: Box::leak(titles.into_boxed_slice()).as_ptr(),
+    });
+    Box::into_raw(pod)
 }
 
 #[cfg(test)]

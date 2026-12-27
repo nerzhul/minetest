@@ -19,9 +19,11 @@
 pub mod belt;
 pub mod delta;
 pub mod fluid;
+pub mod guidance;
 pub mod logistics;
 mod machine;
 pub mod power;
+pub mod quests;
 mod recipe;
 // F08 persistence foundation (step 1): bounded LE codecs, SHA-256 and the
 // §4.2 common record framing. Staged ahead of the snapshot/journal codecs.
@@ -162,6 +164,8 @@ struct TickResults {
     deltas: Vec<SimDelta>,
 }
 
+use quests::{QuestBook, QuestEvent, QuestPullSources, QuestState};
+
 pub struct FactorySim {
     /// `pub(crate)`: the F08 batch boundary reads machine durable fields
     /// when building the poststate delta.
@@ -208,6 +212,14 @@ pub struct FactorySim {
 
     // Progression milestones (phase 6)
     completed_milestones: HashSet<u8>,
+    /// Mini quest/feat engine + phase guidance (guidance plan G0/Q0).
+    pub(crate) quests: QuestBook,
+    /// Players that joined this world (guidance fallback attribution).
+    joined_players: HashSet<String>,
+    /// Production high-water at the last `credit_production` call.
+    last_credited_produced: HashMap<u16, u64>,
+    /// Quest completions waiting for the bridge to drain (chat delivery).
+    pending_quest_completions: Vec<(String, u16)>,
     total_produced: HashMap<u16, u64>,
     total_eu_produced: u64,
     discovered_ores: HashSet<u16>,
@@ -255,6 +267,10 @@ impl FactorySim {
             coal_generators: HashSet::new(),
             boiler_positions: HashSet::new(),
             completed_milestones: HashSet::new(),
+            quests: QuestBook::new(),
+            joined_players: HashSet::new(),
+            last_credited_produced: HashMap::new(),
+            pending_quest_completions: Vec::new(),
             total_produced: HashMap::new(),
             total_eu_produced: 0,
             discovered_ores: HashSet::new(),
@@ -996,6 +1012,185 @@ impl FactorySim {
         self.completed_milestones.contains(&milestone_id)
     }
 
+    // === Guidance / quests (guidance plan G0/Q0) ==========================
+    //
+    // The quest book and the phase guidance view. Events are PUSHED by the
+    // C++ bridge at the three core chokepoints (node placement F01/F03, node
+    // dig F07, production F04) plus inventory/hand snapshots; the sim pull
+    // counters (produced items, built machines, milestones) feed the sync.
+    // Completions and guidance changes are RETURNED to the caller (the bridge
+    // queues the chat/HUD/formspec delivery through the pending-queue pattern,
+    // like milestone messages) — no delta-ABI surface is added.
+
+    /// Push a bridge event and sync: returns the feat ids newly completed.
+    pub fn quest_event(&mut self, player: &str, event: &QuestEvent) -> Vec<u16> {
+        self.quests.push_event(player, event);
+        let sources = QuestPullSources {
+            produced: &self.total_produced,
+            built_machines: &self.built_machines,
+            completed_milestones: &self.completed_milestones,
+        };
+        let newly = self.quests.sync(player, &sources);
+        for id in &newly {
+            self.pending_quest_completions
+                .push((player.to_string(), *id));
+        }
+        newly
+    }
+
+    /// Register a player in the quest book (join).
+    pub fn guidance_join(&mut self, player: &str) {
+        self.quest_join_player(player);
+    }
+
+    /// The guidance view of a player (phase + objective progress).
+    pub fn guidance_view(&self, player: &str) -> guidance::GuidanceView {
+        let phase = guidance::phase_of(&self.completed_milestones);
+        let completed = self.quests.completed(player);
+        guidance::guidance_view(phase, &completed, &self.completed_milestones)
+    }
+
+    /// The quest book (held-item cross-check, tests).
+    pub fn quest_book(&self) -> Option<&QuestBook> {
+        Some(&self.quests)
+    }
+
+    /// The completed feat ids of a player (stable sorted order, recap list).
+    pub fn quest_book_completed(&self, player: &str) -> Vec<u16> {
+        self.quests.completed(player)
+    }
+
+    /// The feat table (titles for the guide-form recap list).
+    pub fn quest_defs(&self) -> &[crate::content::quests::QuestDef] {
+        self.quests.defs()
+    }
+
+    // === Machine ownership + access (guidance plan §6-ter) =================
+
+    /// Set the machine owner (the placing player; empty = unowned).
+    pub fn set_machine_owner(&mut self, pos: BlockPos, owner: &str) -> bool {
+        match self.machines.get_mut(&pos) {
+            Some(m) => {
+                m.owner = owner.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Set the machine access level for others (owner-set).
+    pub fn set_machine_access(&mut self, pos: BlockPos, access: machine::MachineAccess) -> bool {
+        match self.machines.get_mut(&pos) {
+            Some(m) => {
+                m.access = access;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The machine owner (empty string = unowned / unknown).
+    pub fn machine_owner(&self, pos: BlockPos) -> String {
+        self.machines
+            .get(&pos)
+            .map(|m| m.owner.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether `player` may OPERATE the machine at `pos` (owner or All).
+    pub fn machine_access_allows_modify(&self, pos: BlockPos, player: &str) -> bool {
+        let Some(m) = self.machines.get(&pos) else {
+            return false;
+        };
+        match m.access {
+            machine::MachineAccess::All => true,
+            machine::MachineAccess::Read => false,
+            machine::MachineAccess::Private => m.owner == player && !player.is_empty(),
+        }
+    }
+
+    /// Whether `player` may SEE the formspec of the machine at `pos`.
+    pub fn machine_access_allows_view(&self, pos: BlockPos, player: &str) -> bool {
+        let Some(m) = self.machines.get(&pos) else {
+            return true;
+        };
+        match m.access {
+            machine::MachineAccess::All => true,
+            machine::MachineAccess::Read => true,
+            machine::MachineAccess::Private => m.owner == player && !player.is_empty(),
+        }
+    }
+
+    // === Production credit (guidance plan §6-ter attribution) ==============
+
+    /// Credit the production that happened since the last call: diff the
+    /// produced counters, attribute each diff item to the owner of a powered
+    /// machine that can produce it (deterministic heuristic; first match
+    /// wins), fall back to every joined player for unowned/unknown. Returns
+    /// the number of completions queued for the bridge to drain.
+    pub fn credit_production(&mut self) -> u32 {
+        let diff: Vec<(u16, u64)> = self
+            .total_produced
+            .iter()
+            .filter(|(id, total)| **total > *self.last_credited_produced.get(*id).unwrap_or(&0))
+            .map(|(id, total)| {
+                (
+                    *id,
+                    total - self.last_credited_produced.get(id).unwrap_or(&0),
+                )
+            })
+            .collect();
+        self.last_credited_produced = self.total_produced.clone();
+        let mut queued = 0;
+        for (item, _count) in diff {
+            // Attribute to the owner of a powered machine whose recipe outputs
+            // the item; unowned/unknown falls back to every joined player.
+            let mut owners: Vec<String> = Vec::new();
+            for machine in self.machines.values() {
+                if !machine.has_power {
+                    continue;
+                }
+                let produces = machine.recipe_id != u16::MAX
+                    && self
+                        .recipes
+                        .get(machine.recipe_id)
+                        .map(|r| r.outputs.iter().any(|o| o.item == item))
+                        .unwrap_or(false);
+                if produces && !machine.owner.is_empty() {
+                    owners.push(machine.owner.clone());
+                }
+            }
+            let targets: Vec<String> = if owners.is_empty() {
+                self.joined_players.iter().cloned().collect()
+            } else {
+                owners
+            };
+            for player in targets {
+                let sources = QuestPullSources {
+                    produced: &self.total_produced,
+                    built_machines: &self.built_machines,
+                    completed_milestones: &self.completed_milestones,
+                };
+                for id in self.quests.sync(&player, &sources) {
+                    self.pending_quest_completions.push((player.clone(), id));
+                    queued += 1;
+                }
+            }
+        }
+        queued
+    }
+
+    /// Drain the queued quest completions (bridge chat delivery).
+    pub fn quest_drain_completions(&mut self) -> Vec<(String, u16)> {
+        std::mem::take(&mut self.pending_quest_completions)
+    }
+
+    /// Register a joined player (guidance fallback attribution).
+    pub fn quest_join_player(&mut self, player: &str) {
+        self.joined_players.insert(player.to_string());
+        self.quests.join(player);
+    }
+
     /// Rule U1: is this item unlocked at the current ceiling? (tier 0 items and
     /// `tier <= ceiling` are unlocked; unknown ids fail closed.)
     pub fn is_item_unlocked(&self, item_id: u16) -> bool {
@@ -1189,8 +1384,9 @@ impl FactorySim {
             PowerSection, ProgressionSection, StatisticsSection,
         };
         use persistence::snapshot_payload::{
-            SectionData, SECTION_BELTS_LOGISTICS, SECTION_FLUID, SECTION_MACHINE_PROGRESS,
-            SECTION_NEXT_INTENT_ID, SECTION_POWER, SECTION_PROGRESSION, SECTION_STATISTICS,
+            SectionData, SECTION_BELTS_LOGISTICS, SECTION_FLUID, SECTION_MACHINE_OWNERS,
+            SECTION_MACHINE_PROGRESS, SECTION_NEXT_INTENT_ID, SECTION_POWER, SECTION_PROGRESSION,
+            SECTION_QUESTS, SECTION_STATISTICS,
         };
 
         let mut sections = Vec::new();
@@ -1318,6 +1514,52 @@ impl FactorySim {
             bytes: progression.canonical_bytes()?,
         });
 
+        // Section 8: per-player quest/feat state (guidance plan §6-bis).
+        let quest_records: Vec<persistence::sections::QuestRecord> = self
+            .quests
+            .players()
+            .map(|(name, state)| persistence::sections::QuestRecord {
+                player: name.to_string(),
+                held: state.held,
+                pushed: state
+                    .pushed
+                    .iter()
+                    .map(|(&id, &value)| (id, value))
+                    .collect(),
+                completed: state.completed.iter().copied().collect(),
+            })
+            .collect();
+        sections.push(SectionData {
+            section_id: SECTION_QUESTS,
+            version: persistence::sections::QUESTS_SECTION_VERSION,
+            bytes: persistence::sections::QuestsSection {
+                quests: quest_records,
+            }
+            .canonical_bytes()?,
+        });
+
+        // Section 9: machine ownership + access (guidance plan §6-ter).
+        let owner_records: Vec<persistence::sections::MachineOwnerRecord> = self
+            .machines
+            .values()
+            .filter(|m| !m.owner.is_empty() || m.access != Default::default())
+            .map(|m| persistence::sections::MachineOwnerRecord {
+                x: m.pos.x,
+                y: m.pos.y,
+                z: m.pos.z,
+                owner: m.owner.clone(),
+                access: m.access as u8,
+            })
+            .collect();
+        sections.push(SectionData {
+            section_id: SECTION_MACHINE_OWNERS,
+            version: persistence::sections::MACHINE_OWNERS_SECTION_VERSION,
+            bytes: persistence::sections::MachineOwnersSection {
+                machines: owner_records,
+            }
+            .canonical_bytes()?,
+        });
+
         // Section 6: statistics — empty until F17 lands the statistics state.
         sections.push(SectionData {
             section_id: SECTION_STATISTICS,
@@ -1354,8 +1596,9 @@ impl FactorySim {
             PowerSection, ProgressionSection, StatisticsSection,
         };
         use persistence::snapshot_payload::{
-            SECTION_BELTS_LOGISTICS, SECTION_FLUID, SECTION_MACHINE_PROGRESS,
-            SECTION_NEXT_INTENT_ID, SECTION_POWER, SECTION_PROGRESSION, SECTION_STATISTICS,
+            SECTION_BELTS_LOGISTICS, SECTION_FLUID, SECTION_MACHINE_OWNERS,
+            SECTION_MACHINE_PROGRESS, SECTION_NEXT_INTENT_ID, SECTION_POWER, SECTION_PROGRESSION,
+            SECTION_QUESTS, SECTION_STATISTICS,
         };
 
         let mut report = PersistenceRestoreReport::default();
@@ -1527,6 +1770,37 @@ impl FactorySim {
                         .collect::<HashMap<u16, u64>>();
                     self.total_eu_produced = progression.total_eu_produced;
                     report.progression_applied = true;
+                }
+                SECTION_MACHINE_OWNERS => {
+                    let owners = persistence::sections::MachineOwnersSection::from_canonical_bytes(
+                        &section.bytes,
+                    )?;
+                    for record in owners.machines {
+                        let access =
+                            machine::MachineAccess::from_u8(record.access).unwrap_or_default();
+                        if let Some(machine) = self.machines.get_mut(&BlockPos {
+                            x: record.x,
+                            y: record.y,
+                            z: record.z,
+                        }) {
+                            machine.owner = record.owner;
+                            machine.access = access;
+                        }
+                    }
+                }
+                SECTION_QUESTS => {
+                    let quests =
+                        persistence::sections::QuestsSection::from_canonical_bytes(&section.bytes)?;
+                    for record in quests.quests {
+                        let mut state = QuestState {
+                            held: record.held,
+                            pushed: record.pushed.into_iter().collect::<HashMap<u16, u32>>(),
+                            completed: record.completed.into_iter().collect(),
+                        };
+                        let _ = &mut state;
+                        self.quests.insert_state(&record.player, state);
+                    }
+                    report.quests_applied = true;
                 }
                 SECTION_STATISTICS => {
                     // F17 owns the live statistics state; the section is
@@ -2568,6 +2842,7 @@ pub struct PersistenceRestoreReport {
     pub fluid_applied: usize,
     pub fluid_skipped: usize,
     pub progression_applied: bool,
+    pub quests_applied: bool,
     pub statistics_validated: bool,
     pub next_intent_id: u64,
 }
@@ -2625,6 +2900,8 @@ fn fluid_type_from_u8(v: u8) -> Option<FluidType> {
     }
 }
 
+#[cfg(test)]
+mod guidance_tests;
 #[cfg(test)]
 mod recipe_tests;
 #[cfg(test)]

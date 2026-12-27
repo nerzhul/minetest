@@ -59,6 +59,12 @@ pub const SECTION_STATISTICS: u32 = 6;
 /// Durable completed/replay high-water `next_intent_id`.
 pub const SECTION_NEXT_INTENT_ID: u32 = 7;
 
+/// Section 8: per-player quest/feat state (guidance plan §6-bis).
+pub const SECTION_QUESTS: u32 = 8;
+
+/// Section 9: machine ownership + access (guidance plan §6-ter).
+pub const SECTION_MACHINE_OWNERS: u32 = 9;
+
 /// One section payload: an id, its version, and the canonical bytes (§4.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionData {

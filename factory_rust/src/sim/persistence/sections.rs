@@ -35,6 +35,167 @@ fn prevalidate_count(
     Ok(())
 }
 
+/// One player's quest/feat state (guidance plan §6-bis section 8).
+#[derive(Clone, Debug)]
+pub struct QuestRecord {
+    pub player: String,
+    pub held: u16,
+    /// `(quest_id, pushed counter)`, sorted by quest_id on encode.
+    pub pushed: Vec<(u16, u32)>,
+    /// Completed feat ids, sorted on encode.
+    pub completed: Vec<u16>,
+}
+
+/// One machine's ownership record (guidance plan §6-ter section 9).
+#[derive(Clone, Debug)]
+pub struct MachineOwnerRecord {
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+    pub owner: String,
+    /// `MachineAccess` as u8 (0 All, 1 Read, 2 Private).
+    pub access: u8,
+}
+
+/// Section 9: machine ownership + access (additive; no section-1 migration).
+pub struct MachineOwnersSection {
+    pub machines: Vec<MachineOwnerRecord>,
+}
+
+pub const MACHINE_OWNERS_SECTION_VERSION: u32 = 1;
+const MACHINE_OWNERS_CAP: usize = 64 * 1024;
+
+impl MachineOwnersSection {
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PersistenceError> {
+        let mut machines = self.machines.clone();
+        machines.sort_by_key(|m| (m.x, m.y, m.z));
+        let mut w = LeWriter::new(MACHINE_OWNERS_CAP);
+        w.write_u32(MACHINE_OWNERS_SECTION_VERSION)?;
+        let count = |n: usize| -> Result<u32, PersistenceError> {
+            u32::try_from(n).map_err(|_| PersistenceError::BadCount)
+        };
+        w.write_u32(count(machines.len())?)?;
+        for m in &machines {
+            w.write_i16(m.x)?;
+            w.write_i16(m.y)?;
+            w.write_i16(m.z)?;
+            w.write_u32(count(m.owner.len())?)?;
+            w.write_bytes(m.owner.as_bytes())?;
+            w.write_u8(m.access)?;
+        }
+        Ok(w.into_inner())
+    }
+
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PersistenceError> {
+        let mut r = LeReader::new(bytes);
+        let version = r.read_u32()?;
+        if version != MACHINE_OWNERS_SECTION_VERSION {
+            return Err(PersistenceError::BadVersion);
+        }
+        let count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+        prevalidate_count(count, 4, r.remaining())?;
+        let mut machines = Vec::with_capacity(count);
+        for _ in 0..count {
+            let x = r.read_i16()?;
+            let y = r.read_i16()?;
+            let z = r.read_i16()?;
+            let name_len = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+            prevalidate_count(name_len, 1, r.remaining())?;
+            let owner = String::from_utf8(r.read_bytes(name_len)?.to_vec())
+                .map_err(|_| PersistenceError::BadString)?;
+            let access = r.read_u8()?;
+            machines.push(MachineOwnerRecord {
+                x,
+                y,
+                z,
+                owner,
+                access,
+            });
+        }
+        Ok(Self { machines })
+    }
+}
+
+/// Section 8: per-player quest/feat state (the mini engine's durable part).
+pub struct QuestsSection {
+    pub quests: Vec<QuestRecord>,
+}
+
+pub const QUESTS_SECTION_VERSION: u32 = 1;
+const QUESTS_CAP: usize = 64 * 1024;
+
+impl QuestsSection {
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PersistenceError> {
+        let mut quests = self.quests.clone();
+        quests.sort_by(|a, b| a.player.cmp(&b.player));
+        let mut w = LeWriter::new(QUESTS_CAP);
+        w.write_u32(QUESTS_SECTION_VERSION)?;
+        let count = |n: usize| -> Result<u32, PersistenceError> {
+            u32::try_from(n).map_err(|_| PersistenceError::BadCount)
+        };
+        w.write_u32(count(quests.len())?)?;
+        for q in &quests {
+            w.write_u32(count(q.player.len())?)?;
+            w.write_bytes(q.player.as_bytes())?;
+            w.write_u16(q.held)?;
+            let mut pushed = q.pushed.clone();
+            pushed.sort_by_key(|&(id, _)| id);
+            w.write_u32(count(pushed.len())?)?;
+            for &(id, value) in &pushed {
+                w.write_u16(id)?;
+                w.write_u32(value)?;
+            }
+            let mut completed = q.completed.clone();
+            completed.sort_unstable();
+            w.write_u32(count(completed.len())?)?;
+            for &id in &completed {
+                w.write_u16(id)?;
+            }
+        }
+        Ok(w.into_inner())
+    }
+
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PersistenceError> {
+        let mut r = LeReader::new(bytes);
+        let version = r.read_u32()?;
+        if version != QUESTS_SECTION_VERSION {
+            return Err(PersistenceError::BadVersion);
+        }
+        let quest_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+        prevalidate_count(quest_count, 2, r.remaining())?;
+        let mut quests = Vec::with_capacity(quest_count);
+        for _ in 0..quest_count {
+            let name_len = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+            prevalidate_count(name_len, 1, r.remaining())?;
+            let name_bytes = r.read_bytes(name_len)?;
+            let player =
+                String::from_utf8(name_bytes.to_vec()).map_err(|_| PersistenceError::BadString)?;
+            let held = r.read_u16()?;
+            let pushed_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+            prevalidate_count(pushed_count, 6, r.remaining())?;
+            let mut pushed = Vec::with_capacity(pushed_count);
+            for _ in 0..pushed_count {
+                let id = r.read_u16()?;
+                let value = r.read_u32()?;
+                pushed.push((id, value));
+            }
+            let completed_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+            prevalidate_count(completed_count, 2, r.remaining())?;
+            let mut completed = Vec::with_capacity(completed_count);
+            for _ in 0..completed_count {
+                completed.push(r.read_u16()?);
+            }
+            quests.push(QuestRecord {
+                player,
+                held,
+                pushed,
+                completed,
+            });
+        }
+        Ok(Self { quests })
+    }
+}
+
 /// The F10 progression section (§4.3 section 5). Collections are sorted into a
 /// canonical order on encode so the bytes (and any hash) are deterministic.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

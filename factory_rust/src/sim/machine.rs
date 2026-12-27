@@ -64,6 +64,29 @@ impl ItemStack {
     }
 }
 
+/// Access level for OTHERS on a machine (the owner sets it from the machine
+/// formspec; no per-player ACL list). `All` (modify) is the default and keeps
+/// the pre-ownership behaviour; `Read` shows the formspec but refuses
+/// operating submits; `Private` shows nothing to non-owners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MachineAccess {
+    #[default]
+    All = 0,
+    Read = 1,
+    Private = 2,
+}
+
+impl MachineAccess {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::All),
+            1 => Some(Self::Read),
+            2 => Some(Self::Private),
+            _ => None,
+        }
+    }
+}
+
 /// A machine in the simulation.
 #[derive(Clone, Debug)]
 pub struct Machine {
@@ -96,6 +119,10 @@ pub struct Machine {
 
     /// Is the machine powered? (updated by the power grid solver)
     pub has_power: bool,
+    /// The placing player (guidance plan §6-ter); empty = unowned.
+    pub owner: String,
+    /// Access level for others (owner-set; default `All`).
+    pub access: MachineAccess,
 
     // Phase 6b: miner (drill) target.
     //
@@ -270,6 +297,8 @@ impl Machine {
             // (FactorySim::update_machine_power) — a machine without a
             // power node (or in deficit) is unpowered.
             has_power: false,
+            owner: String::new(),
+            access: MachineAccess::All,
             // Phase 6b: no ore target until the C++ places a drill over a
             // deposit (factory_set_miner_target).
             miner_target_item: 0,

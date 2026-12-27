@@ -7,6 +7,7 @@ pub mod items;
 pub mod node_defs;
 pub mod ores;
 pub mod progression;
+pub mod quests;
 pub mod recipes;
 
 pub use items::ItemRegistry;

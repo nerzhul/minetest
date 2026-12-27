@@ -60,6 +60,8 @@ pub enum PersistenceError {
     BadMagic,
     /// Unsupported format or section version.
     BadVersion,
+    /// A stored string field was not valid UTF-8.
+    BadString,
     /// Malformed header (bad length field, misaligned offset, ...).
     BadHeader,
     /// A payload/record/chain hash did not match.
@@ -81,6 +83,7 @@ impl fmt::Display for PersistenceError {
             Self::CapExceeded => f.write_str("size cap exceeded"),
             Self::BadMagic => f.write_str("bad magic"),
             Self::BadVersion => f.write_str("unsupported version"),
+            Self::BadString => f.write_str("invalid UTF-8 string field"),
             Self::BadHeader => f.write_str("malformed header"),
             Self::ChecksumMismatch => f.write_str("checksum mismatch"),
             Self::ReadOnly => f.write_str("world is in read-only recovery mode"),
