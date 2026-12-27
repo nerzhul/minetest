@@ -324,3 +324,28 @@ touch. The early-game slice it builds on **is** playable now:
 
 A human Tier-3 run of Stages 0–5 follows §1–§2 exactly; any friction found becomes a
 fix-forward increment (the plan's increment 4).
+## 5. Phase guidance, ownership and feats (guide plan G1)
+
+The server owns a player-facing "thread" from spawn to rocket; the stock client
+only renders what the protocol already understands (no client change, no Lua).
+
+- **Join guide form** (`factuanti:guide`, shown once on join, closable): the
+  current phase, its objectives with `[x]`/`[ ]` progress, the completed feats
+  recap, and two buttons — `Guide` (resend) and `Hide` (remove the HUDs until
+  the next phase change).
+- **HUDs**: a held-item image bottom-left (the wielded `factuanti:*` item's
+  texture, refreshed on hand swap) and a phase line top-right
+  (`Phase N — done/total`), refreshed whenever the guidance view changes.
+- **Phases** map onto the progression milestones (single source of truth, rule
+  M1): P0 survival → P1 coal & tier-1 (M0) → P2 steam (M1) → P3 solar &
+  electronics (M3) → P4 advanced & nuclear (M4) → P5 rocket (later waves). A
+  phase advances ONLY on milestone completion — no button, no chat bypass.
+- **Machine ownership**: the placer is the machine's owner. The owner sets,
+  from the machine formspec, an access level for others: `All` (modify —
+  default), `Read` (others see a labels-only formspec; operating submits are
+  refused) or `Private` (others get no formspec at all). Enforcement is
+  server-side and fail-closed; native protection still gates dig and place.
+- **Feats** ("hauts faits"): counter-based completions fed by the dig,
+  placement and production chokepoints; each completion announces itself in
+  chat and joins the guide-form recap. Production feats credit the machine's
+  owner; an unowned machine credits every joined player.
