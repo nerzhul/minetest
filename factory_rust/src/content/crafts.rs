@@ -176,13 +176,21 @@ pub fn load_all_crafts() -> Vec<CraftDef> {
                 ("factuanti:circuit_board", 1),
             ],
         ),
+        // WP5-era collisions, fixed by giving each machine a distinguishing
+        // ingredient (the engine hands a shared multiset to the LAST
+        // registration only): the wind turbine swaps one gear for the wire
+        // that ties its generator to the grid; the logistics trio shares a
+        // base multiset (plate2+gear2+board1), the merger pays for its wider
+        // housing with an extra plate, the splitter for its diverter
+        // mechanism with an extra gear.
         craft(
             "factuanti:wind_turbine",
             1,
             &[
                 ("factuanti:iron_plate", 3),
-                ("factuanti:gear", 3),
+                ("factuanti:gear", 2),
                 ("factuanti:circuit_board", 2),
+                ("factuanti:wire", 1),
             ],
         ),
         craft(
@@ -198,7 +206,7 @@ pub fn load_all_crafts() -> Vec<CraftDef> {
             "factuanti:merger",
             1,
             &[
-                ("factuanti:iron_plate", 2),
+                ("factuanti:iron_plate", 3),
                 ("factuanti:gear", 2),
                 ("factuanti:circuit_board", 1),
             ],
@@ -208,7 +216,7 @@ pub fn load_all_crafts() -> Vec<CraftDef> {
             1,
             &[
                 ("factuanti:iron_plate", 2),
-                ("factuanti:gear", 2),
+                ("factuanti:gear", 3),
                 ("factuanti:circuit_board", 1),
             ],
         ),
@@ -313,40 +321,26 @@ mod tests {
     }
 
     #[test]
-    fn early_game_recipes_have_unique_input_multisets() {
+    fn all_crafts_have_unique_input_multisets() {
         // The engine resolves shapeless recipes by LAST registration when two
         // recipes share an input multiset (CraftDefManager::getCraftResult
         // walks the hash collisions back-to-front at equal priority), so an
         // ambiguous pair makes the earlier recipe uncraftable through the
-        // craft grid. The early-game acquisition set (Tier-1 bootstrap +
-        // component hand-crafts + the first automation machine) must be
-        // unambiguous.
+        // craft grid. The whole table must own a unique multiset: the
+        // early-game acquisition set AND the tier-2/tier-3 machines alike.
         let crafts = load_all_crafts();
         let mut seen: Vec<(Vec<(String, u16)>, String)> = Vec::new();
-        for name in [
-            "factuanti:furnace_mk1",
-            "factuanti:chest",
-            "factuanti:generator_coal",
-            "factuanti:purifier_mk1",
-            "factuanti:pickaxe_wood",
-            "factuanti:pickaxe_stone",
-            "factuanti:pickaxe_iron",
-            "factuanti:gear",
-            "factuanti:wire",
-            "factuanti:belt_mk1",
-            "factuanti:pipe",
-            "factuanti:miner_mk1",
-        ] {
-            let c = crafts.iter().find(|c| c.output == name).expect(name);
+        for c in &crafts {
             let mut sig = c.inputs.clone();
             sig.sort();
             for (other_sig, other_name) in &seen {
                 assert_ne!(
                     &sig, other_sig,
-                    "{name} collides with {other_name} (same input multiset)"
+                    "{} collides with {other_name} (same input multiset)",
+                    c.output
                 );
             }
-            seen.push((sig, name.to_string()));
+            seen.push((sig, c.output.clone()));
         }
     }
 
