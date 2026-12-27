@@ -839,6 +839,26 @@ private:
 		}
 	}
 
+	/// Let queued drops settle: pump until `item`'s count stops changing for
+	/// three consecutive pumps (or the timeout expires). Trunk drops can
+	/// land after the dig-delta window (Follow-up D); settling before the
+	/// mirror is read ties every wood unit to the dig that caused it, so the
+	/// survival conservation identity keeps its meaning.
+	void settleWood(const std::string &item, u32 max_ms)
+	{
+		const auto deadline = std::chrono::steady_clock::now() +
+				std::chrono::milliseconds(max_ms);
+		u32 last = mainItemCount(item);
+		u32 stable = 0;
+		while (stable < 3 &&
+				std::chrono::steady_clock::now() < deadline) {
+			pumpFor(80);
+			const u32 now = mainItemCount(item);
+			stable = (now == last) ? stable + 1 : 0;
+			last = now;
+		}
+	}
+
 	/// Mirror of Client::interact with a digging action (the pointed node
 	/// rides in the packet; the server anti-cheat pairs START and
 	/// COMPLETED on the same position). The wield index selects the hotbar
@@ -1516,17 +1536,19 @@ private:
 			log("M0: the ore_coal id is missing from nodedef");
 			return false;
 		}
+		// The stone gate (pickaxe-only stone/cobble) applies to the descent
+		// shaft as well: secure the tier-0 tool before the first dig.
+		const s16 pick = ensureWoodenPickaxe();
+		if (pick < 0) {
+			log("M0: no wooden pickaxe for the gated descent");
+			return false;
+		}
 		for (u32 i = 0; i < max_digs; i++) {
 			const v3s16 feet = feetNode();
 			std::vector<v3s16> coal_nodes = scanReachable(feet, coal_ore_id, 4);
 			if (!coal_nodes.empty()) {
 				// The ore gate (forest & tools wave): the bare hand cannot
-				// mine ore — wield the wooden pickaxe for the coal dig.
-				const s16 pick = ensureWoodenPickaxe();
-				if (pick < 0) {
-					log("M0: no wooden pickaxe for the ore gate");
-					return false;
-				}
+				// mine ore — the pickaxe secured above wields the coal dig.
 				const std::string yielded = mineOreNode(coal_nodes[0], 1,
 						static_cast<u16>(pick));
 				if (!yielded.empty()) {
@@ -1561,7 +1583,7 @@ private:
 					return false;
 				continue;
 			}
-			digNodeAt(below);
+			digNodeAt(below, 1100, nullptr, static_cast<u16>(pick));
 			fallPredictAndDeclare();
 		}
 		log("M0: no reachable coal within the dig budget");
@@ -2176,6 +2198,11 @@ private:
 	bool escapeSideways()
 	{
 		const v3s16 feet = feetNode();
+		// The stone gate makes stone/cobble pickaxe-only: wield whatever
+		// pickaxe the run holds (bare hand until one exists — the surface
+		// dirt/grass stays hand-diggable).
+		const u16 wield = pickaxeWield();
+		const u32 pacing = wield != 0 ? 1100 : 560;
 		for (const s16 side : {1, -1}) {
 			const v3s16 wall = feet + v3s16(side, 0, 0);
 			const v3s16 below_wall = feet + v3s16(side, -1, 0);
@@ -2191,7 +2218,8 @@ private:
 				const content_t c = nodeContentAt(p);
 				if (c != CONTENT_IGNORE && isPassableContent(c))
 					continue; // already air
-				const DigOutcome outcome = digNodeAt(p);
+				const DigOutcome outcome = digNodeAt(p, pacing, nullptr,
+						wield);
 				// The dig must have REMOVED the node: a kept ore node (or a
 				// refused dig) would block the side column.
 				if (outcome != DigOutcome::Removed) {
@@ -2766,12 +2794,24 @@ private:
 				}
 				std::map<std::string, u32> delta;
 				const content_t content_before = nodeContentAt(live[0]);
+				const u32 wood_before = mainItemCount(WOOD);
 				const DigOutcome outcome =
 						digNodeAt(live[0], 560, &delta);
 				digs++;
+				// Follow-up D: settle the mirror so drops that land after the
+				// dig-delta window are still counted against this dig.
+				settleWood(WOOD, 700);
 				const auto wood_it = delta.find(WOOD);
-				const u32 wood_gain = wood_it == delta.end() ? 0 :
-						wood_it->second;
+				const u32 wood_delta =
+						wood_it == delta.end() ? 0 : wood_it->second;
+				const u32 wood_held = mainItemCount(WOOD);
+				const u32 wood_gain = wood_held >= wood_before ?
+						wood_held - wood_before : 0;
+				if (wood_gain != wood_delta)
+					log("chop: round " + std::to_string(rounds) +
+							" drop accounting: delta=" +
+							std::to_string(wood_delta) + " settled=" +
+							std::to_string(wood_gain));
 				wood_chopped += wood_gain;
 				log("chop: round " + std::to_string(rounds) + " at (" +
 						std::to_string(live[0].X) + "," +
@@ -3081,7 +3121,8 @@ private:
 					fallPredictAndDeclare();
 					continue;
 				}
-				digNodeAt(below);
+				const u16 w = pickaxeWield();
+				digNodeAt(below, w != 0 ? 1100 : 560, nullptr, w);
 				digs++;
 				fallPredictAndDeclare();
 				continue;
@@ -3113,7 +3154,9 @@ private:
 			{
 				const std::map<std::string, u32> before = mainListTotals();
 				std::map<std::string, u32> delta;
-				const DigOutcome outcome = digNodeAt(below, 560, &delta);
+				const u16 w = pickaxeWield();
+				const DigOutcome outcome = digNodeAt(below,
+						w != 0 ? 1100 : 560, &delta, w);
 				digs++;
 				if (delta.empty())
 					delta = waitForMainDelta(before, 1500);
@@ -3234,7 +3277,9 @@ private:
 					break;
 				}
 				// Solid terrain: clear it and verify the dig removed it.
-				const DigOutcome outcome = digNodeAt(pos[i]);
+				const u16 w = pickaxeWield();
+				const DigOutcome outcome = digNodeAt(pos[i],
+						w != 0 ? 1100 : 560, nullptr, w);
 				digs++;
 				if (outcome != DigOutcome::Removed) {
 					ok = false;
@@ -3566,6 +3611,13 @@ private:
 		if (!connectAndJoin())
 			return 1;
 
+		// The stone gate (pickaxe-only stone/cobble): the prospecting
+		// descent digs gated stone, so secure the tier-0 tool before the
+		// first dig (the machine items are /give inputs here — the pickaxe
+		// is too, matching the Tier-2 mechanics convention).
+		if (ensureWoodenPickaxe() < 0)
+			return fail("automation: no wooden pickaxe for the stone gate");
+
 		m_pos = m_spawn_pos;
 		// Look straight down while prospecting (pitch in degrees×100, like
 		// the stock client; positive = down through the server's
@@ -3640,7 +3692,8 @@ private:
 					fallPredictAndDeclare();
 					continue;
 				}
-				digNodeAt(below);
+				const u16 w = pickaxeWield();
+				digNodeAt(below, w != 0 ? 1100 : 560, nullptr, w);
 				prospect_digs++;
 				fallPredictAndDeclare();
 				continue;
@@ -3654,7 +3707,8 @@ private:
 				continue;
 			}
 			// Terrain: dig it (the drop is junk for this scenario) and fall.
-			digNodeAt(below);
+			const u16 w = pickaxeWield();
+			digNodeAt(below, w != 0 ? 1100 : 560, nullptr, w);
 			prospect_digs++;
 			fallPredictAndDeclare();
 		}
@@ -3801,7 +3855,9 @@ private:
 				for (const TrainNode &node : train) {
 					const content_t c = nodeContentAt(node.pos);
 					if (c != CONTENT_IGNORE && !isPassableContent(c)) {
-						const DigOutcome outcome = digNodeAt(node.pos);
+						const u16 w = pickaxeWield();
+						const DigOutcome outcome = digNodeAt(node.pos,
+								w != 0 ? 1100 : 560, nullptr, w);
 						if (outcome != DigOutcome::Removed) {
 							built = false;
 							break;
@@ -4123,7 +4179,9 @@ private:
 					break;
 				}
 				if (!isPassableContent(c)) {
-					const DigOutcome outcome = digNodeAt(pos);
+					const u16 w = pickaxeWield();
+					const DigOutcome outcome = digNodeAt(pos,
+							w != 0 ? 1100 : 560, nullptr, w);
 					if (outcome != DigOutcome::Removed) {
 						log("steam_slice: direction " +
 								std::to_string(dir) +
@@ -4536,9 +4594,9 @@ private:
 			// as "vanished" from the inventory (survival bootstrap: nine
 			// stacks over eight hotbar slots).
 			s16 free_main = -1;
-			for (s16 i = hotbar; i < main->getSize(); i++) {
+			for (u32 i = hotbar; i < main->getSize(); i++) {
 				if (main->getItem(i).count == 0) {
-					free_main = i;
+					free_main = static_cast<s16>(i);
 					break;
 				}
 			}
@@ -4605,6 +4663,21 @@ private:
 		if (!giveItem("factuanti:pickaxe_wood", 1))
 			return -1;
 		return ensureHotbarSlot("factuanti:pickaxe_wood");
+	}
+
+	/// The hotbar slot of the best pickaxe held in the main list (iron >
+	/// stone > wood), compacted into the hotbar; 0 (bare hand) when none is
+	/// held. The stone gate (stone and cobble are pickaxe-only) and the ore
+	/// gate both need a wielded pickaxe, so every dig that can reach a
+	/// gated node passes this instead of the bare-hand default.
+	u16 pickaxeWield()
+	{
+		for (const char *name : {"factuanti:pickaxe_iron",
+				"factuanti:pickaxe_stone", "factuanti:pickaxe_wood"}) {
+			if (mainSlotOf(name) >= 0)
+				return static_cast<u16>(ensureHotbarSlot(name));
+		}
+		return 0;
 	}
 
 	/// /giveme an item and wait until the main list holds at least `count`
