@@ -1,8 +1,8 @@
 # Factuanti — Global Roadmap (single master plan)
 
-**Status:** IN PROGRESS. **Consolidated:** 2026-12-26 audit (engine persistence convergence
-landed — plans 12/13/14 deleted, record in §3.2/§3.3; completed plan content pruned across the
-set).
+**Status:** IN PROGRESS. **Consolidated:** 2026-12-27 cleanup — obsolete plans deleted
+(`multi-dimensions.md`, `factuanti-wp2-f04-f02-hardening.md`, `factuanti-forest-wood-tools.md`,
+`factuanti-water-flow.md`); landed increments pruned from active plans (record in §3.3).
 
 This is the **single source of truth** for the Factuanti project: current status, approved scope,
 priorities, binding contracts and acceptance gates. It consolidates the former overview, approved
@@ -22,7 +22,9 @@ this roadmap points to them and does not duplicate their depth.
 | `factuanti-11c-implementation-world-systems.md` | Detailed guide F20–F25: oil, terrain, scanner, logistics network, weather | Reference (kept) |
 | `factuanti-09-ffi-reference.md` | Current FFI/API surface (what exists now) | Reference (kept, living) |
 | `factuanti-10-code-reference.md` | Current C++/engine integration points (what exists now) | Reference (kept, living) |
-| `multi-dimensions.md` | Multi-dimension design — **OUT OF SCOPE** (needs protocol/client work) | Excluded, not ranked |
+| `factuanti-early-gameplay-v6.md` | Early-game survival slice — increment 4 (Tier-3 human run) remaining | Active |
+| `factuanti-steam-slice-wp5-wp6.md` | Steam-EU vertical slice — increments 2–5 remaining | Active |
+| `factuanti-wp3-t2-f08-hardening-proofs.md` | WP3-T2 remaining scope (F04 step 2, F08 crash points, legacy importer, I/O targets) | Active |
 
 **How to use:** follow §4 (feature register) and §5 (prioritized backlog WPs) by priority. A WP is
 **LAUNCHABLE NOW** when its entry is satisfied. Before implementing any feature, re-grep the actual
@@ -342,13 +344,13 @@ batch (`OP_KIND_TRANSFER` + `TransferIntent`, `factory_transfer_result_locked`, 
 milestone delta fold; step 9 mutation/generation audit + power/fluid generation-owner fix;
 step 13 FFI-reference/measurement audit; F02 step 3 read-only session forms; step 4 command
 priv query; step 6 accepted-submit batch (`OP_KIND_FORMSPEC_SUBMIT`); FFI poison/containment
-tests. Record: git history + `factuanti-wp2-f04-f02-hardening.md` + the mutation/generation
+tests. Record: git history + the mutation/generation
 audit appendix.
 **Remaining (2 increments):** F04 step 2 (real `FactoryBridge`/stock-client capacity proofs —
 **BLOCKED on WP3** F09 Tier-2/3 harness + engine `ServerEnvironment`); F02 step 7 legacy
 submit/mirror deletion (**DEFERRED** — the batch does not yet reconcile native inventory into
 the machine mirrors, so the C++ sync is still load-bearing; the legacy submit FFI is now
-test-only). See `factuanti-wp2-f04-f02-hardening.md` §REMAINING.
+test-only). See `factuanti-wp3-t2-f08-hardening-proofs.md`.
 **Entry:** satisfied. **Exit:** 11a F04 §9 + F02 §9 (the 2 remaining increments close it).
 
 ### WP3 — F09 Tier-1 e2e harness (P0, proves everything above) — Tier-1 COMPLETE + Tier-2 driver landed 2026-12-26
@@ -798,5 +800,4 @@ modification or second authorization database.
   `factuanti-11c-implementation-world-systems.md` (F20–F25).
 - Current-state references: `factuanti-09-ffi-reference.md` (FFI/API),
   `factuanti-10-code-reference.md` (engine integration points).
-- Out of scope: `multi-dimensions.md` (requires protocol/client work; violates §2).
 - Project rules: root `AGENTS.md`.
