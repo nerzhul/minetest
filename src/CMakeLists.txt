@@ -835,24 +835,38 @@ endif(BUILD_SERVER)
 # A standalone test-harness peer that speaks the STOCK wire protocol against a
 # real factuantiserver (guide 11a F09 Tier-2). It links the Irrlicht-
 # independent engine core (EngineCommon) exactly like the server target:
-# IrrlichtMt headers only, no IrrlichtMt runtime, no GUI — and no factory_core
-# (the driver drives the simulation over the network, never in-process). The
+# IrrlichtMt headers only, no IrrlichtMt runtime, no GUI. The scenarios
+# themselves drive the simulation over the network, never in-process; the
 # stock client binary stays unmodified (11a F01/F09 rule).
 add_executable(factuanti_e2e_driver
 	test/factuanti_e2e_driver.cpp
-	content_mapnode.cpp
-	mapnode.cpp
-	nodedef.cpp
-	porting.cpp
-	translation.cpp
 )
 target_sources(factuanti_e2e_driver PRIVATE
 	$<TARGET_OBJECTS:EngineCommon>
 )
+# The driver links the SAME engine core as the server target (server_SRCS ==
+# common_SRCS), minus main.cpp (the driver carries its own main) and minus
+# the test/benchmark sources: the wire-protocol peer pulls in the
+# map/def/node core, and the EngineCommon objects pull the Rust-owned
+# persistence/mod-storage FFI (factory_core) and the AreaStore
+# (SpatialIndex) — the same closure the server resolves. Enumerating the
+# needed files by hand is fragile (every engine object you add can widen
+# the closure — map.cpp pulls RollbackNode, subgames.cpp pulls
+# MapSettingsManager, ...), so the server's own source set is the contract.
+set(driver_SRCS ${server_SRCS})
+list(REMOVE_ITEM driver_SRCS
+	main.cpp
+	${test_SRCS}
+	${unittest_SRCS}
+	${benchmark_SRCS}
+)
+target_sources(factuanti_e2e_driver PRIVATE ${driver_SRCS})
+add_dependencies(factuanti_e2e_driver GenerateVersion)
 # Headers-only IrrlichtMt usage (same pattern as the server target above).
 get_target_property(
 	IRRLICHT_INCLUDES_DRIVER IrrlichtMt::IrrlichtMt INTERFACE_INCLUDE_DIRECTORIES)
 target_include_directories(factuanti_e2e_driver PRIVATE ${IRRLICHT_INCLUDES_DRIVER})
+# The same link closure as the server target.
 target_link_libraries(
 	factuanti_e2e_driver
 	${ZLIB_LIBRARIES}
@@ -866,7 +880,39 @@ target_link_libraries(
 	${GMP_LIBRARY}
 	${PLATFORM_LIBS}
 )
+if(BUILD_FACTUANTI_RUST)
+	target_link_libraries(factuanti_e2e_driver factory_core)
+	target_compile_definitions(factuanti_e2e_driver PRIVATE BUILD_FACTUANTI_RUST)
+endif()
+if(USE_GETTEXT)
+	target_link_libraries(factuanti_e2e_driver ${GETTEXT_LIBRARY})
+endif()
+if(USE_CURSES)
+	target_link_libraries(factuanti_e2e_driver ${CURSES_LIBRARIES})
+endif()
+if(USE_PROMETHEUS)
+	target_link_libraries(factuanti_e2e_driver ${PROMETHEUS_LIBRARIES})
+endif()
+if(USE_SPATIAL)
+	target_link_libraries(factuanti_e2e_driver ${SPATIAL_LIBRARY})
+endif()
+if(USE_OPENSSL)
+	target_link_libraries(factuanti_e2e_driver OpenSSL::Crypto)
+endif()
+if(USE_CURL)
+	target_link_libraries(factuanti_e2e_driver ${CURL_LIBRARY})
+endif()
+if(BUILD_UNITTESTS OR BUILD_BENCHMARKS)
+	target_link_libraries(factuanti_e2e_driver Catch2::Catch2)
+endif()
+if(BUILD_WITH_TRACY)
+	target_link_libraries(factuanti_e2e_driver Tracy::TracyClient)
+endif()
 target_compile_definitions(factuanti_e2e_driver PRIVATE "MT_BUILDTARGET=2")
+# Same RPATH as the client/server targets: the driver links the full engine
+# core (zlib, …), whose libraries live in /usr/lib on this system and are
+# not on the default loader search path.
+set_target_properties(factuanti_e2e_driver PROPERTIES BUILD_RPATH "/usr/lib")
 
 # See issue #4638
 FILE(READ "${CMAKE_SOURCE_DIR}/src/unsupported_language_list.txt" GETTEXT_BLACKLISTED_LOCALES)

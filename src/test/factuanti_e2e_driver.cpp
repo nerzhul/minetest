@@ -99,6 +99,10 @@ struct Options {
 	std::string scenario = "spike";
 	std::string results_log;
 	bool verbose = false;
+	// "idle" scenario: stay connected and pumping for this long (ms) — the
+	// server keeps the blocks loaded and the liquid simulation running,
+	// which is how server-side leaks (RSS growth) are observed.
+	u32 idle_ms = 0;
 };
 
 /// Minimal PeerHandler: the MTP connection only needs the peer lifecycle
@@ -150,9 +154,14 @@ public:
 			m_record_scenario = "f10-gates";
 			return runF10Gates();
 		}
+		if (m_opts.scenario == "idle") {
+			m_record_scenario = "idle";
+			return runIdle();
+		}
 		std::cerr << "driver: unknown scenario '" << m_opts.scenario
 				<< "' (this build implements 'spike', 'cycle', "
-				<< "'survival_bootstrap', 'survival_automation', "
+				<< "'survival_bootstrap', "
+				<< "'survival_automation', "
 				<< "'steam_slice' and 'f10_gates')" << std::endl;
 		return 2;
 	}
@@ -1210,7 +1219,10 @@ private:
 					"factuanti:cobble", "factuanti:sand",
 					"factuanti:ore_coal", "factuanti:ore_iron",
 					"factuanti:ore_copper", "factuanti:water_source",
-					"factuanti:river_water_source", "factuanti:lava_source",
+					"factuanti:water_flowing",
+					"factuanti:river_water_source",
+					"factuanti:river_water_flowing",
+					"factuanti:lava_source",
 					// The steam/logistics/electric-era nodes (the steam
 					// slice and the later waves key their scenarios on
 					// these ids).
@@ -1824,6 +1836,33 @@ private:
 				<< (pass ? "PASS" : "FAIL") << " in " << duration_ms
 				<< "ms" << std::endl;
 		return pass ? 0 : 1;
+	}
+
+	/// Leak-repro scenario: stay connected and pumping for --idle ms so the
+	/// server keeps the blocks loaded and the liquid simulation running.
+	/// No assertions — the caller observes the server RSS externally.
+	int runIdle()
+	{
+		const auto t_start = std::chrono::steady_clock::now();
+
+		if (!connectAndJoin())
+			return 1;
+
+		log("idle: connected, pumping for " +
+				std::to_string(m_opts.idle_ms) + " ms");
+		pumpFor(m_opts.idle_ms);
+
+		const u64 duration_ms = elapsedMsSince(t_start);
+		record(true, duration_ms, m_record_scenario,
+				"idle_ms=" + std::to_string(m_opts.idle_ms));
+
+		if (m_srp_user)
+			srp_user_delete(static_cast<SRPUser *>(m_srp_user));
+		m_con->Disconnect();
+
+		std::cout << "driver: scenario " << m_record_scenario << " done in "
+				<< duration_ms << "ms" << std::endl;
+		return 0;
 	}
 
 	/// F09 Tier-2 stock-client acceptance scenario (guide 11a §6): the
@@ -4491,7 +4530,21 @@ private:
 			}
 			if (target < 0)
 				return -1;
-			moveMainSlot(target, slot, main->getItem(target).count);
+			// The hotbar is full: evict the occupant into an EMPTY MAIN
+			// slot first. Moving it into the item's own slot would
+			// overwrite the item's stack — the crafted machine then reads
+			// as "vanished" from the inventory (survival bootstrap: nine
+			// stacks over eight hotbar slots).
+			s16 free_main = -1;
+			for (s16 i = hotbar; i < main->getSize(); i++) {
+				if (main->getItem(i).count == 0) {
+					free_main = i;
+					break;
+				}
+			}
+			if (free_main < 0)
+				return -1;
+			moveMainSlot(target, free_main, main->getItem(target).count);
 		}
 		const u32 count = main->getItem(slot).count;
 		if (count == 0)
@@ -5177,6 +5230,9 @@ bool parseArgs(int argc, char *argv[], Options &opts)
 			opts.results_log = next("results-log");
 		} else if (arg == "--verbose") {
 			opts.verbose = true;
+		} else if (arg == "--idle") {
+			opts.idle_ms = static_cast<u32>(std::stoul(next("idle")));
+			opts.scenario = "idle";
 		} else {
 			std::cerr << "driver: unknown argument '" << arg << "'"
 					<< std::endl;

@@ -31,6 +31,18 @@ pub enum NodeDrawType {
     PlantlikeRooted = 16,
 }
 
+/// Liquid type (POD ABI — see node_registration.h on the C++ side). The
+/// values mirror the engine `LiquidType` enum order (LIQUID_NONE=0,
+/// LIQUID_FLOWING=1, LIQUID_SOURCE=2); the conversion is still explicit on
+/// the C++ side, like the drawtype ABI.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LiquidTypePod {
+    None = 0,
+    Flowing = 1,
+    Source = 2,
+}
+
 /// A tile texture. Simplified mirror of TileDef.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -134,6 +146,72 @@ pub struct NodeDefPod {
     /// (the liquids carry false: like base Luanti, water is not diggable by
     /// hand nor tool; every other node stays true).
     pub diggable: bool,
+
+    // === Water wave: the engine liquid simulation ===========================
+    //
+    // These fields key the stock liquid tick (servermap.cpp
+    // transformLiquidsLocal + reflowscan.cpp, run every `liquid_update`
+    // second): a LIQUID_SOURCE spreads into adjacent floodable nodes as its
+    // LIQUID_FLOWING alternative, flowing nodes decay/renew by level (param2)
+    // and the source<->flowing alternatives must be wired BOTH ways or the
+    // spread/renewal rules misbehave.
+    /// Special tiles for flowing liquids: [top, side] — the liquid mesh
+    /// consumes CF_SPECIAL_COUNT slots 0-1 (the top face must be visible
+    /// from below: the underwater view). Null/empty = unset. Only flowing
+    /// liquids use these; sources render from `tiles`.
+    pub tiles_special: [TileDefPod; 2],
+
+    /// Name of the flowing alternative (null/"" = unset). Resolved to a
+    /// content id by `NodeDefManager::resolveCrossrefs()` after registration
+    /// (Server::init runs it right after the registration; the e2e fixture
+    /// replicates it).
+    pub liquid_alternative_flowing: *const c_char,
+
+    /// Name of the source alternative (null/"" = unset), resolved the same
+    /// way. A source's flowing alternative must name a LIQUID_FLOWING node
+    /// whose own source alternative points back — the pair is symmetric.
+    pub liquid_alternative_source: *const c_char,
+
+    /// `ContentFeatures.liquid_type` (LiquidTypePod ABI): keys the liquid
+    /// simulation. LIQUID_NONE (the default) keeps a node a static block —
+    /// what every non-liquid Factuanti node carries.
+    pub liquid_type: LiquidTypePod,
+
+    /// `ContentFeatures.liquid_move_physics` — movement inside the node is
+    /// liquid-like (the client swim physics, localplayer.cpp `in_liquid`).
+    /// True for every liquid.
+    pub liquid_move_physics: bool,
+
+    /// `ContentFeatures.liquid_viscosity` (0 = the ContentFeatures default;
+    /// Luanti water uses 1 — near-instant propagation).
+    pub liquid_viscosity: u8,
+
+    /// `ContentFeatures.liquid_renewable` — a new source is created between
+    /// two existing ones (infinite water). NOTE: the renewal rule reads the
+    /// FLOWING node's flag (servermap.cpp), so a non-renewable species
+    /// (rivers: no source regeneration, no bank flooding) needs its own
+    /// flowing node carrying false.
+    pub liquid_renewable: bool,
+
+    /// `ContentFeatures.liquid_range` — how far the liquid spreads before
+    /// the level drops below the flow threshold (0 = the ContentFeatures
+    /// default, LIQUID_LEVEL_MAX+1; Luanti river water uses 2 so rivers
+    /// never overflow their banks).
+    pub liquid_range: u8,
+
+    /// Underwater post-effect tint (`ClientMap::renderPostFx`: a full-screen
+    /// rectangle drawn while the camera is inside the node): packed ARGB8
+    /// (a<<24 | r<<16 | g<<8 | b); 0 = disabled. Luanti water:
+    /// {a=103, r=30, g=60, b=90} = 0x671E3C5A. This is the "blue underwater
+    /// view" — the liquid-mesh alpha alone reads near-black over an unlit
+    /// cave background.
+    pub post_effect_color: u32,
+
+    /// `ContentFeatures.sunlight_propagates` — sunlight descends THROUGH the
+    /// node (mapgen propagateSunlight stops at the first node that does not
+    /// propagate). True for the liquids: without it the sun never reaches
+    /// the underwater view and the swim view reads black under the tint.
+    pub sunlight_propagates: bool,
 }
 
 /// Default pod values: the hand-diggable default (`dig_immediate = 2`, the
@@ -167,6 +245,20 @@ impl Default for NodeDefPod {
             drop_chance_item_id: -1,
             drop_chance_percent: 0,
             diggable: true,
+            // Water wave: the liquid defaults mirror the ContentFeatures
+            // constructor (LIQUID_NONE, no physics, viscosity 0, renewable,
+            // range 0 = "engine default" mapped to LIQUID_LEVEL_MAX+1 on the
+            // C++ side, no tint) so every non-liquid pod is unchanged.
+            tiles_special: [TileDefPod::default(); 2],
+            liquid_type: LiquidTypePod::None,
+            liquid_move_physics: false,
+            liquid_alternative_flowing: std::ptr::null(),
+            liquid_alternative_source: std::ptr::null(),
+            liquid_viscosity: 0,
+            liquid_renewable: true,
+            liquid_range: 0,
+            post_effect_color: 0,
+            sunlight_propagates: false,
         }
     }
 }

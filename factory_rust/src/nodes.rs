@@ -451,8 +451,13 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             drop_item_id: -1,
             ..NodeDefPod::default()
         },
-        // Water: static placeholder (liquid drawtype, no fluid simulation
-        // in phases 0-3 — liquid_type stays LIQUID_NONE on the C++ side).
+        // Water: real liquids (water wave). The engine liquid simulation
+        // (servermap.cpp transformLiquidsLocal + reflowscan.cpp, run every
+        // `liquid_update` second) spreads the sources into adjacent air and
+        // drops them into caves; liquid_move_physics gives the swim physics
+        // and the post-effect tint gives the blue underwater view
+        // (ClientMap::renderPostFx). Still not diggable (base-Luanti
+        // semantics): the flow simulation never reopens the dig path.
         NodeDefPod {
             name: store_string("factuanti:water_source"),
             description: store_string("Water"),
@@ -466,6 +471,9 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             is_ground_content: false,
             walkable: false,
             light_propagates: true,
+            // Sunlight descends through the water column (the underwater
+            // view is lit, not black under the tint).
+            sunlight_propagates: true,
             light_source: 0,
             group_cracky: 0,
             group_crumbly: 0,
@@ -479,6 +487,60 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 0,
+            liquid_type: LiquidTypePod::Source,
+            liquid_move_physics: true,
+            liquid_alternative_flowing: store_string("factuanti:water_flowing"),
+            liquid_alternative_source: store_string("factuanti:water_source"),
+            // Luanti water values (games/minetest_game default): viscosity 1
+            // (near-instant propagation), renewable (infinite water: a new
+            // source is created between two existing ones), range = engine
+            // default, and the Luanti underwater tint {a=103, r=30, g=60,
+            // b=90}.
+            liquid_viscosity: 1,
+            liquid_renewable: true,
+            liquid_range: 0,
+            post_effect_color: 0x671E3C5A,
+            ..NodeDefPod::default()
+        },
+        // Flowing water: the liquid simulation's spread form (param2 carries
+        // the level + the flow-down bit). Shared texture family with the
+        // source; the special tiles feed the liquid mesh (top + side — the
+        // top face is drawn without backface culling on the C++ side so the
+        // surface is visible from below, the underwater view). Not diggable,
+        // like the source.
+        NodeDefPod {
+            name: store_string("factuanti:water_flowing"),
+            description: store_string("Flowing Water"),
+            diggable: false,
+            dig_immediate: 0,
+            drawtype: NodeDrawType::FloweringLiquid,
+            tiles: [tile("factuanti_water.png"); 6],
+            tiles_special: [tile("factuanti_water.png"), tile("factuanti_water.png")],
+            is_ground_content: false,
+            walkable: false,
+            light_propagates: true,
+            sunlight_propagates: true,
+            light_source: 0,
+            group_cracky: 0,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 0,
+            liquid_type: LiquidTypePod::Flowing,
+            liquid_move_physics: true,
+            liquid_alternative_flowing: store_string("factuanti:water_flowing"),
+            liquid_alternative_source: store_string("factuanti:water_source"),
+            liquid_viscosity: 1,
+            liquid_renewable: true,
+            liquid_range: 0,
+            post_effect_color: 0x671E3C5A,
             ..NodeDefPod::default()
         },
         NodeDefPod {
@@ -492,6 +554,7 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             is_ground_content: false,
             walkable: false,
             light_propagates: true,
+            sunlight_propagates: true,
             light_source: 0,
             group_cracky: 0,
             group_crumbly: 0,
@@ -505,6 +568,62 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             inventory_output_size: 0,
             has_formspec: false,
             drop_item_id: 0,
+            liquid_type: LiquidTypePod::Source,
+            liquid_move_physics: true,
+            // Luanti river semantics (games/minetest_game): its OWN flowing
+            // node (the renewal rule reads the FLOWING node's renewable
+            // flag, so a shared flowing node would regenerate river sources
+            // and leak the lake species), NOT renewable (no source
+            // regeneration between two river sources) and range 2 (rivers
+            // spread one node sideways, never flood the banks).
+            liquid_alternative_flowing: store_string("factuanti:river_water_flowing"),
+            liquid_alternative_source: store_string("factuanti:river_water_source"),
+            liquid_viscosity: 1,
+            liquid_renewable: false,
+            liquid_range: 2,
+            // Luanti river tint {a=103, r=30, g=76, b=90}.
+            post_effect_color: 0x671E4C5A,
+            ..NodeDefPod::default()
+        },
+        // Flowing river water: the river species' spread form, mirroring
+        // water_flowing with the river texture family and the Luanti river
+        // values (not renewable, range 2).
+        NodeDefPod {
+            name: store_string("factuanti:river_water_flowing"),
+            description: store_string("Flowing River Water"),
+            diggable: false,
+            dig_immediate: 0,
+            drawtype: NodeDrawType::FloweringLiquid,
+            tiles: [tile("factuanti_river_water.png"); 6],
+            tiles_special: [
+                tile("factuanti_river_water.png"),
+                tile("factuanti_river_water.png"),
+            ],
+            is_ground_content: false,
+            walkable: false,
+            light_propagates: true,
+            sunlight_propagates: true,
+            light_source: 0,
+            group_cracky: 0,
+            group_crumbly: 0,
+            group_factory_machine: 0,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: false,
+            inventory_input_size: 0,
+            inventory_output_size: 0,
+            has_formspec: false,
+            drop_item_id: 0,
+            liquid_type: LiquidTypePod::Flowing,
+            liquid_move_physics: true,
+            liquid_alternative_flowing: store_string("factuanti:river_water_flowing"),
+            liquid_alternative_source: store_string("factuanti:river_water_source"),
+            liquid_viscosity: 1,
+            liquid_renewable: false,
+            liquid_range: 2,
+            post_effect_color: 0x671E4C5A,
             ..NodeDefPod::default()
         },
         // Fluids (phase 4b)

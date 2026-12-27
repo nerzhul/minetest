@@ -280,7 +280,13 @@ impl NodeRegistry {
             terrain("factuanti:dirt_with_grass"),
             terrain("factuanti:sand"),
             terrain("factuanti:water_source"),
+            // Water wave: the liquid simulation's flowing forms (placed by
+            // the engine tick, never by mapgen or the player — the terrain
+            // role is the closest classification: no factory role, not
+            // placeable).
+            terrain("factuanti:water_flowing"),
             terrain("factuanti:river_water_source"),
+            terrain("factuanti:river_water_flowing"),
             // v6/terrain mapgen support: dungeon wall + cave liquid.
             terrain("factuanti:cobble"),
             terrain("factuanti:lava_source"),
@@ -733,10 +739,12 @@ mod tests {
     /// Forest & tools wave: the NodeDefPod dig-gate / chance-drop fields and
     /// the ItemDefPod tool fields. The C++ mirrors (node_registration.h)
     /// carry matching static_asserts; this guards the FFI layout.
+    /// Water wave: the pod grew the liquid fields (tiles_special +
+    /// liquid_* + post_effect_color) after `diggable` — 224 bytes.
     #[test]
     fn dig_pod_layout() {
         use crate::types::{ItemDefPod, NodeDefPod};
-        assert_eq!(std::mem::size_of::<NodeDefPod>(), 160);
+        assert_eq!(std::mem::size_of::<NodeDefPod>(), 224);
         assert_eq!(std::mem::align_of::<NodeDefPod>(), 8);
         assert_eq!(
             std::mem::offset_of!(NodeDefPod, drop_item_id),
@@ -762,6 +770,57 @@ mod tests {
             std::mem::offset_of!(NodeDefPod, diggable),
             157,
             "ABI: NodeDefPod::diggable"
+        );
+        // Water wave: the liquid fields appended after `diggable`.
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, tiles_special),
+            160,
+            "ABI: NodeDefPod::tiles_special (water wave)"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, liquid_alternative_flowing),
+            192,
+            "ABI: NodeDefPod::liquid_alternative_flowing"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, liquid_alternative_source),
+            200,
+            "ABI: NodeDefPod::liquid_alternative_source"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, liquid_type),
+            208,
+            "ABI: NodeDefPod::liquid_type"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, liquid_move_physics),
+            209,
+            "ABI: NodeDefPod::liquid_move_physics"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, liquid_viscosity),
+            210,
+            "ABI: NodeDefPod::liquid_viscosity"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, liquid_renewable),
+            211,
+            "ABI: NodeDefPod::liquid_renewable"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, liquid_range),
+            212,
+            "ABI: NodeDefPod::liquid_range"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, post_effect_color),
+            216,
+            "ABI: NodeDefPod::post_effect_color"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, sunlight_propagates),
+            220,
+            "ABI: NodeDefPod::sunlight_propagates (water lighting wave)"
         );
         assert_eq!(std::mem::size_of::<ItemDefPod>(), 56);
         assert_eq!(std::mem::align_of::<ItemDefPod>(), 8);
@@ -792,15 +851,14 @@ mod tests {
                     "{name}: the ore gate requires a pickaxe"
                 );
             } else if name == "factuanti:water_source"
+                || name == "factuanti:water_flowing"
                 || name == "factuanti:river_water_source"
+                || name == "factuanti:river_water_flowing"
             {
                 // The liquids: not diggable at all (diggable = false and no
                 // dig_immediate gate — digging a source hung the client).
                 assert!(!pod.diggable, "{name}: water is not diggable");
-                assert_eq!(
-                    pod.dig_immediate, 0,
-                    "{name}: no hand-dig group either"
-                );
+                assert_eq!(pod.dig_immediate, 0, "{name}: no hand-dig group either");
             } else {
                 assert!(pod.diggable, "{name}: diggable by default");
                 assert_eq!(
@@ -827,6 +885,140 @@ mod tests {
         let sapling = find("factuanti:tree_sapling");
         assert_eq!(sapling.drop_item_id, -1, "the sapling drops itself");
         assert_eq!(sapling.drop_chance_item_id, -1, "no chance drop");
+    }
+
+    /// Water wave: the four water pods are real liquids — the engine liquid
+    /// simulation (servermap.cpp transformLiquidsLocal) keys on exactly
+    /// these fields. The invariants locked here are the ones the flow logic
+    /// reads: the symmetric source<->flowing alternative wiring (the renewal
+    /// rule resolves the flowing node's own source alternative), the Luanti
+    /// viscosity, the lake/river renewable+range split (the renewal rule
+    /// reads the FLOWING node's flag, hence the dedicated river flowing
+    /// node), the swim physics and the underwater tint.
+    #[test]
+    fn water_liquid_pods() {
+        use crate::types::LiquidTypePod;
+
+        let find = |name: &str| -> crate::types::NodeDefPod {
+            crate::nodes::get_node_definitions()
+                .into_iter()
+                .find(|p| unsafe { std::ffi::CStr::from_ptr(p.name) }.to_string_lossy() == name)
+                .unwrap_or_else(|| panic!("{name} missing from the engine pods"))
+        };
+        let cname = |p: *const std::os::raw::c_char| -> String {
+            if p.is_null() {
+                String::new()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(p) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        };
+
+        // The lake species: source + flowing, wired both ways.
+        let src = find("factuanti:water_source");
+        assert_eq!(src.liquid_type, LiquidTypePod::Source);
+        assert_eq!(
+            cname(src.liquid_alternative_flowing),
+            "factuanti:water_flowing"
+        );
+        assert_eq!(
+            cname(src.liquid_alternative_source),
+            "factuanti:water_source"
+        );
+        let flow = find("factuanti:water_flowing");
+        assert_eq!(flow.liquid_type, LiquidTypePod::Flowing);
+        assert_eq!(flow.drawtype, crate::types::NodeDrawType::FloweringLiquid);
+        assert_eq!(
+            cname(flow.liquid_alternative_flowing),
+            "factuanti:water_flowing"
+        );
+        assert_eq!(
+            cname(flow.liquid_alternative_source),
+            "factuanti:water_source"
+        );
+        // The lake spreads freely (engine-default range) and renews
+        // (infinite water between two sources).
+        assert!(src.liquid_renewable && flow.liquid_renewable);
+        assert_eq!(src.liquid_range, 0);
+        assert_eq!(flow.liquid_range, 0);
+
+        // The river species: its OWN flowing node (the renewal rule reads
+        // the flowing node's renewable flag — a shared flowing node would
+        // regenerate river sources and leak the lake species), not
+        // renewable, range 2 (never floods the banks).
+        let rsrc = find("factuanti:river_water_source");
+        assert_eq!(rsrc.liquid_type, LiquidTypePod::Source);
+        assert_eq!(
+            cname(rsrc.liquid_alternative_flowing),
+            "factuanti:river_water_flowing"
+        );
+        assert_eq!(
+            cname(rsrc.liquid_alternative_source),
+            "factuanti:river_water_source"
+        );
+        let rflow = find("factuanti:river_water_flowing");
+        assert_eq!(rflow.liquid_type, LiquidTypePod::Flowing);
+        assert_eq!(
+            cname(rflow.liquid_alternative_flowing),
+            "factuanti:river_water_flowing"
+        );
+        assert_eq!(
+            cname(rflow.liquid_alternative_source),
+            "factuanti:river_water_source"
+        );
+        assert!(!rsrc.liquid_renewable && !rflow.liquid_renewable);
+        assert_eq!(rsrc.liquid_range, 2);
+        assert_eq!(rflow.liquid_range, 2);
+
+        // Every water node: swim physics, Luanti viscosity 1, the Luanti
+        // underwater tint, light propagation in BOTH directions (the pod
+        // carries sunlight_propagates so the sun reaches the underwater
+        // column; light_propagates lets the column light its neighbours),
+        // and the flowing pods carry the liquid-mesh special tiles (top +
+        // side) while the sources do not.
+        for (name, pod) in [
+            ("factuanti:water_source", &src),
+            ("factuanti:water_flowing", &flow),
+            ("factuanti:river_water_source", &rsrc),
+            ("factuanti:river_water_flowing", &rflow),
+        ] {
+            assert!(pod.liquid_move_physics, "{name}: swim physics");
+            assert_eq!(pod.liquid_viscosity, 1, "{name}: Luanti water viscosity");
+            assert_ne!(pod.post_effect_color, 0, "{name}: underwater tint");
+            let expect_color = if name.contains("river") {
+                0x671E4C5A
+            } else {
+                0x671E3C5A
+            };
+            assert_eq!(pod.post_effect_color, expect_color, "{name}: Luanti tint");
+            assert!(pod.sunlight_propagates, "{name}: sun reaches the column");
+            assert!(pod.light_propagates, "{name}: light leaves the column");
+        }
+        for flow_pod in [&flow, &rflow] {
+            assert!(
+                !flow_pod.tiles_special[0].texture.is_null(),
+                "flowing pod needs the liquid-mesh top tile"
+            );
+            assert!(
+                !flow_pod.tiles_special[1].texture.is_null(),
+                "flowing pod needs the liquid-mesh side tile"
+            );
+        }
+        assert!(
+            src.tiles_special[0].texture.is_null(),
+            "source needs no special tile"
+        );
+        assert!(
+            rsrc.tiles_special[0].texture.is_null(),
+            "source needs no special tile"
+        );
+
+        // A non-liquid node stays LIQUID_NONE (the pod default).
+        let stone = find("factuanti:stone");
+        assert_eq!(stone.liquid_type, LiquidTypePod::None);
+        assert!(!stone.liquid_move_physics);
+        assert_eq!(stone.post_effect_color, 0);
     }
 
     // === F10 progression tiers (rule U3): the unlock_tier content values for

@@ -155,6 +155,12 @@ if [ "$ready" -eq 1 ]; then
 			driver_status=FAIL
 			echo "driver cycle scenario FAILED (see output above)"
 		fi
+		# NOTE: no water-flow e2e step — water is a terrain-role node and
+		# the F01/F10 placement gate refuses to place non-placeable nodes
+		# (base-Luanti semantics: no water bucket), so a protocol client can
+		# not seed liquid activity. The liquid simulation is proven by the
+		# registration unit test (src/test/test_factuanti.cpp), the stock
+		# engine tick code, and in-game validation on natural water.
 		[ "$driver_status" = FAIL ] || driver_status=PASS
 		[ "$driver_status" = PASS ] || status=FAIL
 	fi

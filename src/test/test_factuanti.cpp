@@ -67,11 +67,16 @@ static_assert(offsetof(SimDeltaPod, payload) == 16,
 static_assert(sizeof(SimItemStackPod) == 4, "ABI: SimItemStackPod");
 
 // NodeDefPod (phase 1 + groupes factory_fluid/logistics phases 4b/5b +
-// forest & tools wave dig_immediate/drop_chance) : 160 octets (les champs
-// i16 absorbent le padding), group_factory_fluid à l'offset 134,
-// group_factory_logistics à l'offset 136, drop_item_id à l'offset 150
-// (mesuré côté Rust #[repr(C)] — dig_pod_layout).
-static_assert(sizeof(NodeDefPod) == 160, "ABI: NodeDefPod");
+// forest & tools wave dig_immediate/drop_chance + water wave liquid
+// fields) : 224 octets (les champs i16 absorbent le padding),
+// group_factory_fluid à l'offset 134, group_factory_logistics à l'offset
+// 136, drop_item_id à l'offset 150 (phase 6), dig_immediate 152,
+// drop_chance_item_id 154, drop_chance_percent 156, diggable 157,
+// tiles_special 160 (water wave), liquid_alternative_flowing 192,
+// liquid_alternative_source 200, liquid_type 208, liquid_move_physics
+// 209, liquid_viscosity 210, liquid_renewable 211, liquid_range 212,
+// post_effect_color 216 (mesuré côté Rust #[repr(C)] — dig_pod_layout).
+static_assert(sizeof(NodeDefPod) == 224, "ABI: NodeDefPod");
 static_assert(offsetof(NodeDefPod, diggable) == 157,
 		"ABI: NodeDefPod::diggable offset");
 static_assert(offsetof(NodeDefPod, group_factory_fluid) == 134,
@@ -86,6 +91,27 @@ static_assert(offsetof(NodeDefPod, drop_chance_item_id) == 154,
 		"ABI: NodeDefPod::drop_chance_item_id offset (forest & tools)");
 static_assert(offsetof(NodeDefPod, drop_chance_percent) == 156,
 		"ABI: NodeDefPod::drop_chance_percent offset (forest & tools)");
+// Water wave: the liquid fields appended after `diggable`.
+static_assert(offsetof(NodeDefPod, tiles_special) == 160,
+		"ABI: NodeDefPod::tiles_special offset (water wave)");
+static_assert(offsetof(NodeDefPod, liquid_alternative_flowing) == 192,
+		"ABI: NodeDefPod::liquid_alternative_flowing offset");
+static_assert(offsetof(NodeDefPod, liquid_alternative_source) == 200,
+		"ABI: NodeDefPod::liquid_alternative_source offset");
+static_assert(offsetof(NodeDefPod, liquid_type) == 208,
+		"ABI: NodeDefPod::liquid_type offset");
+static_assert(offsetof(NodeDefPod, liquid_move_physics) == 209,
+		"ABI: NodeDefPod::liquid_move_physics offset");
+static_assert(offsetof(NodeDefPod, liquid_viscosity) == 210,
+		"ABI: NodeDefPod::liquid_viscosity offset");
+static_assert(offsetof(NodeDefPod, liquid_renewable) == 211,
+		"ABI: NodeDefPod::liquid_renewable offset");
+static_assert(offsetof(NodeDefPod, liquid_range) == 212,
+		"ABI: NodeDefPod::liquid_range offset");
+static_assert(offsetof(NodeDefPod, post_effect_color) == 216,
+		"ABI: NodeDefPod::post_effect_color offset");
+static_assert(offsetof(NodeDefPod, sunlight_propagates) == 220,
+		"ABI: NodeDefPod::sunlight_propagates offset (water lighting wave)");
 
 // ItemDefPod (forest & tools wave : tool_maxlevel/tool_uses/
 // tool_punch_interval/tool_dig_times après item_type) : 56 octets.
@@ -641,17 +667,22 @@ TEST_CASE("Factuanti: registration nodes/items depuis Rust", "[factuanti]")
 	const u32 items = factuanti::registerItemsFromRust(itemdef);
 	const u32 aliases = factuanti::registerContentAliases(itemdef);
 
-	CHECK(nodes == 39); // 8 machines/belts + 8 terrain + 5 fluides + 3 logistiques
-	// + 7 gisements + 4 machines phase 6 + 3 énergie (solaire/éolienne/batterie)
-	// + 1 purificateur (phase 6b). Terrain = 6 d'origine + cobble +
-	// lava_source (WP3 terrain mapgen).
-	// Items : 73 du registre (40 phase 6 + 32 bruts par grade + 1 gangue,
-	// phase 6b) − 2 adossés à des nodes (solar_panel, battery —
-	// auto-enregistrés ITEM_NODE par les nodes). cobble/lava_source sont
-	// des nodes (ITEM_NODE auto-enregistrés), pas des items du registre.
-	CHECK(items == 71);
-	// 6 mapgen d'origine + mapgen_lava_source + mapgen_cobble (WP3).
-	CHECK(aliases == 8);
+	// 44 nodes: 10 machines (incl. generator/boiler/purifier) + 1 belt +
+	// 4 power + 4 fluid + 3 logistics + 8 deposits + 12 terrain (incl. the
+	// 4 water nodes: 2 sources + 2 flowing forms, water wave) + 1 plant
+	// (sapling) + 1 chest. (The old count sat at 39: the forest & tools
+	// wave added the 3 tree nodes without updating it.)
+	CHECK(nodes == 44);
+	// Items: the current PLAIN registry (the forest & tools wave added
+	// wood/charcoal/pickaxes without updating this count — 71 -> 76). The
+	// water nodes change nothing here: nodes are auto-registered ITEM_NODE,
+	// not PLAIN-registry items.
+	CHECK(items == 76);
+	// Aliases: 6 original mapgen + lava_source + cobble (WP3) + the 7 tree
+	// aliases of the forest & tools wave (mapgen_tree/leaves/apple/
+	// jungletree/jungleleaves/pine_tree/pine_needles) — the old count (8)
+	// was never updated.
+	CHECK(aliases == 15);
 
 	// Les nodes Rust sont identifiables par nom
 	CHECK(nodedef->getId("factuanti:miner_mk1") != CONTENT_IGNORE);
@@ -740,6 +771,125 @@ TEST_CASE("Factuanti: les groupes factory sont présents sur les nodes",
 		REQUIRE(id != CONTENT_IGNORE);
 		CHECK(itemgroup_get(nodedef->get(id).groups, "factory_power") == 1);
 	}
+
+	delete itemdef;
+	delete nodedef;
+}
+
+TEST_CASE("Factuanti: water wave — water nodes are real liquids "
+		"(simulation + swim physics + underwater tint)", "[factuanti]")
+{
+	IWritableItemDefManager *itemdef = createItemDefManager();
+	NodeDefManager *nodedef = createNodeDefManager();
+	REQUIRE(itemdef);
+	REQUIRE(nodedef);
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+
+	// Finalize exactly as Server::init does after the registration:
+	// updateAliases then resolveCrossrefs (the liquid alternatives are
+	// NAMES in the pod and resolve to content ids here).
+	nodedef->updateAliases(itemdef);
+	nodedef->resolveCrossrefs();
+
+	const content_t src_id = nodedef->getId("factuanti:water_source");
+	const content_t flow_id = nodedef->getId("factuanti:water_flowing");
+	const content_t rsrc_id = nodedef->getId("factuanti:river_water_source");
+	const content_t rflow_id = nodedef->getId("factuanti:river_water_flowing");
+	REQUIRE(src_id != CONTENT_IGNORE);
+	REQUIRE(flow_id != CONTENT_IGNORE);
+	REQUIRE(rsrc_id != CONTENT_IGNORE);
+	REQUIRE(rflow_id != CONTENT_IGNORE);
+
+	// The lake source: a real LIQUID_SOURCE wired to the lake flowing form,
+	// swim physics, Luanti water values (viscosity 1, renewable, engine
+	// range) and the Luanti underwater tint.
+	const ContentFeatures &src = nodedef->get(src_id);
+	CHECK(src.drawtype == NDT_LIQUID);
+	CHECK(src.liquid_type == LIQUID_SOURCE);
+	CHECK(src.liquid_move_physics);
+	CHECK(src.liquid_alternative_flowing_id == flow_id);
+	CHECK(src.liquid_alternative_source_id == src_id);
+	CHECK(src.liquid_viscosity == 1);
+	CHECK(src.liquid_renewable);
+	CHECK(src.liquid_range == LIQUID_LEVEL_MAX + 1);
+	CHECK(src.post_effect_color.getAlpha() == 103);
+	CHECK(src.post_effect_color.getRed() == 30);
+	CHECK(src.post_effect_color.getGreen() == 60);
+	CHECK(src.post_effect_color.getBlue() == 90);
+	// Still not diggable: the flow simulation never reopens the dig path.
+	CHECK(!src.diggable);
+	// Water lighting wave: the liquid holds light (paramtype = "light", the
+	// minetest_game convention) and propagates it both ways — sunlight
+	// descends through the column (sunlight_propagates) so the underwater
+	// view is lit, and the column lights its neighbours (light_propagates).
+	CHECK(src.param_type == CPT_LIGHT);
+	CHECK(src.sunlight_propagates);
+	CHECK(src.light_propagates);
+	// The mining ray passes through water (pointable=POINTABLE_NOT) and
+	// blocks can be placed INTO it (buildable_to=true) — the liquid
+	// convention; without it the ray hits the water first and underwater
+	// digs are refused.
+	CHECK(src.pointable == PointabilityType::POINTABLE_NOT);
+	CHECK(src.buildable_to);
+
+	// The lake flowing form: the liquid-mesh drawtype + param2 level, the
+	// symmetric alternatives, the special tiles (top visible from below).
+	const ContentFeatures &flow = nodedef->get(flow_id);
+	CHECK(flow.drawtype == NDT_FLOWINGLIQUID);
+	CHECK(flow.liquid_type == LIQUID_FLOWING);
+	CHECK(flow.param_type_2 == CPT2_FLOWINGLIQUID);
+	CHECK(flow.liquid_move_physics);
+	CHECK(flow.liquid_alternative_flowing_id == flow_id);
+	CHECK(flow.liquid_alternative_source_id == src_id);
+	CHECK(flow.liquid_viscosity == 1);
+	CHECK(flow.liquid_renewable);
+	CHECK(flow.liquid_range == LIQUID_LEVEL_MAX + 1);
+	CHECK(!flow.diggable);
+	CHECK(flow.param_type == CPT_LIGHT);
+	CHECK(flow.sunlight_propagates);
+	CHECK(flow.light_propagates);
+	CHECK(flow.pointable == PointabilityType::POINTABLE_NOT);
+	CHECK(flow.buildable_to);
+	CHECK(std::string(flow.tiledef_special[0].name) == "factuanti_water.png");
+	CHECK(flow.tiledef_special[0].backface_culling == false);
+	CHECK(std::string(flow.tiledef_special[1].name) == "factuanti_water.png");
+	CHECK(flow.tiledef_special[1].backface_culling == true);
+
+	// The river species: its OWN flowing node (the renewal rule reads the
+	// flowing node's renewable flag — a shared flowing node would
+	// regenerate river sources and leak the lake species), NOT renewable
+	// and range 2 (Luanti river semantics: never floods the banks).
+	const ContentFeatures &rsrc = nodedef->get(rsrc_id);
+	CHECK(rsrc.liquid_type == LIQUID_SOURCE);
+	CHECK(rsrc.liquid_alternative_flowing_id == rflow_id);
+	CHECK(rsrc.liquid_alternative_source_id == rsrc_id);
+	CHECK(!rsrc.liquid_renewable);
+	CHECK(rsrc.liquid_range == 2);
+	CHECK(rsrc.post_effect_color.getGreen() == 76);
+	CHECK(rsrc.param_type == CPT_LIGHT);
+	CHECK(rsrc.sunlight_propagates);
+	const ContentFeatures &rflow = nodedef->get(rflow_id);
+	CHECK(rflow.drawtype == NDT_FLOWINGLIQUID);
+	CHECK(rflow.liquid_type == LIQUID_FLOWING);
+	CHECK(rflow.param_type_2 == CPT2_FLOWINGLIQUID);
+	CHECK(rflow.liquid_alternative_flowing_id == rflow_id);
+	CHECK(rflow.liquid_alternative_source_id == rsrc_id);
+	CHECK(!rflow.liquid_renewable);
+	CHECK(rflow.liquid_range == 2);
+	CHECK(rflow.param_type == CPT_LIGHT);
+	CHECK(rflow.sunlight_propagates);
+	CHECK(std::string(rflow.tiledef_special[0].name) == "factuanti_river_water.png");
+
+	// A non-liquid node stays LIQUID_NONE with no tint (the pod defaults)
+	// and does NOT hold light (only the liquids carry paramtype = "light").
+	const ContentFeatures &stone = nodedef->get(nodedef->getId("factuanti:stone"));
+	CHECK(stone.liquid_type == LIQUID_NONE);
+	CHECK(!stone.liquid_move_physics);
+	CHECK(stone.post_effect_color.getAlpha() == 0);
+	CHECK(stone.param_type != CPT_LIGHT);
+	// Non-liquids stay pointable and not buildable-to (the defaults).
+	CHECK(stone.pointable == PointabilityType::POINTABLE);
+	CHECK(!stone.buildable_to);
 
 	delete itemdef;
 	delete nodedef;

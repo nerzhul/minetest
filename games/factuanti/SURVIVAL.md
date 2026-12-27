@@ -50,12 +50,18 @@ biomes grow trees (the v6 treegen places them through the `mapgen_tree` / `mapge
 aliases — `src/factuanti/node_registration.cpp`). Trees are hand-choppable; everything
 else is hand-mined. Water (sources and rivers) is NOT diggable — as in base Luanti
 (`diggable = false` on the liquid pods): it is scenery, not a resource, and digging a
-liquid source used to hang the stock client.
+liquid source used to hang the stock client. Since the water wave the liquids are real:
+a source spreads into adjacent air and falls into caves (the engine liquid tick,
+`liquid_update`), the player swims in it (`liquid_move_physics`), and the underwater
+view reads as translucent blue (liquid mesh faces + the `post_effect_color` tint)
+instead of black — water also propagates sunlight, so a lit column stays lit
+underwater.
 
 Grounding: v6 mapgen + the Factuanti ore scatter (`src/mapgen/mapgen_v6.cpp:627` calls
 `placeAllOres`; deposits registered in `src/factuanti/ore_registration.cpp:20`) + the
 tree aliases (`src/factuanti/node_registration.cpp`, treegen contract in
-`src/mapgen/treegen.cpp:54`).
+`src/mapgen/treegen.cpp:54`) + the liquid registration (pods in
+`factory_rust/src/nodes.rs`, applied in `src/factuanti/node_registration.cpp`).
 
 ### M2 — Hand-gather: wood, stone; the pickaxe opens the ore
 

@@ -39,6 +39,18 @@ static NodeDrawType convertDrawType(NodeDrawTypePod pod)
 	}
 }
 
+// --- Conversion of the liquid type POD to the C++ engine enum ---------------
+
+static LiquidType convertLiquidType(LiquidTypePod pod)
+{
+	switch (pod) {
+	case LTP_POD_NONE:    return LIQUID_NONE;
+	case LTP_POD_FLOWING: return LIQUID_FLOWING;
+	case LTP_POD_SOURCE:  return LIQUID_SOURCE;
+	default:              return LIQUID_NONE;
+	}
+}
+
 // --- Conversion TileDefPod → TileDef ----------------------------------------
 
 static void convertTileDef(const TileDefPod &pod, TileDef &out)
@@ -90,6 +102,11 @@ extern "C" void nodeRegisterCallback(const NodeDefPod *pod)
 
 	for (int i = 0; i < 6; i++)
 		convertTileDef(pod->tiles[i], f.tiledef[i]);
+	// Water wave: the flowing-liquid special tiles ([top, side] — the
+	// liquid mesh consumes CF_SPECIAL_COUNT slots 0-1; the top face is
+	// forced below so the water surface is visible from below).
+	for (int i = 0; i < 2; i++)
+		convertTileDef(pod->tiles_special[i], f.tiledef_special[i]);
 
 	f.is_ground_content = pod->is_ground_content;
 	f.walkable = pod->walkable;
@@ -106,6 +123,55 @@ extern "C" void nodeRegisterCallback(const NodeDefPod *pod)
 	// switch (base-Luanti semantics — water is not diggable, hand nor tool;
 	// digging a liquid source used to hang the stock client).
 	f.diggable = pod->diggable;
+
+	// Water wave: the engine liquid simulation. liquid_type keys the
+	// spread/decay tick (servermap.cpp transformLiquidsLocal +
+	// reflowscan.cpp, every `liquid_update` second); the alternatives are
+	// resolved to content ids by NodeDefManager::resolveCrossrefs(), which
+	// Server::init runs right after the registration.
+	f.liquid_type = convertLiquidType(pod->liquid_type);
+	f.liquid_move_physics = pod->liquid_move_physics;
+	if (pod->liquid_alternative_flowing && pod->liquid_alternative_flowing[0])
+		f.liquid_alternative_flowing = pod->liquid_alternative_flowing;
+	if (pod->liquid_alternative_source && pod->liquid_alternative_source[0])
+		f.liquid_alternative_source = pod->liquid_alternative_source;
+	f.liquid_viscosity = pod->liquid_viscosity;
+	f.liquid_renewable = pod->liquid_renewable;
+	// 0 = "engine default": LIQUID_LEVEL_MAX+1 (the ContentFeatures ctor).
+	f.liquid_range = pod->liquid_range ? pod->liquid_range : LIQUID_LEVEL_MAX + 1;
+	// The underwater tint (ClientMap::renderPostFx): 0 keeps the node
+	// untinted (every non-liquid node).
+	if (pod->post_effect_color != 0)
+		f.post_effect_color = video::SColor(pod->post_effect_color);
+	f.sunlight_propagates = pod->sunlight_propagates;
+
+	// Liquids carry light (paramtype = "light", the minetest_game
+	// convention): the liquid mesh borrows the light of the node above when
+	// the liquid holds none (content_mapblock.cpp getLiquidNeighborhood),
+	// which lights the surface but leaves the submerged column black —
+	// holding light + propagating sunlight (pod) lets the sun reach the
+	// underwater view instead.
+	//
+	// pointable = false lets the mining ray pass through water (without it
+	// the ray hits the water node first and the dig is refused — "cannot
+	// dig underwater"); buildable_to = true lets blocks be placed INTO the
+	// water (underwater tunnels, building on the surface). Both are the
+	// universal liquid convention (minetest_game registers every liquid
+	// with pointable=false + buildable_to=true + diggable=false).
+	if (f.liquid_type != LIQUID_NONE) {
+		f.param_type = CPT_LIGHT;
+		f.pointable = PointabilityType::POINTABLE_NOT;
+		f.buildable_to = true;
+	}
+
+	// Flowing liquids carry their level in param2 (the engine convention:
+	// paramtype2 = "flowingliquid"), and their top special tile is drawn
+	// without backface culling so the water surface is visible from below
+	// (the underwater view — base-game flowingliquid convention).
+	if (f.liquid_type == LIQUID_FLOWING) {
+		f.param_type_2 = CPT2_FLOWINGLIQUID;
+		f.tiledef_special[0].backface_culling = false;
+	}
 
 	// Groupes
 	if (pod->group_cracky != 0)
