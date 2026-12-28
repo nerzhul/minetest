@@ -783,6 +783,28 @@ void Server::handleCommand_InventoryAction(NetworkPacket* pkt)
 
 	// Do the action
 	a->apply(m_inventory_mgr.get(), playersao, this);
+
+	// Guidance plan Q1: the inventory-move chokepoints feed the quest
+	// counters — a crafted result leaving the craft grid, and held-count
+	// snapshots of whatever lands in the main/hand lists.
+	if (a->getType() == IAction::Move && m_factory_bridge) {
+		IMoveAction *ma = (IMoveAction *) a.get();
+		Inventory *dst = m_inventory_mgr->getInventory(ma->to_inv);
+		if (dst && (ma->to_list == "main" || ma->to_list == "hand")) {
+			InventoryList *list = dst->getList(ma->to_list);
+			if (list) {
+				const ItemStack &stack = list->getItem(ma->to_i);
+				if (!stack.empty()) {
+					if (ma->from_list == "craftresult")
+						m_factory_bridge->notifyCraft(
+								player->getName(), stack.name, 1);
+					m_factory_bridge->notifyInventorySnapshot(
+							player->getName(), stack.name,
+							stack.count);
+				}
+			}
+		}
+	}
 }
 
 void Server::handleCommand_ChatMessage(NetworkPacket* pkt)
@@ -880,6 +902,16 @@ void Server::handleCommand_PlayerItem(NetworkPacket* pkt)
 
 	// Guidance plan G1: refresh the held-item HUD after a hand swap.
 	updateHeldHud(player);
+	// Guidance plan Q1: the hand swap feeds the quest counters too.
+	if (m_factory_bridge && playersao) {
+		ItemStack wielded, hand;
+		playersao->getWieldedItem(&wielded, &hand);
+		if (!wielded.empty()) {
+			const u16 id = m_factory_bridge->itemNameToId(wielded.name);
+			if (id != 0)
+				m_factory_bridge->notifyHandSwap(player->getName(), id);
+		}
+	}
 }
 
 bool Server::checkInteractDistance(RemotePlayer *player, const f32 d, const std::string &what)
@@ -1312,7 +1344,6 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 		// Tracks whether the Lua on_place callback handled this placement.
 		// Factuanti nodes are C++-registered with no Lua callback, so the
 		// native fallback below places them when this stays false.
-		bool lua_handled = false;
 
 		// Factuanti (F01, WP3 spike): native item registration does not sync
 		// core.registered_items, so the Lua callback lookup would fall
@@ -1346,15 +1377,9 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 				return;
 
 			pointed_object->rightClick(playersao);
-		} else if (!factuanti_native_item &&
-				m_script->item_OnPlace(selected_item, playersao, pointed)) {
-			// Placement was handled in lua
-			lua_handled = true;
-
-			// Apply returned ItemStack
-			if (selected_item.has_value() && playersao->setWieldedItem(*selected_item))
-				SendInventory(player, true);
 		}
+		// No Lua item_OnPlace: this game is native-only (invariant); the
+		// Factuanti native placement below handles factuanti items.
 
 		if (pointed.type != POINTEDTHING_NODE)
 			return;
@@ -1372,7 +1397,7 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 		// them. Place the node natively (engine-equivalent rules), consume
 		// exactly one item, and let addNodeWithEvent fire the simulation
 		// hooks. The wielded item is left untouched on any rejection.
-		if (!lua_handled && selected_item.has_value() &&
+		if (selected_item.has_value() &&
 				m_factory_bridge && m_env) {
 			// F10 rule U3: locked content is refused server-side BEFORE any
 			// mutation — the Rust progression ceiling decides (registry
@@ -1437,6 +1462,17 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 			std::string formspec = factuanti::getFormspecForNode(
 					m_factory_bridge.get(), m_env, p,
 					player->getName());
+			if (formspec.empty() &&
+					factuanti::getNodeFactuantiInfo(
+							m_nodedef->get(
+									m_env->getMap().getNode(p))
+									.name) != nullptr) {
+				// A Factuanti node that yields no formspec is a bug worth
+				// seeing in the log, not silence.
+				actionstream << "Factuanti: USE on factuanti node at "
+						<< p.X << "," << p.Y << "," << p.Z
+						<< " produced no formspec" << std::endl;
+			}
 			if (!formspec.empty()) {
 				// F02 step 1: every emitted Factuanti form carries the
 				// fixed v1 tag (layouts stay byte-identical apart from it).
@@ -1456,12 +1492,8 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 		actionstream << player->getName() << " uses " << selected_item->name
 				<< ", pointing at " << pointed.dump() << std::endl;
 
-		if (m_script->item_OnUse(selected_item, playersao, pointed)) {
-			// Apply returned ItemStack
-			if (selected_item.has_value() && playersao->setWieldedItem(*selected_item))
-				SendInventory(player, true);
-		}
-
+		// No Lua item_OnUse: native-only game (invariant); factuanti USE
+		// is handled by the formspec branch above.
 		return;
 	}
 
@@ -1614,20 +1646,23 @@ void Server::handleCommand_InventoryFields(NetworkPacket* pkt)
 		return;
 	}
 
-	if (client_formspec_name.empty()) { // pass through inventory submits
-		m_script->on_playerReceiveFields(playersao, client_formspec_name, fields);
+	if (client_formspec_name.empty()) {
+		// The inventory form carries our Guide button; its submits arrive
+		// with an empty form name. Route them, keep everything else a
+		// script passthrough.
+		if (fields.count("guide")) {
+			sendGuideFormspec(player);
+			return;
+		}
 		return;
 	}
 
 	// Guidance plan G1: the join/refresh guide form carries only its two
 	// buttons — no game mutation, no session binding needed.
 	if (client_formspec_name == "factuanti:guide") {
-		if (m_factory_bridge) {
-			if (fields.count("hide"))
-				removeGuidanceHud(peer_id, player->getName());
-			else
-				sendGuideFormspec(player);
-		}
+		// The guidance workflow lives with the other guidance helpers, not
+		// inline in the packet dispatcher.
+		handleGuideFormSubmit(peer_id, client_formspec_name, fields);
 		return;
 	}
 
@@ -1755,7 +1790,6 @@ void Server::handleCommand_InventoryFields(NetworkPacket* pkt)
 				}
 			}
 #endif
-			m_script->on_playerReceiveFields(playersao, client_formspec_name, fields);
 			return;
 		}
 		actionstream << player->getName()

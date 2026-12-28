@@ -1416,7 +1416,7 @@ void ServerEnvironment::getSelectedActiveObjects(
 		ObjectProperties *props = obj->accessObjectProperties();
 		bool collision;
 		UnitSAO* usao = dynamic_cast<UnitSAO*>(obj);
-		if (props->rotate_selectionbox && usao != nullptr) {
+		if (props && props->rotate_selectionbox && usao != nullptr) {
 			collision = boxLineCollision(selection_box, usao->getTotalRotation(),
 				rel_pos, line_vector, &current_intersection, &current_normal, &current_raw_normal);
 		} else {

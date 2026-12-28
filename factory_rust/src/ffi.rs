@@ -9800,7 +9800,13 @@ pub unsafe extern "C" fn factory_guidance_objective_list(
     let mut texts: Vec<*const std::os::raw::c_char> = Vec::with_capacity(objectives.len());
     let mut done: Vec<u8> = Vec::with_capacity(objectives.len());
     for obj in objectives {
-        texts.push(obj.text.as_ptr() as *const std::os::raw::c_char);
+        // NUL-terminated: `str::as_ptr` does NOT guarantee a terminator and
+        // the C++ side would read past the end into adjacent memory.
+        // Craft-backed objectives carry their recipe summary (the same
+        // display text the guide form renders).
+        let text = crate::sim::guidance::objective_display_text(&sim, obj);
+        let cs = std::ffi::CString::new(text).unwrap_or_default();
+        texts.push(Box::leak(cs.into_boxed_c_str()).as_ptr());
         let is_done = match obj.done {
             crate::sim::guidance::ObjectiveDone::Quest(id) => completed.contains(&id),
             crate::sim::guidance::ObjectiveDone::Milestone(id) => sim.is_milestone_completed(id),
@@ -9943,12 +9949,11 @@ pub unsafe extern "C" fn factory_quest_completed_list(
     let defs = sim.quest_defs();
     let mut titles: Vec<*const std::os::raw::c_char> = Vec::with_capacity(completed.len());
     for id in &completed {
-        let title = defs
-            .iter()
-            .find(|d| d.id == *id)
-            .map(|d| d.title.as_ptr() as *const std::os::raw::c_char)
-            .unwrap_or(std::ptr::null());
-        titles.push(title);
+        let title = defs.iter().find(|d| d.id == *id).map(|d| {
+            let cs = std::ffi::CString::new(d.title).unwrap_or_default();
+            Box::leak(cs.into_boxed_c_str()).as_ptr()
+        });
+        titles.push(title.unwrap_or(std::ptr::null()));
     }
     let ids: Vec<u16> = completed;
     let pod = Box::new(QuestListPod {
@@ -9957,6 +9962,101 @@ pub unsafe extern "C" fn factory_quest_completed_list(
         titles: Box::leak(titles.into_boxed_slice()).as_ptr(),
     });
     Box::into_raw(pod)
+}
+
+/// Whether a machine record exists at `pos` (self-heal probe).
+#[no_mangle]
+pub unsafe extern "C" fn factory_machine_exists(
+    handle: *mut FactoryHandle,
+    x: i16,
+    y: i16,
+    z: i16,
+) -> u8 {
+    let Some(sim) = sim_lock(handle) else {
+        return 0;
+    };
+    u8::from(sim.machines.contains_key(&BlockPos { x, y, z }))
+}
+
+// === Guidance guide form: build + submit decision live in Rust ============
+//
+// The guide form is gameplay UI content (phases, objectives, feats): Rust
+// builds the string and decides what a submit means; C++ only carries out
+// the engine primitive (send / close the window).
+
+// Thread-local buffer for the guide formspec string (copied by the caller
+// before the next call, like FORMSPEC_BUFFER).
+thread_local! {
+    static GUIDE_FORMSPEC_BUFFER: std::cell::RefCell<std::ffi::CString> =
+        std::cell::RefCell::new(std::ffi::CString::new("").unwrap());
+}
+
+/// Builds the join/refresh guide formspec of a player (null on failure).
+#[no_mangle]
+pub unsafe extern "C" fn factory_build_guide_formspec(
+    handle: *mut FactoryHandle,
+    player: *const c_char,
+) -> *const c_char {
+    let player = ffi_cstr_to_string(player);
+    let Some(sim) = sim_lock(handle) else {
+        return std::ptr::null();
+    };
+    let built = catch_unwind(AssertUnwindSafe(|| {
+        crate::ui::formspec::build_guide_formspec(&sim, &player)
+    }))
+    .unwrap_or(None);
+    let Some(fs) = built else {
+        return std::ptr::null();
+    };
+    GUIDE_FORMSPEC_BUFFER.with(|buf| {
+        let mut b = buf.borrow_mut();
+        *b = std::ffi::CString::new(fs).unwrap_or_default();
+        b.as_ptr()
+    })
+}
+
+/// What a guide-form submit means, decided in Rust: 0 = ignore (quit /
+/// unknown), 1 = close the window (the "Got it!" button).
+#[no_mangle]
+pub unsafe extern "C" fn factory_guide_form_submit(
+    handle: *mut FactoryHandle,
+    player: *const c_char,
+    fields: *const c_char,
+) -> u8 {
+    let _ = (handle, player);
+    if fields.is_null() {
+        return 0;
+    }
+    let fields = ffi_cstr_to_string(fields);
+    let mut quit = false;
+    let mut gotit = false;
+    for line in fields.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key == "quit" && value == "true" {
+            quit = true;
+        }
+        if key == "gotit" {
+            gotit = true;
+        }
+    }
+    if quit {
+        return 0; // the client already closed it: never resend
+    }
+    if gotit {
+        return 1;
+    }
+    0
+}
+
+/// The human-readable phase name (guide form + phase HUD share it).
+#[no_mangle]
+pub unsafe extern "C" fn factory_phase_name(phase: u8) -> *const c_char {
+    crate::sim::guidance::phase_name_cstr(phase).as_ptr() as *const c_char
 }
 
 // === Machine ownership + production credit (guidance plan §6-ter) =========
@@ -10129,7 +10229,10 @@ pub unsafe extern "C" fn factory_quest_drain_completions(
         titles.push(
             defs.iter()
                 .find(|d| d.id == *id)
-                .map(|d| d.title.as_ptr() as *const std::os::raw::c_char)
+                .map(|d| {
+                    let cs = std::ffi::CString::new(d.title).unwrap_or_default();
+                    Box::leak(cs.into_boxed_c_str()).as_ptr()
+                })
                 .unwrap_or(std::ptr::null()),
         );
     }
@@ -10238,5 +10341,35 @@ mod veto_tests {
             factory_command_required_priv(std::ptr::null(), buf.as_mut_ptr() as *mut _, 64)
         };
         assert_eq!(len3, 0);
+    }
+}
+
+#[cfg(test)]
+mod ffi_guidance_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn objective_list_strings_are_clean() {
+        unsafe {
+            let handle = factory_init();
+            assert!(!handle.is_null());
+            let player = CString::new("alice").unwrap();
+            factory_guidance_join(handle, player.as_ptr());
+            let pod = factory_guidance_objective_list(handle, player.as_ptr());
+            assert!(!pod.is_null());
+            let count = (*pod).count as usize;
+            assert_eq!(count, 4);
+            let texts = std::slice::from_raw_parts((*pod).texts, count);
+            for i in 0..count {
+                let s = std::ffi::CStr::from_ptr(texts[i]).to_str().unwrap();
+                assert!(!s.is_empty(), "objective {i} empty");
+                assert!(
+                    s.chars().all(|c| !c.is_control()),
+                    "objective {i} has control chars: {s:?}"
+                );
+            }
+            factory_destroy(handle);
+        }
     }
 }

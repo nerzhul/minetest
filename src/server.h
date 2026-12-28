@@ -558,6 +558,10 @@ private:
 	std::map<std::string, u32> m_guidance_held_hud;
 	/// Phase HUD id per player name (TEXT, top-right).
 	std::map<std::string, u32> m_guidance_phase_hud;
+	/// Per-objective HUD text ids (right-side tracker, one line each).
+	std::map<std::string, std::vector<u32>> m_guidance_obj_hud;
+	/// Hotbar HUD element id per player (proto >= 46: the server adds it).
+	std::map<std::string, u32> m_hotbar_hud;
 	struct GuidanceCache {
 		uint8_t phase = 0;
 		uint32_t obj_done = 0;
@@ -569,9 +573,17 @@ private:
 	std::vector<std::string> m_pending_guidance_joins;
 	void addGuidanceHuds(RemotePlayer *player);
 	void sendGuideFormspec(RemotePlayer *player);
+	/// Consume a submission of the guidance guide form (single "Got it!"
+	/// button closes the window; Esc / client close is honoured without a
+	/// resend). Extracted from the packet handler so the guidance workflow
+	/// lives with the other guidance helpers, not inline in a dispatcher.
+	void handleGuideFormSubmit(session_t peer_id,
+			const std::string &formname, const StringMap &fields);
 	void removeGuidanceHud(session_t peer_id, const std::string &name);
 	void updateHeldHud(RemotePlayer *player);
 	void pollGuidanceHuds();
+	/// Rebuild the right-side objective tracker HUDs for one player.
+	void refreshObjectiveHuds(RemotePlayer *player);
 
 	void SendHUDRemove(session_t peer_id, u32 id);
 	void SendHUDChange(session_t peer_id, u32 id, HudElementStat stat, void *value);

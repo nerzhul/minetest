@@ -391,6 +391,32 @@ void FactoryBridge::drainPendingMachineOwners()
 	}
 }
 
+void FactoryBridge::notifyCraft(const std::string &player,
+		const std::string &item, uint32_t count)
+{
+	if (!m_handle || player.empty())
+		return;
+	factory_quest_event(m_handle, player.c_str(), 2, itemNameToId(item),
+			"", count);
+}
+
+void FactoryBridge::notifyHandSwap(const std::string &player,
+		uint16_t item_id)
+{
+	if (!m_handle || player.empty())
+		return;
+	factory_quest_event(m_handle, player.c_str(), 4, item_id, "", 0);
+}
+
+void FactoryBridge::notifyInventorySnapshot(const std::string &player,
+		const std::string &item, uint32_t count)
+{
+	if (!m_handle || player.empty())
+		return;
+	factory_quest_event(m_handle, player.c_str(), 3, itemNameToId(item),
+			"", count);
+}
+
 void FactoryBridge::notifyDig(const std::string &player,
 		const std::string &node_name)
 {
@@ -448,59 +474,47 @@ FactoryBridge::GuidanceView FactoryBridge::getGuidance(
 	return view;
 }
 
+std::string FactoryBridge::phaseName(uint8_t phase) const
+{
+	const char *name = factory_phase_name(phase);
+	return name ? std::string(name) : std::string();
+}
+
+std::vector<std::pair<std::string, bool>> FactoryBridge::guidanceObjectives(
+		const std::string &player) const
+{
+	std::vector<std::pair<std::string, bool>> out;
+	if (!m_handle || player.empty())
+		return out;
+	const ObjectiveListPod *pod =
+			factory_guidance_objective_list(m_handle, player.c_str());
+	if (!pod)
+		return out;
+	for (uint32_t i = 0; i < pod->count; i++) {
+		const char *text = pod->texts[i] ? pod->texts[i] : "";
+		out.emplace_back(text, pod->done[i] != 0);
+	}
+	return out;
+}
+
+uint8_t FactoryBridge::guideFormSubmit(const std::string &player,
+		const std::string &fields) const
+{
+	if (!m_handle)
+		return 0;
+	return factory_guide_form_submit(m_handle, player.c_str(),
+			fields.c_str());
+}
+
 std::string FactoryBridge::buildGuideFormspec(
 		const std::string &player) const
 {
 	if (!m_handle || player.empty())
 		return "";
-	const GuidanceStatePod st =
-			factory_guidance_state(m_handle, player.c_str());
-	const ObjectiveListPod *objs =
-			factory_guidance_objective_list(m_handle, player.c_str());
-	const QuestListPod *done =
-			factory_quest_completed_list(m_handle, player.c_str());
-	static const char *const PHASE_NAMES[6] = {
-			"Phase 0 — Survival",
-			"Phase 1 — Coal & Tier-1",
-			"Phase 2 — Steam",
-			"Phase 3 — Solar & electronics",
-			"Phase 4 — Advanced & nuclear",
-			"Phase 5 — Rocket (later waves)",
-	};
-	std::string fs = "size[9,10]";
-	fs += "label[0,0;Factuanti — progression guide]";
-	fs += "label[0,0.5;"
-			+ std::string(PHASE_NAMES[st.phase < 6 ? st.phase : 5])
-			+ "]";
-	fs += "label[0,1.0;Phase objectives:]";
-	float y = 1.5f;
-	if (objs) {
-		for (uint32_t i = 0; i < objs->count && y < 5.0f; i++) {
-			fs += "label[0,"
-					+ std::to_string(y) + "; "
-					+ (objs->done[i] ? "[x] " : "[ ] ")
-					+ (objs->texts[i] ? objs->texts[i] : "")
-					+ "]";
-			y += 0.5f;
-		}
-	}
-	fs += "label[0,5.5;Feats:]";
-	y = 6.0f;
-	uint32_t shown = 0;
-	if (done) {
-		for (uint32_t i = 0; i < done->count && y < 8.5f; i++) {
-			fs += "label[0," + std::to_string(y) + "; - "
-					+ (done->titles[i] ? done->titles[i] : "")
-					+ "]";
-			y += 0.5f;
-			shown++;
-		}
-	}
-	if (shown == 0)
-		fs += "label[0,6.0; (none yet)]";
-	fs += "button[0,9.0;4,0.8;Guide;guide]";
-	fs += "button[4.5,9.0;4,0.8;Hide;hide]";
-	return fs;
+	// The guide form is gameplay UI content: Rust builds the string.
+	const char *fs = factory_build_guide_formspec(m_handle,
+			player.c_str());
+	return fs ? std::string(fs) : std::string();
 }
 
 void FactoryBridge::onMachinePlaced(v3s16 pos, uint8_t machine_type)
@@ -997,6 +1011,13 @@ std::string FactoryBridge::getNodeFormspecFor(v3s16 pos,
 {
 	if (!m_handle)
 		return "";
+	// Self-heal: a machine node whose sim record is missing (missed map-edit
+	// hook, hot-placed node) is registered on the fly so right-click always
+	// opens its form instead of "nothing happens".
+	const uint8_t mtype = machineTypeFromNodeName(node_name);
+	if (mtype != 255 &&
+			!factory_machine_exists(m_handle, pos.X, pos.Y, pos.Z))
+		factory_add_machine(m_handle, pos.X, pos.Y, pos.Z, mtype);
 	const char *fs = factory_get_node_formspec_for(m_handle, pos.X, pos.Y,
 			pos.Z, node_name.c_str(), player.c_str());
 	return fs ? std::string(fs) : std::string();

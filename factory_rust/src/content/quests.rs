@@ -204,6 +204,20 @@ pub fn load_quests() -> Result<Vec<QuestDef>, QuestLoadError> {
             kind: QuestKind::ItemCount(item_id("factuanti:stone")?),
             target: 27,
         },
+        QuestDef {
+            id: 14,
+            title: "First furnace",
+            description: "Craft a furnace at the craft grid (8 stone).",
+            kind: QuestKind::ItemCrafted(item_id("factuanti:furnace_mk1")?),
+            target: 1,
+        },
+        QuestDef {
+            id: 15,
+            title: "First generator",
+            description: "Craft a generator at the craft grid (9 stone).",
+            kind: QuestKind::ItemCrafted(item_id("factuanti:generator_coal")?),
+            target: 1,
+        },
     ];
     for def in &defs {
         validate(def)?;

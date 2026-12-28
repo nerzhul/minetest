@@ -988,6 +988,7 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 			RemotePlayer *p = m_env->getPlayer(*it);
 			if (p) {
 				addGuidanceHuds(p);
+				refreshObjectiveHuds(p);
 				sendGuideFormspec(p);
 				it = m_pending_guidance_joins.erase(it);
 			} else {
@@ -3849,6 +3850,20 @@ std::wstring Server::handleChat(const std::string &name,
 			return utf8_to_wide(result.chat);
 		return L""; // the read-only formspec is the whole response
 	}
+
+	// Factuanti: "/guide" — reopen the progression guide form at any time
+	// (the join-time form is closable; this is the in-game way back). Every
+	// player, no privilege gate, no mutation: the guide form is the response.
+	if (message.compare(0, 6, "/guide") == 0 &&
+			(message.size() == 6 || message[6] == ' ' ||
+					message[6] == '\t')) {
+		if (!player)
+			return L""; // admin chat without player context
+		if (!m_factory_bridge || !m_factory_bridge->isInitialized())
+			return L"-!- /guide: the factory core is unavailable.";
+		sendGuideFormspec(player);
+		return L"";
+	}
 #endif
 
 	// Line to send
@@ -4120,13 +4135,44 @@ void Server::addGuidanceHuds(RemotePlayer *player)
 	{
 		auto phase = std::make_unique<HudElement>();
 		phase->type = HUD_ELEM_TEXT;
-		phase->pos = v2f(0.99f, 0.03f);
-		phase->align = v2f(1.0f, 0.0f);
+		phase->pos = v2f(0.98f, 0.03f);
+		// align.X = -1 right-anchors the text at pos (align 1 would start
+		// it AT pos and clip it off-screen — the "Pha" bug).
+		phase->align = v2f(-1.0f, 0.0f);
 		phase->scale = v2f(0.8f, 0.8f);
-		phase->text = "Factuanti";
+		// HUD text color packs into `number` (RGB, alpha byte 0 = opaque);
+		// the default 0 would render BLACK.
+		phase->number = 0x00F2EDE4; // pastel cream
+		phase->text = m_factory_bridge
+				? m_factory_bridge->phaseName(0) + " · 0/0 objectives"
+				: "Factuanti";
 		m_guidance_phase_hud[name] = hudAdd(player, std::move(phase));
 	}
 	updateHeldHud(player);
+}
+
+void Server::handleGuideFormSubmit(session_t peer_id,
+		const std::string &formname, const StringMap &fields)
+{
+	// A `quit` field is the client closing the form (Esc / close button):
+	// honour it and do NOT resend — a resend would trap the player.
+	if (!m_factory_bridge)
+		return;
+	// Serialize the fields and let RUST decide what the submit means
+	// (quit / "Got it!" / ignore); C++ only carries out the engine
+	// primitive (close the window with an empty formspec).
+	std::string serialized;
+	serialized.reserve(128);
+	for (const auto &pair : fields) {
+		serialized += pair.first;
+		serialized += '=';
+		serialized += pair.second;
+		serialized += '\n';
+	}
+	const uint8_t action = m_factory_bridge->guideFormSubmit(
+			"", serialized);
+	if (action == 1)
+		SendShowFormspecMessage(peer_id, "", formname);
 }
 
 void Server::sendGuideFormspec(RemotePlayer *player)
@@ -4141,6 +4187,42 @@ void Server::sendGuideFormspec(RemotePlayer *player)
 	SendShowFormspecMessage(player->getPeerId(), fs, "factuanti:guide");
 }
 
+void Server::refreshObjectiveHuds(RemotePlayer *player)
+{
+	if (!m_factory_bridge || !player)
+		return;
+	const std::string &name = player->getName();
+	const auto objectives = m_factory_bridge->guidanceObjectives(name);
+	auto &ids = m_guidance_obj_hud[name];
+	// Shrink first: remove HUD lines beyond the current objective count.
+	while (ids.size() > objectives.size()) {
+		SendHUDRemove(player->getPeerId(), ids.back());
+		ids.pop_back();
+	}
+	for (size_t i = 0; i < objectives.size(); i++) {
+		std::string text = std::string(objectives[i].second ? "✓ " : "· ") +
+				objectives[i].first;
+		// Pastel yellow while pending, pastel green once done.
+		u32 color = objectives[i].second ? 0x00A8DFA8 : 0x00F4E39A;
+		if (i < ids.size()) {
+			SendHUDChange(player->getPeerId(), ids[i], HUD_STAT_TEXT,
+					&text);
+			SendHUDChange(player->getPeerId(), ids[i], HUD_STAT_NUMBER,
+					&color);
+		} else {
+			auto line = std::make_unique<HudElement>();
+			line->type = HUD_ELEM_TEXT;
+			line->pos = v2f(0.98f, 0.03f + 0.045f * (i + 1));
+			// align.X = -1 right-anchors the text at pos.
+			line->align = v2f(-1.0f, 0.0f);
+			line->scale = v2f(0.65f, 0.65f);
+			line->number = color;
+			line->text = text;
+			ids.push_back(hudAdd(player, std::move(line)));
+		}
+	}
+}
+
 void Server::removeGuidanceHud(session_t peer_id, const std::string &name)
 {
 	auto held = m_guidance_held_hud.find(name);
@@ -4152,6 +4234,12 @@ void Server::removeGuidanceHud(session_t peer_id, const std::string &name)
 	if (phase != m_guidance_phase_hud.end()) {
 		SendHUDRemove(peer_id, phase->second);
 		m_guidance_phase_hud.erase(phase);
+	}
+	auto objs = m_guidance_obj_hud.find(name);
+	if (objs != m_guidance_obj_hud.end()) {
+		for (u32 id : objs->second)
+			SendHUDRemove(peer_id, id);
+		m_guidance_obj_hud.erase(objs);
 	}
 	m_guidance_cache.erase(name);
 }
@@ -4201,12 +4289,13 @@ void Server::pollGuidanceHuds()
 		cache.obj_total = view.obj_total;
 		auto it = m_guidance_phase_hud.find(name);
 		if (it != m_guidance_phase_hud.end()) {
-			std::string text = "Phase " + std::to_string(view.phase) +
-					" - " + std::to_string(view.obj_done) + "/" +
-					std::to_string(view.obj_total);
+			std::string text = m_factory_bridge->phaseName(view.phase) +
+					" · " + std::to_string(view.obj_done) + "/" +
+					std::to_string(view.obj_total) + " objectives";
 			SendHUDChange(player->getPeerId(), it->second,
 					HUD_STAT_TEXT, &text);
 		}
+		refreshObjectiveHuds(player);
 		// NOTE: no guide-form resend here — a resend would REPLACE a machine
 		// formspec the player (or a test driver) has open mid-scenario. The
 		// guide form is join-time + the Guide button only; the phase HUD

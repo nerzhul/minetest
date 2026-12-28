@@ -118,6 +118,82 @@ pub fn build_node_formspec_for(
     Some(build_container_formspec(info, pos))
 }
 
+/// The join/refresh guidance guide form (guidance plan G1): title, phase,
+/// objectives with ✓/· progress, the completed-feats recap and a single
+/// "Got it!" button (formspec button syntax is NAME;LABEL).
+pub fn build_guide_formspec(sim: &FactorySim, player: &str) -> Option<String> {
+    let view = sim.guidance_view(player);
+    let completed = sim.quest_book_completed(player);
+    let mut fs = String::new();
+    fs.push_str("size[9,10]");
+    // Textured panel coherent with the game universe (game media is sent to
+    // the client automatically; `background` stretches the texture behind
+    // the labels and the button).
+    fs.push_str("background[0,0;9,10;factuanti_ui_guide_panel.png]");
+    // Pastel-family styling: cream labels on the dusty panel, soft slate
+    // button (formspec v1 has no per-element color, only style selectors).
+    fs.push_str("style[label;textcolor=#F2EDE4;]");
+    fs.push_str("style[button;textcolor=#FFFFFF;bgcolor=#4A5568;]");
+    fs.push_str("label[0,0.45;Factuanti — progression guide]");
+    fs.push_str(&format!(
+        "label[0,1.5;{}]",
+        crate::sim::guidance::phase_name(view.phase)
+    ));
+    // Soft parchment strip BEHIND the objective rows (image elements draw
+    // before the labels that follow them — z-order is element order).
+    let obj_count = crate::sim::guidance::PHASE_OBJECTIVES[view.phase as usize].len();
+    fs.push_str(&format!(
+        "image[0.2,2.45;8.6,{};factuanti_ui_objectives_bg.png]",
+        0.5 * obj_count as f32 + 0.30
+    ));
+    fs.push_str("label[0.4,2.1;Phase objectives:]");
+    let mut y = 2.6f32;
+    for obj in crate::sim::guidance::PHASE_OBJECTIVES[view.phase as usize] {
+        let done = match obj.done {
+            crate::sim::guidance::ObjectiveDone::Quest(id) => completed.contains(&id),
+            crate::sim::guidance::ObjectiveDone::Milestone(id) => sim.is_milestone_completed(id),
+        };
+        // NOTE: no ']' inside label text — the client parses the text up to
+        // the FIRST ']', so a bracketed prefix would truncate it.
+        fs.push_str(&format!(
+            "label[0,{};{} {}]",
+            y,
+            if done { "✓" } else { "·" },
+            crate::sim::guidance::objective_display_text(sim, obj)
+        ));
+        y += 0.5;
+    }
+    fs.push_str("label[0.4,5.6;Feats:]");
+    y = 6.1;
+    if completed.is_empty() {
+        fs.push_str(&format!(
+            "image[0.2,5.95;8.6,0.6;factuanti_ui_objectives_bg.png]"
+        ));
+        fs.push_str("label[0.4,6.0;(none yet)]");
+    } else {
+        let feat_rows = completed.len().min(4);
+        fs.push_str(&format!(
+            "image[0.2,5.95;8.6,{};factuanti_ui_objectives_bg.png]",
+            0.5 * feat_rows as f32 + 0.30
+        ));
+        for id in &completed {
+            if y >= 8.5 {
+                break;
+            }
+            let title = sim
+                .quest_defs()
+                .iter()
+                .find(|d| d.id == *id)
+                .map(|d| d.title)
+                .unwrap_or("?");
+            fs.push_str(&format!("label[0,{};- {}]", y, title));
+            y += 0.5;
+        }
+    }
+    fs.push_str("button[3,8.9;3,0.8;gotit;Got it!]");
+    Some(fs)
+}
+
 /// Read-only progression view (F10 step 7): the milestone tech tree and the
 /// current ceiling. Reached by the `/factuanti_tech` command through the F02
 /// generic command transport (`command.rs` → `factory_dispatch_command`); it

@@ -27,15 +27,19 @@ pub struct PhaseObjective {
 
 /// Phase objectives, indexed by phase (0 = survival … 5 = later waves).
 pub const PHASE_OBJECTIVES: [&[PhaseObjective]; 6] = [
-    // P0 — Survival: wood, stone, the pickaxe gate.
+    // P0 — Survival: wood, stone, the pickaxe gate, the first craft.
     &[
         PhaseObjective {
-            text: "Chop wood (trunk by hand)",
+            text: "Chop wood — punch a tree trunk by hand",
             done: ObjectiveDone::Quest(0),
         },
         PhaseObjective {
-            text: "Mine stone (pickaxe gate)",
+            text: "Mine stone — equip the pickaxe, mine a stone block",
             done: ObjectiveDone::Quest(1),
+        },
+        PhaseObjective {
+            text: "Craft a wooden pickaxe — 3 wood at the craft grid (I)",
+            done: ObjectiveDone::Quest(11),
         },
         PhaseObjective {
             text: "Descend and discover coal (M0)",
@@ -49,15 +53,23 @@ pub const PHASE_OBJECTIVES: [&[PhaseObjective]; 6] = [
             done: ObjectiveDone::Quest(2),
         },
         PhaseObjective {
-            text: "Place a generator and a furnace",
+            text: "Craft a furnace — 8 stone at the craft grid (I)",
+            done: ObjectiveDone::Quest(14),
+        },
+        PhaseObjective {
+            text: "Craft a generator",
+            done: ObjectiveDone::Quest(15),
+        },
+        PhaseObjective {
+            text: "Place a generator — then drag coal into its input to power the grid",
             done: ObjectiveDone::Quest(5),
         },
         PhaseObjective {
-            text: "Smelt a first ingot",
+            text: "Smelt a first ingot — furnace: iron ore + coal fuel",
             done: ObjectiveDone::Quest(3),
         },
         PhaseObjective {
-            text: "Smelt steel (iron + coal)",
+            text: "Smelt steel — iron + coal in the furnace",
             done: ObjectiveDone::Quest(4),
         },
     ],
@@ -85,6 +97,69 @@ pub const PHASE_OBJECTIVES: [&[PhaseObjective]; 6] = [
     // P5 — Rocket: F18/F19 sinks are later waves; honest empty phase.
     &[],
 ];
+
+/// The human-readable name of a phase index (guide form + phase HUD).
+pub fn phase_name(phase: u8) -> &'static str {
+    const NAMES: [&str; 6] = [
+        "Phase 0 — Survival",
+        "Phase 1 — Coal & Tier-1",
+        "Phase 2 — Steam",
+        "Phase 3 — Solar & electronics",
+        "Phase 4 — Advanced & nuclear",
+        "Phase 5 — Rocket (later waves)",
+    ];
+    NAMES[if phase < 6 { phase as usize } else { 5 }]
+}
+
+/// The same names as NUL-terminated static byte strings: the FFI boundary
+/// MUST hand over terminated strings (`str::as_ptr` does not guarantee a
+/// terminator and the C++ side would read into adjacent memory).
+pub fn phase_name_cstr(phase: u8) -> &'static [u8] {
+    const NAMES: [&[u8]; 6] = [
+        b"Phase 0 \xe2\x80\x94 Survival\0",
+        b"Phase 1 \xe2\x80\x94 Coal & Tier-1\0",
+        b"Phase 2 \xe2\x80\x94 Steam\0",
+        b"Phase 3 \xe2\x80\x94 Solar & electronics\0",
+        b"Phase 4 \xe2\x80\x94 Advanced & nuclear\0",
+        b"Phase 5 \xe2\x80\x94 Rocket (later waves)\0",
+    ];
+    NAMES[if phase < 6 { phase as usize } else { 5 }]
+}
+
+/// The display text of an objective: craft-backed objectives carry their
+/// recipe summary (inputs + counts) straight from the recipe registry, so
+/// the guide never drifts from the shipped balance ("9 stone at the craft
+/// grid"), whatever the table says.
+pub fn objective_display_text(sim: &super::FactorySim, obj: &PhaseObjective) -> String {
+    let ObjectiveDone::Quest(id) = obj.done else {
+        return obj.text.to_string();
+    };
+    let Some(def) = sim.quest_defs().iter().find(|d| d.id == id) else {
+        return obj.text.to_string();
+    };
+    let crate::content::quests::QuestKind::ItemCrafted(item) = def.kind else {
+        return obj.text.to_string();
+    };
+    let Some(recipe) = sim
+        .recipes()
+        .all()
+        .iter()
+        .find(|r| r.outputs.iter().any(|o| o.item == item))
+    else {
+        return obj.text.to_string();
+    };
+    let names = crate::content::item_registry();
+    let parts: Vec<String> = recipe
+        .inputs
+        .iter()
+        .filter(|s| s.is_used())
+        .map(|s| format!("{}x {}", s.count, names.id_to_name(s.item)))
+        .collect();
+    if parts.is_empty() {
+        return obj.text.to_string();
+    }
+    format!("{} — {} at the craft grid (I)", obj.text, parts.join(" + "))
+}
 
 /// The phase of a completed-milestone set (rule M1: order-independent).
 pub fn phase_of(completed: &HashSet<u8>) -> u8 {

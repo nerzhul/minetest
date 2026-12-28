@@ -325,6 +325,18 @@ bool factory_sync_machine_inventories_locked(FactoryHandle *handle, int16_t x,
 		int16_t y, int16_t z, const SimItemStackPod *input, uint32_t n_in,
 		const SimItemStackPod *output, uint32_t n_out);
 
+// --- Guidance plan G1 : guide form build + submit decision (Rust-owned) ----
+// The guide form is gameplay UI content: Rust builds the string and decides
+// what a submit means; C++ only carries out the engine primitive.
+const char *factory_build_guide_formspec(FactoryHandle *handle,
+		const char *player);
+uint8_t factory_machine_exists(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z);
+// 0 = ignore (quit / unknown), 1 = close the window ("Got it!").
+uint8_t factory_guide_form_submit(FactoryHandle *handle, const char *player,
+		const char *fields);
+const char *factory_phase_name(uint8_t phase);
+
 // --- Guidance plan §6-ter : machine ownership + quest credits --------------
 // Push a gameplay event (kind: 0 dig, 1 place, 2 craft, 3 inventory, 4 hand);
 // returns the number of feats newly completed (drained via the pod FFI).
@@ -707,6 +719,14 @@ public:
 	void notifyMachinePlacedBy(v3s16 pos, const std::string &player);
 	/// A node dig (F07 chokepoint): feeds the quest counters.
 	void notifyDig(const std::string &player, const std::string &node_name);
+	/// A crafted result taken out of the craft grid (craft chokepoint).
+	void notifyCraft(const std::string &player, const std::string &item,
+			uint32_t count);
+	/// The wielded stack changed (hand swap).
+	void notifyHandSwap(const std::string &player, uint16_t item_id);
+	/// An inventory snapshot (held-count objectives).
+	void notifyInventorySnapshot(const std::string &player,
+			const std::string &item, uint32_t count);
 	/// A durable batch commit: credit production to machine owners.
 	void notifyProductionCommit();
 	/// Drain the queued quest completions (Server chat delivery).
@@ -722,6 +742,14 @@ public:
 	GuidanceView getGuidance(const std::string &player) const;
 	/// The join/refresh guide formspec of a player (native labels + buttons).
 	std::string buildGuideFormspec(const std::string &player) const;
+	/// The human-readable name of a phase index (HUD + guide form).
+	std::string phaseName(uint8_t phase) const;
+	/// The guide-form submit decision (Rust-owned): 0 ignore, 1 close.
+	uint8_t guideFormSubmit(const std::string &player,
+			const std::string &fields) const;
+	/// The current phase's objectives with done flags (HUD tracker).
+	std::vector<std::pair<std::string, bool>> guidanceObjectives(
+			const std::string &player) const;
 
 	// === Phase 5 : formspecs UI ============================================
 

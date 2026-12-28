@@ -127,7 +127,7 @@ fn guidance_view_tracks_objective_progress() {
     let view0 = sim.guidance_view("erin");
     assert_eq!(view0.phase, 0);
     assert_eq!(view0.obj_done, 0);
-    assert_eq!(view0.obj_total, 3, "P0 has three objectives");
+    assert_eq!(view0.obj_total, 4, "P0 has four objectives");
     // Complete the two P0 feats: progress moves.
     sim.quest_event(
         "erin",
@@ -147,7 +147,7 @@ fn guidance_view_tracks_objective_progress() {
     sim.completed_milestones.insert(0);
     let view2 = sim.guidance_view("erin");
     assert_eq!(view2.phase, 1);
-    assert_eq!(view2.obj_total, 4, "P1 has four objectives");
+    assert_eq!(view2.obj_total, 6, "P1 has six objectives");
     assert_eq!(view2.obj_done, 0);
 }
 
