@@ -1,35 +1,19 @@
 # Factuanti — Implementation Guide 11b: Progression, Content, Factory Depth and Endgame (F10–F19)
 
-**Status:** F10 — the progression rule engine, node `unlock_tier` mapping, read-only
-tech-tree view AND the server-side enforcement (placement / craft / recipe / inventory-edit
-refusal of locked content) — has **landed** (commit `3054eed51`, verified by the `f10_gates`
-e2e scenario) — see the status banner below. F11–F19 remain PLANNED (aligned with the
-approved `factuanti-roadmap.md`); no other feature in this guide is claimed to be
-implemented.
-**Authority:** roadmap §§4–10. Current source evidence is a snapshot; target rules are explicit.
+**Status authority:** `factuanti-roadmap.md` §3–§5. This is a design reference, not an actionable
+plan. Every dated status banner and every “Current evidence” / “Present-to-verify WIP” block below
+is a historical snapshot, not current status or a remaining-work list. In particular, do not use
+the old “F11–F19 untouched” banner as current evidence. Re-grep the source and execute only the
+increments assigned by the roadmap.
+**Scope:** design detail for F10–F19; F27/F28 design sections are still pending.
 **External constraints:** stock Luanti client, unchanged network protocol/packet layouts, idle game
 Lua. Rust owns Factuanti rules, simulation and save format. Stock C++ keeps engine security,
 native map/inventory/metadata storage, mapgen execution and stock packets. Factuanti C++ is only
 a thin registration/event/canonical-snapshot/CAS/apply/packet adapter.
-
-> **Status banner (audit 2026-12-24).** Rust suite now **193/193**; C++ suite **36 cases** (3
-> unexecuted), last recorded 30/368. Landed since this guide's snapshot (uncommitted WIP): the F10
-> progression rule engine (`content/progression.rs`: `tech_ceiling`, U1/U2/U3, ceiling table
-> M0–M6, inert M5/M6 sinks), the node `unlock_tier` mapping for the 23 placeable nodes, the F10
-> read-only tech-tree view + `/factuanti_tech` via the F02 command transport, the F06 full 24-craft
-> player set, and the F08 persistence foundation. **F10 enforcement (server-side rejection of
-> locked crafts/placements/recipes) has LANDED** (commit `3054eed51`; the `f10_gates` e2e
-> scenario verifies refusal at ceiling 0 and the post-M0 unlock); F11–F19 are
-> untouched. Execution order is in `factuanti-roadmap.md` §5.
-`content/node_defs.rs` now exists for F01 exact-name classification of the current 37 nodes, with
-three passing direct tests; feature-specific fields and nodes referenced below remain planned
-extensions. Other dirty source and the untracked gangue PNG are **present-to-verify WIP**, never
-completed integration. No journal-recovery, scale, latency or stock-client acceptance target is
-claimed as verified. Re-grep source before implementing.
-**Audience:** a less experienced LLM implementing one feature at a time. Every feature has current
-evidence versus target, exact files/symbols, data formats, ordered steps, Rust tests, real C++
-adapter tests, stock-client acceptance, edge cases/security/persistence/bandwidth, dependencies
-and objective done criteria. Balance values have concrete defaults and are labeled as such.
+**Audience:** an implementer working on one roadmap increment at a time. Every feature section
+contains design evidence versus target, exact files/symbols, data formats, ordered steps, tests,
+acceptance criteria, edge cases and dependencies. Balance values have concrete defaults and are
+labeled as such.
 **Symbol caveat:** files/symbols marked **new** or **planned** are proposed target names, not claims
 that they exist. Every existing signature must be re-verified against source before implementation.
 

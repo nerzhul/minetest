@@ -1,8 +1,13 @@
 # Factuanti — Rust-first Foundation Implementation Guide (F01–F09)
 
-**Status:** IN PROGRESS. The F01/F03/F05/F06 cores, F02 steps 1/2/5, F04 steps 1/3/4 + the `SimWriteTransaction` guard, commit-time CAS and the drained-batch live path, the F07 deposit rules (roadmap steps 1–3) + the guide-step-1 `OreIdentity` resolver + the guide-step-2 deposit state/depletion classifier, the F08 persistence **lifecycle** (WP1) and the F09 Tier-1 skeleton with 11 executed rows (WP3) have landed and are committed; no F01–F09 feature has completed its full real-adapter + stock-client acceptance yet. Each feature section carries its own status banner — those are current.
-**Authority:** `factuanti-roadmap.md` is the approved scope authority. This guide covers exactly F01–F09. Later feature IDs appear only as interface and dependency constraints.
-**Evidence convention:** “Current evidence” describes the source snapshot inspected for this revision. “Present-to-verify WIP” describes dirty working-tree work that must be inspected and tested, not completed integration. “Target” symbols are proposed implementation interfaces, not claims about the current tree. Tuning values and unexecuted tests are labeled.
+**Status authority:** `factuanti-roadmap.md` §3–§5. This is a design reference, not an actionable
+plan. Every dated status banner and every “Current evidence” / “Present-to-verify WIP” block below
+is a historical snapshot, not current status or a remaining-work list. Re-grep the source and
+execute only the increments assigned by the roadmap.
+**Scope:** design detail for F01–F09; later feature IDs appear only as interface/dependency
+constraints.
+**Evidence convention:** “Target” symbols are proposed interfaces, not claims about the current
+tree. Tuning values and unexecuted tests remain labeled in their original design context.
 
 > **Status banner (2026-12-24, post-WP1/WP2/WP3 — committed `03609a559`).** Landed since the
 > original audit: the F08 persistence **lifecycle** (journal writer/scanner/compaction, snapshot

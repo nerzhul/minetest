@@ -1,4 +1,9 @@
-# Factuanti — Current Luanti Integration Reference
+# Factuanti — Luanti Integration Reference
+
+**Status authority:** `factuanti-roadmap.md` §3–§5. This reference needs the E5 synchronization
+pass for F10 enforcement, F11, the early-game waves and guidance/ownership hooks. Dated claims
+below (including staged unlocks, eager miner paths and unfinished formspec validation) are not
+current-status authority; inspect the named source symbols directly.
 
 This document describes integration points that exist now. Use symbol names as the stable
 reference; line numbers drift as the fork evolves.

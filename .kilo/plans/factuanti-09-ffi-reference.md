@@ -1,4 +1,9 @@
-# Factuanti — Current FFI Reference
+# Factuanti — FFI Reference
+
+**Status authority:** `factuanti-roadmap.md` §3–§5. This reference needs the E5 synchronization
+pass for the latest F11 and guidance/ownership FFI surface. Until that pass lands, do not treat its
+age or omissions as evidence that an API is absent or current; inspect `factory_rust/src/ffi.rs`
+and the C++ mirrors directly.
 
 Source of truth for existing APIs: `factory_rust/src/ffi.rs` and its C++ mirrors in
 `src/factuanti/factory_bridge.h`. Line counts are intentionally omitted because they drift.

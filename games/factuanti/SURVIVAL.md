@@ -1,12 +1,12 @@
 # Factuanti — Early-Game Survival Guide (v6 world)
 
-Status: PLAYABLE GUIDE — the early-game slice (`.kilo/plans/factuanti-early-gameplay-v6.md`,
-roadmap WP6 entry) is content-complete and proven by the Tier-2 driver scenarios
-(`survival_bootstrap` / `survival_automation` in `util/test_factuanti_e2e.sh`). This guide is
-the click-by-click human path for the same loop on a stock client. Every claim is grounded in
-the shipped source (file:line citations in §6); where the build cannot complete a step, the
-guide says so explicitly (§5). The deeper Tier-3 acceptance (steam EU) is marked against what
-is playable now (§7).
+Status: player guide — current implementation status and acceptance work are tracked in
+`.kilo/plans/factuanti-roadmap.md` §3–§4. The Tier-2 driver scenarios (`survival_bootstrap` /
+`survival_automation` in `util/test_factuanti_e2e.sh`) exercise the loop; roadmap §3.2 records
+their latest evidence. This guide is the click-by-click human path for the same loop on a stock
+client. Every claim is grounded in the shipped source (file:line citations in §6); where the
+build cannot complete a step, the guide says so explicitly (§5). The deeper Tier-3 acceptance
+(steam EU) is marked against what is playable now (§7).
 
 Scope: spawn → forest hand-gather (wood) → the wooden pickaxe → stone + ore mining →
 Tier-1 crafts → the
@@ -185,6 +185,15 @@ decrement, pipeline drained).
   `copper_ore → copper_ingot` (60 t), `iron_ingot → iron_plate` (40 t),
   `copper_ingot → copper_plate` (40 t), `limestone → lime` (…); recipe list order is
   registration order (`factory_rust/src/content/recipes.rs`).
+  - **Using it**: right-click with an EMPTY hand (or a non-placeable tool) — with a
+    placeable item in hand the right-click tries to place it instead and looks like
+    "nothing happens". The form opens: pick a recipe in the list, drag the ore into the
+    input list; the progress bar runs while the machine is powered.
+  - **Power**: the furnace draws 50 EU from the grid — a generator burning coal must
+    cover it; an unpowered furnace sits in `No Power!`.
+  - **Unlock**: recipe entries show `[locked]` until the progression ceiling covers
+    them (tier-1 recipes unlock at M0, coal discovery). A furnace built before M0
+    refuses every recipe until then.
 - **Purifier** (`purifier_mk1`, 25 EU draw): 4 raw items → concentrate (1–4 by grade) +
   gangue (the remainder); 60 t per batch. Grades: impure 25, normal 50, rich 75, pure 100
   purity (`factory_rust/src/content/ores.rs`).
@@ -213,15 +222,14 @@ bin/factuanti_e2e_driver --host 127.0.0.1 --port 30000 --name E2eDriver \
     --password <pw> --scenario survival_bootstrap --verbose
 ```
 
-- `survival_bootstrap` (`.kilo/plans/factuanti-early-gameplay-v6.md` increments 0/1 +
-  the forest & tools wave): hand-chop trees and craft the wooden pickaxe on a fresh v6
-  world (no `/give`), prove the ore gate (the bare hand is refused on ore), mine
-  coal/iron with the pickaxe, craft the four Tier-1 items through the engine craft grid,
-  place the machine stack, fuel the generator with mined raw coal, purify a raw-iron
-  batch and smelt the concentrate → ingot; conservation (stone + wood) and the pickaxe
-  wear asserted at every phase.
-- `survival_automation` (increment 2): miner over a deposit + belt line → chest; transport
-  conservation asserted (chest == deposit decrement, pipeline drained).
+- `survival_bootstrap` (early-game + forest & tools waves): hand-chop trees and craft the
+  wooden pickaxe on a fresh v6 world (no `/give`), prove the ore gate (the bare hand is
+  refused on ore), mine coal/iron with the pickaxe, craft the four Tier-1 items through the
+  engine craft grid, place the machine stack, fuel the generator with mined raw coal, purify
+  a raw-iron batch and smelt the concentrate → ingot; conservation (stone + wood) and the
+  pickaxe wear asserted at every phase.
+- `survival_automation` (Tier-1 mechanics scenario): miner over a deposit + belt line →
+  chest; transport conservation asserted (chest == deposit decrement, pipeline drained).
 
 Both scenarios record their runs in `tests/factuanti_e2e_results.log` (the F09 harness
 contract: a row flips to EXECUTED only through a recorded run).
@@ -331,8 +339,12 @@ only renders what the protocol already understands (no client change, no Lua).
 
 - **Join guide form** (`factuanti:guide`, shown once on join, closable): the
   current phase, its objectives with `[x]`/`[ ]` progress, the completed feats
-  recap, and two buttons — `Guide` (resend) and `Hide` (remove the HUDs until
-  the next phase change).
+  recap, and a single `Got it!` button that closes the form (Esc / the client
+  close button close it too; the guidance HUDs stay on screen). Reopen it at
+  any time with the `/guide` chat command or the `Guide` button in the
+  inventory form (key `I`). The bottom action bar (hotbar, 8 slots) selects
+  the item to place / use; the phase line and the objective tracker stay on
+  screen at all times.
 - **HUDs**: a held-item image bottom-left (the wielded `factuanti:*` item's
   texture, refreshed on hand swap) and a phase line top-right
   (`Phase N — done/total`), refreshed whenever the guidance view changes.

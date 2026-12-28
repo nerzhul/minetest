@@ -1,16 +1,12 @@
-# Factuanti — F20–F25 Implementation Guide: World Systems
+# Factuanti — F20–F26 Design Guide: World Systems
 
-**Status:** PLANNED; implementation guide, not evidence that the features exist. None of F20–F25 has
-started. Execution order is in `factuanti-roadmap.md` §5 (WP7).
-**Revision:** r7 — aligned with the approved `factuanti-roadmap.md`, its resolved contracts and the final cross-guide review.
-**Scope:** exactly F20–F25: oil-field biome/liquid nodes, pumping/finite oil/fluid safety/
-refining, gangue terrain, geological scanner, abstract logistics and global weather.
-**Verification status:** as of the 2026-12-24 audit the direct Rust suite is **193/193 passed** and
-the C++ `[factuanti]` suite has **36 test cases** (3 unexecuted; last recorded run 30/368). No F20–F25
-feature has started; none of the content referenced below exists yet. `content/node_defs.rs` exists
-for F01 exact-name classification of the current 37 nodes. Every C++ adapter, integration,
-crash-recovery, scale and stock-client criterion below remains unexecuted until its evidence
-exists. Other dirty source additions are **present-to-verify WIP**, never completed integration.
+**Status authority:** `factuanti-roadmap.md` §3–§5. This is a design reference, not an actionable
+plan. Dated suite counts, “Current evidence” blocks and unexecuted-criterion statements below are
+historical snapshots, not current status or a remaining-work list. Re-grep the source and execute
+only the increments assigned by the roadmap.
+**Scope:** F20–F25 below: oil-field biome/liquid nodes, pumping/finite oil/fluid safety/refining,
+gangue terrain, geological scanner, abstract logistics and global weather. The F26 hydro section is
+pending. Landed natural water liquids do not mean that F20 oil fields or F26 turbines have started.
 **External constraints:** unmodified stock Luanti client, unchanged protocol/packet layouts and
 idle game Lua are mandatory. Repository documentation stays English.
 **Authority:** Rust owns all Factuanti rules, simulation and Factuanti save format. Stock C++
