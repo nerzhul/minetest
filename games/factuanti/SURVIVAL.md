@@ -35,9 +35,41 @@ seeds a fresh world with `mg_name = v6` + random seed + `mgv6_spflags =
 caverns,large_caves,noland_rivers` and starts `bin/factuantiserver --gameid factuanti`.
 The world is removed when the server exits — nothing is left behind.
 
-No `/give`, no creative, no privileges are needed for anything in this guide. (The Tier-2
-harness seeds `interact,give,privs` for its *other* scenarios; the survival scenarios use
-none of them.)
+The human path in this guide needs no `/give`, no creative and no privileges: every Tier-0
+and Tier-1 item is acquired by hand or craft. (The Tier-2 harness seeds `interact,give,privs`:
+`survival_bootstrap` is the no-`/give` path, while `survival_automation` uses `/give` to seed
+the miner/belt components and is a mechanics scenario, not a no-admin survival proof — see §4.)
+
+### Tier 0 first run — the acceptance path (stops at M0)
+
+The first human acceptance (roadmap §4 T0.4, gate §8.1) is exactly this path on a fresh
+seeded world. It stops at M0 (Coal Discovery); everything after belongs to Tier 1 (§2,
+M3–M5, "after M0").
+
+```bash
+# 777 is the pinned E2E survival seed; override it for fresh-world experiments.
+FACTUANTI_SEED=777 make factuanti-testworld
+# second terminal:
+bin/factuanti --address 127.0.0.1 --port 30000 --name <player>
+```
+
+1. **Join** — the guide form (`factuanti:guide`) and both guidance HUDs appear; the phase
+   HUD reads `Phase 0 — Survival · 0/4 objectives`.
+2. **Chop wood** — punch a tree trunk by hand (P0 objective 1, feat «First wood»).
+3. **Craft the wooden pickaxe** (3 wood, craft grid `I`) — P0 objective 2. The craft
+   objectives carry their recipe summary from the shipped craft table, so the guide never
+   drifts from the balance.
+4. **Wield the pickaxe** — a bare-hand punch on stone or ore is refused with one bounded
+   chat line («Pickaxe required — bare hands cannot mine stone or ore.»); the gate holds,
+   with no bypass.
+5. **Mine stone** (P0 objective 3), then descend (dirt 1–4 nodes → stone) toward the coal
+   zone (y ≤ -5).
+6. **Mine a coal deposit** → raw coal yield; M0 (Coal Discovery) fires once: the ceiling
+   lifts to 1 and the phase HUD switches to `Phase 1 — Coal & Tier-1` (P0 objective 4 done).
+7. **Stop** with Ctrl-C and let the shutdown complete; record the build/commit, seed, logs
+   and any friction.
+
+The chest and the stone pickaxe are tier-0 optional practice, not acceptance requirements.
 
 ---
 
@@ -93,6 +125,17 @@ tree aliases (`src/factuanti/node_registration.cpp`, treegen contract in
 
 There is **no surface-exposed starter deposit** (§5): prospect by descending until the coal
 zone (y ≤ -5) and then the iron zone (y ≤ -10) put ore within reach.
+
+### After M0 — Tier 1
+
+M0 (Coal Discovery) raises the progression ceiling to 1. The **furnace, generator,
+purifier and miner** (plus the steam/iron-era boiler, pump, pipe and tank) are **Tier-1
+content**: before M0 their crafts and placements are refused server-side with one bounded
+chat line («Locked until M0 (Coal Discovery) …»). M3–M5 below are this Tier-1 content —
+they are **out of the Tier 0 acceptance path** (§1). The **chest, belts, saplings and
+power poles are tier-0** (never gated by M0); the pickaxe progression is paced by its
+materials (wooden pickaxe from 3 wood at spawn, stone pickaxe once you can mine stone,
+iron pickaxe after the first smelted ingot).
 
 ### M3 — Craft the Tier-1 bootstrap
 
@@ -228,7 +271,8 @@ bin/factuanti_e2e_driver --host 127.0.0.1 --port 30000 --name E2eDriver \
   engine craft grid, place the machine stack, fuel the generator with mined raw coal, purify
   a raw-iron batch and smelt the concentrate → ingot; conservation (stone + wood) and the
   pickaxe wear asserted at every phase.
-- `survival_automation` (Tier-1 mechanics scenario): miner over a deposit + belt line →
+- `survival_automation` (Tier-1 **mechanics** scenario — it `/giveme`s the miner/belt
+  components, so it is NOT a no-admin survival proof): miner over a deposit + belt line →
   chest; transport conservation asserted (chest == deposit decrement, pipeline drained).
 
 Both scenarios record their runs in `tests/factuanti_e2e_results.log` (the F09 harness
@@ -265,12 +309,15 @@ contract: a row flips to EXECUTED only through a recorded run).
    change event when it changes (`src/factuanti/factory_bridge.cpp` DTP_BELT_VISUAL_UPDATE)
    — an empty belt carries no metadata and emits no delta, so "no belt_items field" means
    "empty or never used", not "unobservable".
-6. **WP5-era recipe collisions remain.** Tier-1 is fixed (unique multisets: chest 4,
-   purifier 6, pipe 2 plates), but later-era recipes still collide (sorter/merger/splitter
-   share one multiset; mixer/wind_turbine share one) — the engine would resolve them by
-   last-registration. A full-table ambiguity validation is a follow-up when WP5 lands.
-7. **Tier-3 (steam EU) is not proven.** The deeper progression (boiler → steam turbine,
-   WP7+) is out of this slice's scope; §7 marks it honestly.
+6. **Shapeless recipe collisions are guarded at build time.** The engine resolves
+   shapeless recipes by last-registration when two share an input multiset (which would
+   make the earlier recipe uncraftable). The full craft table — early-game AND the
+   tier-2/tier-3 machines (the merger/splitter pay for their wider housing with an extra
+   plate) — is validated for unique input multisets by a regression test
+   (`factory_rust/src/content/crafts.rs` `all_crafts_have_unique_input_multisets`), so an
+   ambiguous pair is caught before it ships.
+7. **Tier-3 (steam EU) is not proven.** The deeper progression (boiler → steam turbine) is
+   out of this slice's scope (roadmap §5, P1-A S3); §7 marks it honestly.
 
 ---
 
@@ -285,7 +332,7 @@ contract: a row flips to EXECUTED only through a recorded run).
 | Ore gate (deposits dig_immediate = 0 → pickaxe required) | `factory_rust/src/nodes.rs`, `src/tool.cpp` `getDigParams`, `src/factuanti/factory_bridge.cpp` `digFactuantiNode` |
 | Pickaxe tool caps + durability (wear per dig) | `factory_rust/src/content/items.rs` `tool_spec`, `src/factuanti/node_registration.cpp`, `src/factuanti/factory_bridge.cpp` (wear) |
 | Wood/charcoal fuel (1/2 heat, same EU per heat) | `factory_rust/src/sim/machine.rs` `fuel_heat`, `factory_rust/src/sim/mod.rs` `energy_burn_plan` |
-| Dig routing to the native bridge (no Lua fallback) | `src/network/serverpackethandler.cpp` (INTERACT_DIGGING_COMPLETED), `src/factuanti/factory_bridge.cpp:660` |
+| Dig routing to the native bridge (no Lua fallback) | `src/network/serverpackethandler.cpp` (INTERACT_DIGGING_COMPLETED), `src/factuanti/factory_bridge.cpp:827` `digFactuantiNode` |
 | F07 manual-dig yield (node kept, raw grade item, drained batch) | `factory_rust/src/sim/mod.rs` `dry_run_manual_dig`, `factory_rust/src/content/ores.rs` (`raw_item_name`) |
 | Tier-1 craft set (unique multisets) | `factory_rust/src/content/crafts.rs:52`, `src/factuanti/craft_registration.cpp` |
 | Shapeless per-slot matching + last-registration tie-break | `src/craftdef.cpp:1044` |
@@ -306,33 +353,40 @@ contract: a row flips to EXECUTED only through a recorded run).
 
 ## 7. Tier-3 human-run checklist (marked against the shipped build)
 
-The original Tier-3 acceptance (`.kilo/plans/factuanti-roadmap.md` WP6: "a stock-client
-player reaches steam EU without `/give`, creative or direct FFI") is **not yet met** — the
-steam chain (boiler → steam turbine) is deeper progression (WP7+) that this slice does not
-touch. The early-game slice it builds on **is** playable now:
+The deep Tier-3 acceptance (a stock-client player reaches steam EU without `/give`,
+creative or direct FFI) is **not yet met** — the steam chain (boiler → steam turbine) is
+deeper progression (roadmap §5, P1-A S3) that this slice does not touch. The early-game
+slice it builds on **is** playable now. The notes below mark scenario **coverage**; the
+current pass/fail evidence lives in roadmap §3.2 and `tests/factuanti_e2e_results.log`
+(the latest recorded survival run predates the T0.0 FFI fix and is being re-verified — a
+historical PASS line is not current evidence).
 
 - [x] **Stage 0 — Environment**: `make factuanti-testworld` + stock client connect (§1).
 - [x] **Stage 1 — Manual gathering**: wood by hand; stone + coal/iron with the wooden
-      pickaxe on v6 (M2), stone/ore gate proven (bare hand refused) — Tier-2 proven
-      (`survival_bootstrap`).
+      pickaxe on v6 (M2), stone/ore gate (bare hand refused) — covered by
+      `survival_bootstrap` (no `/give`).
 - [x] **Stage 2 — Tier-1 crafts**: furnace/generator/purifier/chest from 27 stone (M3) —
-      Tier-2 proven.
+      covered by `survival_bootstrap`.
 - [x] **Stage 3 — Coal generator**: placed, fuelled with mined raw coal, powering the
-      network (M4) — Tier-2 proven.
+      network (M4) — covered by `survival_bootstrap`.
 - [x] **Stage 4 — Ore processing**: purifier batch + furnace smelt → iron ingot (M4) —
-      Tier-2 proven.
-- [x] **Stage 5 — First automation**: miner over a deposit + belt → chest (M5) — Tier-2
-      proven (`survival_automation`). Components (gear/wire/plates) are craftable from the
-      Tier-1 chain.
+      covered by `survival_bootstrap`.
+- [x] **Stage 5 — First automation**: miner over a deposit + belt → chest (M5) — covered by
+      `survival_automation`, but that scenario `/giveme`s the components: it is a mechanics
+      proof, **not** a no-admin survival proof. Components (gear/wire/plates) are craftable
+      from the Tier-1 chain.
 - [ ] **Stage 6 — Steam chain (boiler → steam turbine, "steam EU")**: NOT verified — the
-      water/steam/fluid systems and the turbine chain await the WP7+ waves; the early-game
-      slice ends at ingots + first automation by design.
+      water/steam/fluid systems and the turbine chain await the steam wave (roadmap §5,
+      P1-A S3); the early-game slice ends at ingots + first automation by design.
 - [ ] **Stage 7 — Deep progression (electronics → solar/oil → nuclear → rocket)**: out of
-      scope (roadmap WP7–WP9).
+      scope (roadmap §5, P2-B waves).
 
-A human Tier-3 run of Stages 0–5 follows §1–§2 exactly; any friction found becomes a
-fix-forward increment (the plan's increment 4).
-## 5. Phase guidance, ownership and feats (guide plan G1)
+A human Tier-3 run of Stages 0–5 follows §1–§2 exactly (the Tier 0 path stops at M0, §1);
+any friction found becomes a fix-forward increment (roadmap §4).
+
+---
+
+## 8. Phase guidance, ownership and feats (guide plan G1)
 
 The server owns a player-facing "thread" from spawn to rocket; the stock client
 only renders what the protocol already understands (no client change, no Lua).
