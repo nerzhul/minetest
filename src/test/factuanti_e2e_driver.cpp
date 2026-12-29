@@ -29,10 +29,11 @@
 //
 //       Scenarios beyond the spike (early-gameplay plan, F09 Tier-2):
 //       - tier0_survival: the Tier-0 acceptance loop (roadmap T0.3) — the
-//         join guide form + guidance HUDs, the bare-hand stone/ore refusals,
-//         the wooden pickaxe craft, the bounded coal descent and the M0
-//         milestone (ceiling 1, phase HUD P1) on a fresh v6 world, with NO
-//         /give, NO creative and NO direct FFI. Stops at M0.
+//         join guide form + guidance HUDs, the /factuanti_tech + /guide
+//         chat-command reachability (§3.6.2), the bare-hand stone/ore
+//         refusals, the wooden pickaxe craft, the bounded coal descent and
+//         the M0 milestone (ceiling 1, phase HUD P1) on a fresh v6 world,
+//         with NO /give, NO creative and NO direct FFI. Stops at M0.
 //       - cycle: the furnace production chain with /give inputs (landed).
 //       - survival_bootstrap: the early-game survival loop with NO /give,
 //         NO creative and NO direct FFI — hand-dig stone/ore on a v6 world,
@@ -1388,8 +1389,23 @@ private:
 			} else {
 				data = pkt.getRemainingNoCopy();
 			}
+			// The observed-gain accounting diffs the authoritative flow:
+			// every positive main-list delta across this update is a
+			// pickup the per-dig settle windows can miss.
+			const std::map<std::string, u32> main_before =
+					mainListSnapshot();
 			std::istringstream is(data);
 			m_inventory.deSerialize(is);
+			const std::map<std::string, u32> main_after =
+					mainListSnapshot();
+			for (const auto &entry : main_after) {
+				const auto before_it = main_before.find(entry.first);
+				const u32 before_count = before_it == main_before.end() ?
+						0u : before_it->second;
+				if (entry.second > before_count)
+					m_item_gain_totals[entry.first] +=
+							entry.second - before_count;
+			}
 			m_got_inventory = true;
 			m_inventory_update_count++;
 			logInventory();
@@ -3002,6 +3018,9 @@ private:
 	///   1. join: the guide form and both guidance HUDs carry the exact P0
 	///      text (phase name, the four binding objectives with the
 	///      craft-table recipe summary, the empty-feats recap);
+	///   1b. the read-only chat commands reach the native handler through
+	///      the stock chat path (roadmap §3.6.2 fix): /factuanti_tech shows
+	///      the tech-tree formspec and /guide reopens the guide form;
 	///   2. the bare hand is refused on stone and on ore — one bounded
 	///      feedback chat line per refusal reason, no bypass (the dig
 	///      keeps the node and yields nothing);
@@ -3146,14 +3165,52 @@ private:
 					"HUDs + 4 objective lines carry the exact P0 text");
 		}
 
-		// NOTE: the read-only tech view (/factuanti_tech) is NOT the
-		// ceiling probe here: the builtin chat handler (builtin/game/
-		// chat.lua) eats every unregistered "/" command with an
-		// "Invalid command" reply, so the native Server::handleChat
-		// Factuanti section is unreachable through the stock chat path.
-		// The ceiling is proven through the real craft path instead: the
-		// locked-craft refusal at ceiling 0 (descent phase a0) and the
-		// same craft succeeding after M0 (ceiling 1).
+		// --- 1b. chat command reachability (roadmap §3.6.2 fix) ----------
+		// The builtin chat handler (builtin/game/chat.lua) consumes every
+		// "/" command it does not know with an "Invalid command" reply, so
+		// the native Server::handleChat Factuanti section runs BEFORE the
+		// script hook. Prove both read-only commands through the stock
+		// chat path: /factuanti_tech shows the tech-tree formspec (the Rust
+		// formspec.rs content) and /guide re-sends the join guide form. The
+		// ceiling stays proven through the real craft path (the stronger
+		// acceptance evidence): the locked-craft refusal at ceiling 0 and
+		// the same craft succeeding after M0.
+		{
+			sendChat("/factuanti_tech");
+			if (!waitFor([this] {
+					return m_formspec_names_seen.count("factuanti tech") > 0;
+				}, 10000, "/factuanti_tech tech-tree formspec"))
+				return fail("tier0: /factuanti_tech never reached the "
+						"native handler (the builtin chat handler still "
+						"shadows it)");
+			const auto tech_it = m_formspecs_by_name.find("factuanti tech");
+			const std::string tech_fs =
+					tech_it == m_formspecs_by_name.end() ?
+					std::string() : tech_it->second;
+			if (tech_fs.find("Progression") == std::string::npos ||
+					tech_fs.find("Coal Discovery") == std::string::npos)
+				return fail("tier0: the /factuanti_tech view is not the "
+						"read-only tech tree");
+			const u32 forms_after_tech = m_formspec_open_count;
+			sendChat("/guide");
+			if (!waitFor([this, forms_after_tech] {
+					return m_formspec_open_count > forms_after_tech;
+				}, 10000, "/guide guide-form reopen"))
+				return fail("tier0: /guide never reopened the guide form");
+			const auto guide_it = m_formspecs_by_name.find("factuanti:guide");
+			const std::string guide_fs =
+					guide_it == m_formspecs_by_name.end() ?
+					std::string() : guide_it->second;
+			if (guide_fs.find("Factuanti — progression guide") ==
+							std::string::npos ||
+					guide_fs.find("Phase 0 — Survival") ==
+							std::string::npos)
+				return fail("tier0: the reopened /guide form lost the P0 "
+						"guide text");
+			log("tier0: chat command reachability proven — "
+					"/factuanti_tech shows the tech tree, /guide reopens "
+					"the guide form");
+		}
 
 		// A fresh world means a fresh player store: the run starts with an
 		// empty inventory (defensive honesty — a polluted world would
@@ -3165,7 +3222,6 @@ private:
 			return fail("tier0: the inventory is not fresh (polluted "
 					"world)");
 
-		u32 wood_chopped = 0;
 		u32 wood_consumed = 0;
 		u32 stone_consumed = 0; // the furnace-craft probe inputs
 		u32 stone_in_grid = 0;   // probe stone held by the craft grid
@@ -3327,7 +3383,6 @@ private:
 				const u32 wood_held = mainItemCount(WOOD);
 				const u32 wood_gain = wood_held >= wood_before ?
 						wood_held - wood_before : 0;
-				wood_chopped += wood_gain;
 				log("tier0: chop round " + std::to_string(rounds) + " at (" +
 						std::to_string(live[0].X) + "," +
 						std::to_string(live[0].Y) + "," +
@@ -3630,8 +3685,8 @@ private:
 
 		if (!phase_fail.empty()) {
 			const std::string detail =
-					"phase=descent wood_chopped=" +
-					std::to_string(wood_chopped) +
+					"phase=descent wood_gained=" +
+					std::to_string(m_item_gain_totals[WOOD]) +
 					" stone_dug=" + std::to_string(m_stone_dug) +
 					" digs=" + std::to_string(digs) +
 					" depth=" + std::to_string(feetNode().Y);
@@ -3719,13 +3774,16 @@ private:
 		const u32 wood_left = mainItemCount(WOOD);
 		const u32 stone_left = mainItemCount(STONE);
 		std::string conservation_error;
-		// Wood: everything chopped was either held or consumed by the
+		// Wood: every observed pickup (m_item_gain_totals — the
+		// authoritative server flow, immune to late drops landing outside
+		// the per-dig settle windows) was either held or consumed by the
 		// wooden pickaxe craft — the sapling chance drops are extra and
 		// never counted here.
-		if (wood_at_join + wood_chopped != wood_left + wood_consumed)
+		const u32 wood_gained = m_item_gain_totals[WOOD];
+		if (wood_at_join + wood_gained != wood_left + wood_consumed)
 			conservation_error = "wood conservation broken: join=" +
-					std::to_string(wood_at_join) + " chopped=" +
-					std::to_string(wood_chopped) + " left=" +
+					std::to_string(wood_at_join) + " gained=" +
+					std::to_string(wood_gained) + " left=" +
 					std::to_string(wood_left) + " consumed=" +
 					std::to_string(wood_consumed);
 		// Stone: everything the player holds was either there at join,
@@ -3756,7 +3814,7 @@ private:
 
 		const u64 duration_ms = elapsedMsSince(t_start);
 		const std::string detail =
-				"wood_chopped=" + std::to_string(wood_chopped) +
+				"wood_gained=" + std::to_string(wood_gained) +
 				" wood_left=" + std::to_string(wood_left) +
 				" stone_dug=" + std::to_string(m_stone_dug) +
 				" stone_left=" + std::to_string(stone_left) +
@@ -3767,6 +3825,7 @@ private:
 				" depth=" + std::to_string(feetNode().Y) +
 				" gates=stone+ore lock=refused->unlocked" +
 				" refusal=pickaxe:1x+locked:1x" +
+				" chatcmds=tech+guide" +
 				" ceiling=1 phase=P1 furnace=1";
 		const bool pass = conservation_error.empty();
 		record(pass, duration_ms, "tier0-survival",
@@ -5743,6 +5802,22 @@ private:
 		return main->getItem(slot).count;
 	}
 
+	/// Main-list item -> total count: the per-update snapshot the
+	/// observed-gain accounting diffs (see m_item_gain_totals).
+	std::map<std::string, u32> mainListSnapshot() const
+	{
+		std::map<std::string, u32> snap;
+		const InventoryList *main = m_inventory.getList("main");
+		if (!main)
+			return snap;
+		for (u32 i = 0; i < main->getSize(); i++) {
+			const ItemStack &stack = main->getItem(i);
+			if (stack.count > 0 && !stack.name.empty())
+				snap[stack.name] += stack.count;
+		}
+		return snap;
+	}
+
 	/// Total count of a named item across the main list. The player
 	/// inventory persists across scenarios on the same server (the spike
 	/// leaves its chests behind), so scenarios track items by NAME, never
@@ -6221,6 +6296,12 @@ private:
 	Inventory m_inventory{nullptr};
 	bool m_got_inventory = false;
 	u32 m_inventory_update_count = 0;
+	/// Observed-gain accounting (roadmap §3.7): the server's inventory
+	/// updates are the authoritative item flow — every positive main-list
+	/// delta across an update accumulates here per item name. A drop that
+	/// lands after its dig's settle window would otherwise escape the
+	/// per-phase accounting and falsely break a conservation identity.
+	std::map<std::string, u32> m_item_gain_totals;
 	/// Server-pushed HUD elements added so far (guidance plan G2).
 	u32 m_hud_add_count = 0;
 	/// The parsed server-pushed HUD elements (T0.3): server id -> element

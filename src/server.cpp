@@ -3732,15 +3732,88 @@ std::wstring Server::handleChat(const std::string &name,
 	if (message.find_first_of("\r\n") != std::string::npos)
 		return L"Newlines are not permitted in chat messages";
 
+#ifdef BUILD_FACTUANTI_RUST
+	// Factuanti: the read-only player commands run BEFORE the script hook.
+	// The engine's builtin chat handler (builtin/game/chat.lua) consumes
+	// every "/" command it does not know with an "Invalid command" reply
+	// and reports the message handled, so anything placed after the hook
+	// is unreachable from player chat (roadmap §3.6.2). The builtin stays
+	// untouched; only these two native commands are ordered ahead of it.
+
+	// Factuanti: "/factuanti_tech" — the read-only progression tech tree, the
+	// first command through the F02 generic transport (F10 step 7). Available
+	// to every player (no privilege gate, no mutation): the C++ parses the
+	// stock chat command, dispatches it to the Rust feature handler and shows
+	// the returned read-only formspec. Bootstrap admin /give stays separate.
+	if (message.compare(0, 15, "/factuanti_tech") == 0 &&
+			(message.size() == 15 || message[15] == ' ' ||
+					message[15] == '\t')) {
+		if (!player)
+			return L""; // admin chat without player context
+		if (!m_factory_bridge || !m_factory_bridge->isInitialized())
+			return L"-!- /factuanti_tech: the factory core is unavailable.";
+
+		// F02 step 4: enforce the command's declared privilege BEFORE any
+		// dispatch, so a priv-gated command rejects a lacking peer before it
+		// can mutate anything. factuanti_tech is every-player (no gate), but
+		// the transport queries the gate generically — future feature
+		// commands (F17/F23/F24/F25) are enforced without editing this path.
+		const std::string required_priv =
+				m_factory_bridge->commandRequiredPriv("factuanti_tech");
+		if (!required_priv.empty() && !checkPriv(name, required_priv)) {
+			actionstream << name << " lacked privilege '" << required_priv
+					<< "' for /factuanti_tech" << std::endl;
+			return L"-!- /factuanti_tech: you lack the required privilege.";
+		}
+
+		// The view is global read-only state; any trailing arguments are
+		// passed through and ignored by the handler.
+		std::string args =
+				message.size() > 15 ? message.substr(16) : std::string();
+		factuanti::CommandResult result;
+		if (!m_factory_bridge->dispatchCommand("factuanti_tech", args,
+				player->getPeerId(), result)) {
+			return L"-!- /factuanti_tech: command dispatch failed.";
+		}
+		if (!result.formspec.empty())
+			// F02 step 1/3: every emitted Factuanti form carries the fixed
+			// v1 tag (the tech view stays a command form, but it is a sent
+			// form — stamped here).
+			showFormspec(name.c_str(),
+					factuanti::stampFormspecVersion(result.formspec),
+					result.formname);
+		if (!result.chat.empty())
+			return utf8_to_wide(result.chat);
+		return L""; // the read-only formspec is the whole response
+	}
+
+	// Factuanti: "/guide" — reopen the progression guide form at any time
+	// (the join-time form is closable; this is the in-game way back). Every
+	// player, no privilege gate, no mutation: the guide form is the response.
+	if (message.compare(0, 6, "/guide") == 0 &&
+			(message.size() == 6 || message[6] == ' ' ||
+					message[6] == '\t')) {
+		if (!player)
+			return L""; // admin chat without player context
+		if (!m_factory_bridge || !m_factory_bridge->isInitialized())
+			return L"-!- /guide: the factory core is unavailable.";
+		sendGuideFormspec(player);
+		return L"";
+	}
+#endif
+
 	// Run script hook, exit if script ate the chat message
 	if (m_script->on_chat_message(name, message))
 		return L"";
 
 #ifdef BUILD_FACTUANTI_RUST
 	// Factuanti: dev command "/giveme <item> [count]" — gated on the
-	// "privs" privilege. This fork loads no Lua mods, so the upstream
-	// /giveme dev mod is replaced by this native handler. Bootstrap an
-	// admin by adding "privs" to <world>/auth.txt.
+	// "privs" privilege. NOTE: the engine's builtin registers its own
+	// /giveme (privs={give}) and its chat handler consumes every "/"
+	// command before this point, so on the stock chat path this native
+	// handler is shadowed (roadmap §3.6.2); it remains the native
+	// "privs"-gated bootstrap for servers that do not load the builtin.
+	// Bootstrap an admin by adding "privs" to <world>/auth.txt.
 	if (message.compare(0, 9, "/giveme ") == 0) {
 		if (!player)
 			return L""; // admin chat without player context
@@ -3802,67 +3875,6 @@ std::wstring Server::handleChat(const std::string &name,
 				<< " to " << name << std::endl;
 		return L"-!- Gave " + std::to_wstring(count) + L"x "
 				+ utf8_to_wide(item) + L" to " + utf8_to_wide(name) + L".";
-	}
-
-	// Factuanti: "/factuanti_tech" — the read-only progression tech tree, the
-	// first command through the F02 generic transport (F10 step 7). Available
-	// to every player (no privilege gate, no mutation): the C++ parses the
-	// stock chat command, dispatches it to the Rust feature handler and shows
-	// the returned read-only formspec. Bootstrap admin /give stays separate.
-	if (message.compare(0, 15, "/factuanti_tech") == 0 &&
-			(message.size() == 15 || message[15] == ' ' ||
-					message[15] == '\t')) {
-		if (!player)
-			return L""; // admin chat without player context
-		if (!m_factory_bridge || !m_factory_bridge->isInitialized())
-			return L"-!- /factuanti_tech: the factory core is unavailable.";
-
-		// F02 step 4: enforce the command's declared privilege BEFORE any
-		// dispatch, so a priv-gated command rejects a lacking peer before it
-		// can mutate anything. factuanti_tech is every-player (no gate), but
-		// the transport queries the gate generically — future feature
-		// commands (F17/F23/F24/F25) are enforced without editing this path.
-		const std::string required_priv =
-				m_factory_bridge->commandRequiredPriv("factuanti_tech");
-		if (!required_priv.empty() && !checkPriv(name, required_priv)) {
-			actionstream << name << " lacked privilege '" << required_priv
-					<< "' for /factuanti_tech" << std::endl;
-			return L"-!- /factuanti_tech: you lack the required privilege.";
-		}
-
-		// The view is global read-only state; any trailing arguments are
-		// passed through and ignored by the handler.
-		std::string args =
-				message.size() > 15 ? message.substr(16) : std::string();
-		factuanti::CommandResult result;
-		if (!m_factory_bridge->dispatchCommand("factuanti_tech", args,
-				player->getPeerId(), result)) {
-			return L"-!- /factuanti_tech: command dispatch failed.";
-		}
-		if (!result.formspec.empty())
-			// F02 step 1/3: every emitted Factuanti form carries the fixed
-			// v1 tag (the tech view stays a command form, but it is a sent
-			// form — stamped here).
-			showFormspec(name.c_str(),
-					factuanti::stampFormspecVersion(result.formspec),
-					result.formname);
-		if (!result.chat.empty())
-			return utf8_to_wide(result.chat);
-		return L""; // the read-only formspec is the whole response
-	}
-
-	// Factuanti: "/guide" — reopen the progression guide form at any time
-	// (the join-time form is closable; this is the in-game way back). Every
-	// player, no privilege gate, no mutation: the guide form is the response.
-	if (message.compare(0, 6, "/guide") == 0 &&
-			(message.size() == 6 || message[6] == ' ' ||
-					message[6] == '\t')) {
-		if (!player)
-			return L""; // admin chat without player context
-		if (!m_factory_bridge || !m_factory_bridge->isInitialized())
-			return L"-!- /guide: the factory core is unavailable.";
-		sendGuideFormspec(player);
-		return L"";
 	}
 #endif
 

@@ -409,11 +409,11 @@ echo "results: $results"
 if [ "$status" != "PASS" ] || [ "$tier0_status" = FAIL ] || [ "$survival_status" = FAIL ]; then
 	echo "----- server log (tail) -----"
 	tail -n 30 "$log"
-	if [ -n "$tier0_log" ] && [ -f "$tier0_log" ]; then
+	if [ -n "${tier0_log:-}" ] && [ -f "${tier0_log:-}" ]; then
 		echo "----- tier0 server log (tail) -----"
 		tail -n 20 "$tier0_log"
 	fi
-	if [ -n "$survival_log" ] && [ -f "$survival_log" ]; then
+	if [ -n "${survival_log:-}" ] && [ -f "${survival_log:-}" ]; then
 		echo "----- survival server log (tail) -----"
 		tail -n 20 "$survival_log"
 	fi

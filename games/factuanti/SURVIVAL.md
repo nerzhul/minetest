@@ -401,10 +401,10 @@ only renders what the protocol already understands (no client change, no Lua).
 - **Join guide form** (`factuanti:guide`, shown once on join, closable): the
   current phase, its objectives with `✓`/`·` progress markers, the completed
   feats recap, and a single `Got it!` button that closes the form (Esc / the
-  client close button close it too; the guidance HUDs stay on screen). The
-  form has no reopen path yet: the planned `/guide` chat command is currently
-  swallowed by the engine's builtin chat handler (roadmap §3.6.2), and the
-  phase line + objective tracker HUDs keep the guidance on screen regardless.
+  client close button close it too; the guidance HUDs stay on screen). `/guide`
+  reopens the form at any time (the native handler runs ahead of the engine's
+  builtin chat handler — roadmap §3.6.2); the phase line + objective tracker
+  HUDs keep the guidance on screen regardless.
   The bottom action bar (hotbar, 8 slots) selects the item to place / use.
 - **HUDs**: a held-item image bottom-left (the wielded `factuanti:*` item's
   texture, refreshed on hand swap) and a phase line top-right

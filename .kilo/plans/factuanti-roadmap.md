@@ -5,11 +5,15 @@ re-checked and the priority matrix added:** 2026-12-28 (§3.4–§3.5). The imme
 **human-testable Tier 0 / P0 Survival session**. This file is the only actionable backlog; the
 former early-game, steam-slice, WP3-T2 and guidance remaining-work lists are merged here.
 
-**Verification baseline (2026-12-29, HEAD `4d5254324` + T0.3 working tree):** Rust **416/416
-tests passed**, `cargo fmt`/`clippy`/`audit` clean; `factuantiserver`, `factuanti_e2e_driver`
-and `factuanti` build without warnings. E2E: **`tier0_survival` PASS recorded (2026-12-29)**
-with `spike`+`cycle` green in the same run; the full-suite survival/f11 rows are re-running
-after the Q1-hook crash fix (§3.6). The human Tier 0 run (T0.4) remains the open gate.
+**Verification baseline (2026-12-29, HEAD `e8758b2cf` + the §3.6.2/§3.7 fix working tree):**
+Rust untouched by the fix — `cargo fmt --check` clean and **416/416 tests passed** rerun as
+a sanity baseline; `factuantiserver`, `factuanti_e2e_driver` and `factuanti` rebuild without
+warnings. E2E: **`tier0_survival` PASS recorded twice (2026-12-29)** with the §3.6.2
+step-1b chat-command assertions and the §3.7 observed-gain wood accounting; `spike`+`cycle`
+green in the same runs. The post-Q1-fix full-suite rows stand (`survival_bootstrap` PASS,
+`f11_chains` PASS — both unaffected by this diff, they send neither `/guide` nor
+`/factuanti_tech`; `survival_automation` stays red → S0). The human Tier 0 run (T0.4)
+remains the open gate.
 
 ---
 
@@ -239,21 +243,49 @@ Building `tier0_survival` exposed a **P0 server crash** and one integration gap:
    count — the next explicit move or hand swap refreshes it). The explicit-slot path is
    unchanged. Proven end-to-end by `tier0_survival` (its craft-result take is a
    MoveSomewhere) and by the post-fix full-suite rerun (§3.2).
-2. **Builtin chat shadowing of the native Factuanti commands (OPEN — user decision).**
+2. **Builtin chat shadowing of the native Factuanti commands (FIXED 2026-12-29).**
    `builtin/game/chat.lua` eats every `/`-command it does not know ("-!- Invalid command")
    before `Server::handleChat` reaches the native Factuanti section, so **`/factuanti_tech`
-   and `/guide` are unreachable through the stock chat path** (the native `/giveme` handler
-   is already known-shadowed by the builtin's `/giveme`). `SURVIVAL.md` documents `/guide` as
-   the player-facing guide reopen — currently broken for humans. Fixing it means changing the
-   shared chat-command path the `/give`-based scenarios depend on (native-before-Lua ordering
-   or a builtin shim), so it gets its own increment and an explicit user decision, not a
-   T0.3 opportunistic rewrite. T0.3 works around it: the ceiling is proven through the real
-   craft path — the locked-craft refusal at ceiling 0 (the exact-text assertion T0.1 assigned
-   to T0.3) and the same craft succeeding after M0.
+   and `/guide` were unreachable through the stock chat path** (the native `/giveme` handler
+   stays known-shadowed by the builtin's `/giveme`). `SURVIVAL.md` documents `/guide` as
+   the player-facing guide reopen — it was broken for humans. Fix (native-before-Lua
+   ordering — the first-listed option): the two read-only native commands now run BEFORE the
+   `on_chat_message` script hook in `Server::handleChat`; the builtin stays untouched and
+   `/giveme` stays after the hook, so the `/give`-based scenarios keep the builtin authority
+   and zero scenario behavior changes. Proven end-to-end: `tier0_survival` step 1b asserts
+   both commands through the stock chat path (the tech-tree formspec + the guide-form
+   reopen) — two recorded PASS runs (2026-12-29, `chatcmds=tech+guide`). The ceiling stays
+   proven through the real craft path (the stronger acceptance evidence): the locked-craft
+   refusal at ceiling 0 and the same craft succeeding after M0. `SURVIVAL.md` §8 documents
+   `/guide` as the reopen path.
 3. **Harness additions.** `tier0_survival` runs on a dedicated fresh v6 world (seed 777,
    `FACTUANTI_TIER0_SEED` override, `FACTUANTI_SKIP_TIER0=1` skips); the tier0 server log is
    `tests/factuanti_e2e_tier0_server.log` and its panic grep runs before the shutdown (the S1
    shutdown crash happens after that point, when the cleanup trap kills the server).
+
+### 3.7 The tier0 wood-conservation race and the observed-gain accounting (2026-12-29)
+
+The §3.6.2 verification run exposed a **pre-existing scenario race** (not caused by the chat
+fix — the fix changes no inventory state): a trunk drop that lands after its dig's
+`settleWood` window and after the chop loop exits (e.g. during the feat-wait/craft pump)
+enters the inventory uncounted — the player holds 4 wood, the craft consumes 3, and the
+`join + chopped == left + 3` identity fails with `chopped=3 left=1` (the first §3.6.2
+verification run, 2026-12-29). Boundary settling cannot close the class (a landing can occur
+in any window).
+
+Fix: **observed-gain accounting** in the driver — every positive main-list delta across a
+`TOCLIENT_INVENTORY` update accumulates per item name (`m_item_gain_totals`); the server's
+inventory updates are the authoritative item flow, so no pickup can escape the accounting.
+The tier0 wood identity now reads the observed gain (`wood_gained`); the per-dig settle
+windows stay for loop pacing and per-dig attribution. The counter is generic and inert for
+the other scenarios (their accounting is unchanged). Two consecutive `tier0_survival` PASS
+runs recorded (2026-12-29, `wood_gained=3 wood_left=0`). The stone identity does not show
+the race in practice (shaft drops land at the feet); the counter is reusable for it if a
+future run exposes it.
+
+Also fixed in the same increment: `util/test_factuanti_e2e.sh` crashed on its documented
+skip path (`FACTUANTI_SKIP_SURVIVAL=1` plus a failing run → `survival_log: unbound variable`
+under `set -u`); the failure-report block now guards `${tier0_log:-}`/`${survival_log:-}`.
 
 ---
 
@@ -310,7 +342,8 @@ how they are proven:
    ceiling-0 lock probe (the tier-1 furnace craft refused with the exact `«Locked until M0
    (Coal Discovery) — the ceiling lifts with your first coal.»` line — the T0.1-assigned
    assertion) succeeds after M0 through the same craft grid (the ceiling lift observed through
-   the real craft path; the read-only tech view is unreachable via stock chat — §3.6.2); the
+    the real craft path; the read-only tech view was unreachable via stock chat at T0.3
+    time — §3.6.2, now FIXED); the
    phase HUD switches to `Phase 1 — Coal & Tier-1 · 1/6 objectives`; the P0 feat lines
    (`First wood`, `Wooden pickaxe`, `First stone`, `First coal`) are each asserted exactly
    once. The scenario stops at M0 — no smelting or automation.
@@ -523,6 +556,7 @@ The detailed ABI and format specifications remain in the guides; these rules are
 - [ ] `tier0_survival` has a recorded PASS with no `/give`, creative or direct FFI.
 - [ ] `spike` and `cycle` remain recorded PASS; older survival failures are triaged honestly.
 - [ ] A human joins a fresh seeded v6 world with the stock client and reads the exact P0 guide/HUD.
+- [ ] The human reopens the guide with `/guide` and sees the same P0 guide form (the §3.6.2 fix).
 - [ ] The human chops wood, crafts the wooden pickaxe and sees clear bare-hand stone/ore refusals.
 - [ ] The human mines stone, descends, mines coal and receives the expected raw yield.
 - [ ] M0 fires once; ceiling 1 and the P0 → P1 HUD transition are visible; feat text is not garbled.
