@@ -253,18 +253,25 @@ decrement, pipeline drained).
 ## 4. Tier-2 verification (what proves the loop without a human)
 
 ```bash
-# Full harness (spike + cycle on the flat test world, then the survival
-# scenarios on a FRESH v6 world — minutes, not seconds):
+# Full harness (spike + cycle on the flat test world, tier0_survival on its
+# own FRESH v6 world, then the survival scenarios on a further fresh v6
+# world — minutes, not seconds):
 util/test_factuanti_e2e.sh
 
-# Skip the survival scenarios for fast iteration:
-FACTUANTI_SKIP_SURVIVAL=1 util/test_factuanti_e2e.sh
+# Skip the Tier-0 / survival scenarios for fast iteration:
+FACTUANTI_SKIP_TIER0=1 FACTUANTI_SKIP_SURVIVAL=1 util/test_factuanti_e2e.sh
 
 # Drive a scenario directly against a running server:
 bin/factuanti_e2e_driver --host 127.0.0.1 --port 30000 --name E2eDriver \
-    --password <pw> --scenario survival_bootstrap --verbose
+    --password <pw> --scenario tier0_survival --verbose
 ```
 
+- `tier0_survival` (roadmap T0.3 — the §1 Tier-0 checklist automated): join guide
+  form + guidance HUDs with the exact P0 text, bare-hand refusals on stone and ore,
+  the wooden pickaxe craft, the bounded coal descent and M0 → ceiling 1 →
+  phase P1 — on a dedicated fresh v6 world with NO `/give`, NO creative and NO
+  direct FFI. The seed is pinned to 777 (the human-run seed of §1);
+  `FACTUANTI_TIER0_SEED` overrides it.
 - `survival_bootstrap` (early-game + forest & tools waves): hand-chop trees and craft the
   wooden pickaxe on a fresh v6 world (no `/give`), prove the ore gate (the bare hand is
   refused on ore), mine coal/iron with the pickaxe, craft the four Tier-1 items through the
@@ -275,7 +282,7 @@ bin/factuanti_e2e_driver --host 127.0.0.1 --port 30000 --name E2eDriver \
   components, so it is NOT a no-admin survival proof): miner over a deposit + belt line →
   chest; transport conservation asserted (chest == deposit decrement, pipeline drained).
 
-Both scenarios record their runs in `tests/factuanti_e2e_results.log` (the F09 harness
+All scenarios record their runs in `tests/factuanti_e2e_results.log` (the F09 harness
 contract: a row flips to EXECUTED only through a recorded run).
 
 ---
@@ -392,13 +399,13 @@ The server owns a player-facing "thread" from spawn to rocket; the stock client
 only renders what the protocol already understands (no client change, no Lua).
 
 - **Join guide form** (`factuanti:guide`, shown once on join, closable): the
-  current phase, its objectives with `[x]`/`[ ]` progress, the completed feats
-  recap, and a single `Got it!` button that closes the form (Esc / the client
-  close button close it too; the guidance HUDs stay on screen). Reopen it at
-  any time with the `/guide` chat command or the `Guide` button in the
-  inventory form (key `I`). The bottom action bar (hotbar, 8 slots) selects
-  the item to place / use; the phase line and the objective tracker stay on
-  screen at all times.
+  current phase, its objectives with `✓`/`·` progress markers, the completed
+  feats recap, and a single `Got it!` button that closes the form (Esc / the
+  client close button close it too; the guidance HUDs stay on screen). The
+  form has no reopen path yet: the planned `/guide` chat command is currently
+  swallowed by the engine's builtin chat handler (roadmap §3.6.2), and the
+  phase line + objective tracker HUDs keep the guidance on screen regardless.
+  The bottom action bar (hotbar, 8 slots) selects the item to place / use.
 - **HUDs**: a held-item image bottom-left (the wielded `factuanti:*` item's
   texture, refreshed on hand swap) and a phase line top-right
   (`Phase N — done/total`), refreshed whenever the guidance view changes.

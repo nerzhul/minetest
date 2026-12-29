@@ -798,26 +798,63 @@ void Server::handleCommand_InventoryAction(NetworkPacket* pkt)
 	}
 #endif
 
+	// Guidance plan Q1: the inventory-move chokepoints feed the quest
+	// counters — a crafted result leaving the craft grid, and held-count
+	// snapshots of whatever lands in the main/hand lists. The source
+	// stack is captured BEFORE apply: a MoveSomewhere action resolves its
+	// destination slot inside apply() and restores to_i = -1, so the
+	// action carries no readable slot afterwards (the unguarded
+	// getItem(to_i) read past the list and crashed the server on every
+	// shift-move of a crafted result — the stock client sends
+	// MoveSomewhere for those).
+	std::string q1_move_item;
+	bool q1_move_from_craft = false;
+	if (m_factory_bridge && a->getType() == IAction::Move) {
+		IMoveAction *ma = (IMoveAction *) a.get();
+		Inventory *dst = m_inventory_mgr->getInventory(ma->to_inv);
+		if (dst && (ma->to_list == "main" || ma->to_list == "hand")) {
+			q1_move_from_craft = ma->from_list == "craftresult";
+			Inventory *src = m_inventory_mgr->getInventory(ma->from_inv);
+			InventoryList *src_list =
+					src ? src->getList(ma->from_list) : nullptr;
+			if (src_list && ma->from_i >= 0 &&
+					ma->from_i < static_cast<s16>(src_list->getSize())) {
+				const ItemStack &src_stack = src_list->getItem(ma->from_i);
+				if (!src_stack.empty())
+					q1_move_item = src_stack.name;
+			}
+		}
+	}
+
 	// Do the action
 	a->apply(m_inventory_mgr.get(), playersao, this);
 
-	// Guidance plan Q1: the inventory-move chokepoints feed the quest
-	// counters — a crafted result leaving the craft grid, and held-count
-	// snapshots of whatever lands in the main/hand lists.
 	if (a->getType() == IAction::Move && m_factory_bridge) {
 		IMoveAction *ma = (IMoveAction *) a.get();
 		Inventory *dst = m_inventory_mgr->getInventory(ma->to_inv);
 		if (dst && (ma->to_list == "main" || ma->to_list == "hand")) {
 			InventoryList *list = dst->getList(ma->to_list);
 			if (list) {
-				const ItemStack &stack = list->getItem(ma->to_i);
-				if (!stack.empty()) {
-					if (ma->from_list == "craftresult")
-						m_factory_bridge->notifyCraft(
-								player->getName(), stack.name, 1);
-					m_factory_bridge->notifyInventorySnapshot(
-							player->getName(), stack.name,
-							stack.count);
+				if (ma->to_i >= 0 &&
+						ma->to_i < static_cast<s16>(list->getSize())) {
+					const ItemStack &stack = list->getItem(ma->to_i);
+					if (!stack.empty()) {
+						if (ma->from_list == "craftresult")
+							m_factory_bridge->notifyCraft(
+									player->getName(), stack.name, 1);
+						m_factory_bridge->notifyInventorySnapshot(
+								player->getName(), stack.name,
+								stack.count);
+					}
+				} else if (q1_move_from_craft && !q1_move_item.empty()) {
+					// MoveSomewhere: the destination slot is unknown
+					// after apply — the crafted item is the captured
+					// source stack. The held-count snapshot is skipped
+					// (its semantics are the held count, which the
+					// source count is not); the next explicit move or
+					// hand swap refreshes it.
+					m_factory_bridge->notifyCraft(
+							player->getName(), q1_move_item, 1);
 				}
 			}
 		}

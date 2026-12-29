@@ -23,6 +23,9 @@
 # Env:   FACTUANTI_SERVER (server binary), FACTUANTI_DRIVER (driver binary),
 #        FACTUANTI_GAMEID (default: factuanti), FACTUANTI_PORT,
 #        FACTUANTI_MAPGEN (survival world mapgen, default: v6),
+#        FACTUANTI_SKIP_TIER0 (set to 1 to skip the Tier-0 scenario),
+#        FACTUANTI_TIER0_SEED (Tier-0 world seed, default: 777 — the pinned
+#        human-run seed of SURVIVAL.md §1),
 #        FACTUANTI_SKIP_SURVIVAL (set to 1 to skip the survival scenarios —
 #        they dig hundreds of nodes and take minutes)
 
@@ -53,6 +56,8 @@ mkdir -p "$root/tests"
 [ -x "$driver" ] || { echo "driver binary not found or not executable: $driver"; exit 1; }
 
 worldpath="$(mktemp -d "${TMPDIR:-/tmp}/factuanti_e2e_t2.XXXXXX")"
+tier0_world=""
+tier0_pid=""
 survival_world=""
 survival_pid=""
 cleanup() {
@@ -64,9 +69,12 @@ cleanup() {
 	# Shut the servers down (SIGTERM), then remove the throwaway worlds.
 	[ -n "${server_pid:-}" ] && kill "$server_pid" 2>/dev/null
 	wait "${server_pid:-0}" 2>/dev/null
+	[ -n "${tier0_pid:-}" ] && kill "$tier0_pid" 2>/dev/null
+	wait "${tier0_pid:-0}" 2>/dev/null
 	[ -n "${survival_pid:-}" ] && kill "$survival_pid" 2>/dev/null
 	wait "${survival_pid:-0}" 2>/dev/null
 	rm -rf "$worldpath"
+	[ -n "$tier0_world" ] && rm -rf "$tier0_world"
 	[ -n "$survival_world" ] && rm -rf "$survival_world"
 	exit "$rc"
 }
@@ -168,7 +176,79 @@ else
 	echo "server did not reach the listening state within the timeout"
 fi
 
-# --- Survival scenarios (early-gameplay plan): a SECOND server on a fresh
+# --- Tier-0 acceptance scenario (roadmap T0.3): a dedicated server on its
+# own fresh v6 world. The scenario is the P0 human-acceptance loop automated
+# (guide form + HUDs, bare-hand refusals, wooden pickaxe craft, bounded
+# coal descent, M0 -> ceiling 1 -> phase P1) with NO /give, NO creative and
+# NO direct FFI; it gets its own world so the Tier-1 survival regression
+# scenarios keep a pristine fresh-world run and a Tier-0 failure cannot
+# cascade into their status. Seed 777 is the pinned human-run seed
+# (SURVIVAL.md §1); override with FACTUANTI_TIER0_SEED for freshness
+# experiments. Skippable with FACTUANTI_SKIP_TIER0=1 for fast iteration.
+tier0_status=SKIP
+if [ "${FACTUANTI_SKIP_TIER0:-0}" != 1 ]; then
+	tier0_world="$(mktemp -d "${TMPDIR:-/tmp}/factuanti_e2e_tier0.XXXXXX")"
+	tier0_port=$((port + 3))
+	tier0_log="$root/tests/factuanti_e2e_tier0_server.log"
+	echo "== tier0 world: $tier0_world (mapgen ${FACTUANTI_MAPGEN:-v6}) =="
+	if ! "$driver" --seed-auth "$tier0_world" "$driver_name" \
+			"$driver_password" "$driver_privs" >/dev/null; then
+		echo "tier0 auth seed failed"
+		tier0_status=FAIL
+	else
+		printf 'mg_name = %s\nseed = %s\n\n[end_of_params]\n' \
+			"${FACTUANTI_MAPGEN:-v6}" "${FACTUANTI_TIER0_SEED:-777}" \
+			>"$tier0_world/map_meta.txt"
+		: >"$tier0_log"
+		"$server" --gameid "$gameid" --world "$tier0_world" \
+				--port "$tier0_port" >>"$tier0_log" 2>&1 &
+		tier0_pid=$!
+		t_ready=0
+		n=60
+		while [ "$n" -gt 0 ]; do
+			if grep -q "listening on" "$tier0_log" 2>/dev/null; then
+				t_ready=1
+				break
+			fi
+			if ! kill -0 "$tier0_pid" 2>/dev/null; then
+				break
+			fi
+			sleep 0.5
+			((n-=1))
+		done
+		if [ "$t_ready" -ne 1 ]; then
+			echo "tier0 server did not reach the listening state"
+			tier0_status=FAIL
+			tail -n 20 "$tier0_log"
+		elif grep -Eq "Factuanti:.*(returned null|failed|error)|ServerException|ACTIVE OBJ" \
+				"$tier0_log"; then
+			echo "error detected during tier0 initialization"
+			tier0_status=FAIL
+		else
+			echo "== driver scenario: tier0_survival =="
+			if "$driver" --host 127.0.0.1 --port "$tier0_port" \
+					--name "$driver_name" --password "$driver_password" \
+					--scenario tier0_survival --results-log "$results"; then
+				tier0_status=PASS
+			else
+				tier0_status=FAIL
+				echo "driver tier0_survival scenario FAILED (see output above)"
+			fi
+			# The T0.3 row also asserts "no panic output": a Rust panic
+			# during the run prints to the server log (the fail-closed FFI
+			# boundaries contain it, but the panic message is honest
+			# evidence of a regression). Checked BEFORE the shutdown — the
+			# known pre-existing shutdown crash (roadmap S1) happens after
+			# this point, when the cleanup trap kills the server.
+			if [ "$tier0_status" != FAIL ] && grep -q "panicked" "$tier0_log"; then
+				echo "panic output detected during the tier0 run"
+				tier0_status=FAIL
+			fi
+		fi
+	fi
+fi
+
+# --- Survival scenarios (early-gameplay plan): a further server on a fresh
 # v6 world. The survival contract is "no /give, no creative, no direct FFI"
 # — the cycle run above pollutes the player store with /give items, so the
 # survival scenarios get their own world (and their own server instance).
@@ -319,16 +399,20 @@ fi
 # its run is recorded here).
 {
 	echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) tier2 server-boot ==="
-	echo "gameid=$gameid port=$port result=$status driver=$driver_status survival=$survival_status f11=$f11_status"
+	echo "gameid=$gameid port=$port result=$status driver=$driver_status tier0=$tier0_status survival=$survival_status f11=$f11_status"
 } >>"$results"
 
-echo "result : $status (driver: $driver_status, survival: $survival_status, f11: $f11_status)"
+echo "result : $status (driver: $driver_status, tier0: $tier0_status, survival: $survival_status, f11: $f11_status)"
 echo "log    : $log"
 echo "results: $results"
 
-if [ "$status" != "PASS" ] || [ "$survival_status" = FAIL ]; then
+if [ "$status" != "PASS" ] || [ "$tier0_status" = FAIL ] || [ "$survival_status" = FAIL ]; then
 	echo "----- server log (tail) -----"
 	tail -n 30 "$log"
+	if [ -n "$tier0_log" ] && [ -f "$tier0_log" ]; then
+		echo "----- tier0 server log (tail) -----"
+		tail -n 20 "$tier0_log"
+	fi
 	if [ -n "$survival_log" ] && [ -f "$survival_log" ]; then
 		echo "----- survival server log (tail) -----"
 		tail -n 20 "$survival_log"
@@ -338,14 +422,18 @@ fi
 
 cat <<'EOF'
 
-NOTE (Tier-2 status — WP3 + early-gameplay plan):
+NOTE (Tier-2 status — WP3 + early-gameplay plan + roadmap T0.3):
   The headless stock-protocol client (bin/factuanti_e2e_driver) now runs the
   full chain against the real server: Luanti handshake, SRP login, join,
   /giveme, INTERACT_PLACE and the authoritative TOCLIENT_ADDNODE placement
   confirmation (increment 0.1 spike — recorded in the results log above).
-  The early-game survival scenarios (survival_bootstrap: hand-dig + craft +
-  smelt on a fresh v6 world, no /give) run against a SECOND server instance
-  (FACTUANTI_SKIP_SURVIVAL=1 skips them). Remaining Tier-2 scenarios
+  The Tier-0 acceptance scenario (tier0_survival: guide form + HUDs,
+  bare-hand refusals, wooden pickaxe craft, bounded coal descent, M0 ->
+  ceiling 1 -> phase P1, no /give) runs on a dedicated fresh v6 world
+  (FACTUANTI_SKIP_TIER0=1 skips it). The early-game survival scenarios
+  (survival_bootstrap: hand-dig + craft + smelt on a fresh v6 world, no
+  /give) run against a further server instance (FACTUANTI_SKIP_SURVIVAL=1
+  skips them). Remaining Tier-2 scenarios
   (increments 1.1–1.3): the 11a F09 stock-client acceptance matrix
   (fill/hold cycle, drag mid-cycle, chest-through-belt, edit-during-
   production), the F01 client-prediction row and the F04 step-2 capacity

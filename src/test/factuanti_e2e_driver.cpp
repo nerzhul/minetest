@@ -28,6 +28,11 @@
 //       only through a recorded run (the harness contract).
 //
 //       Scenarios beyond the spike (early-gameplay plan, F09 Tier-2):
+//       - tier0_survival: the Tier-0 acceptance loop (roadmap T0.3) — the
+//         join guide form + guidance HUDs, the bare-hand stone/ore refusals,
+//         the wooden pickaxe craft, the bounded coal descent and the M0
+//         milestone (ceiling 1, phase HUD P1) on a fresh v6 world, with NO
+//         /give, NO creative and NO direct FFI. Stops at M0.
 //       - cycle: the furnace production chain with /give inputs (landed).
 //       - survival_bootstrap: the early-game survival loop with NO /give,
 //         NO creative and NO direct FFI — hand-dig stone/ore on a v6 world,
@@ -40,6 +45,7 @@
 // Exit code: 0 = scenario PASS, 1 = FAIL, 2 = usage error.
 
 #include "constants.h"
+#include "hud_element.h" // HudElementType/HudElementStat: the guidance HUD parse
 #include "inventory.h"
 #include "mapnode.h"
 #include "nodemetadata.h"
@@ -144,6 +150,10 @@ public:
 			m_record_scenario = "spike-place";
 			return runSpike();
 		}
+		if (m_opts.scenario == "tier0_survival") {
+			m_record_scenario = "tier0-survival";
+			return runTier0Survival();
+		}
 		if (m_opts.scenario == "cycle") {
 			m_record_scenario = "cycle";
 			return runFurnaceCycle();
@@ -173,7 +183,8 @@ public:
 			return runIdle();
 		}
 		std::cerr << "driver: unknown scenario '" << m_opts.scenario
-				<< "' (this build implements 'spike', 'cycle', "
+				<< "' (this build implements 'spike', 'tier0_survival', "
+				<< "'cycle', "
 				<< "'survival_bootstrap', "
 				<< "'survival_automation', "
 				<< "'steam_slice', 'f10_gates' and 'f11_chains')"
@@ -1332,11 +1343,42 @@ private:
 			m_got_privileges = true;
 			break;
 		}
-		case TOCLIENT_HUDADD:
-			// Guidance plan G2: count the server-pushed guidance HUDs
-			// (held-item IMAGE + phase TEXT) added on join.
+		case TOCLIENT_HUDADD: {
+			// Guidance plan G2 / T0.3: parse the element like
+			// Client::handleCommand_HudAdd (id, type, text) so the
+			// scenarios can assert the exact guidance text; the trailing
+			// fields (scale, number, item, ...) are not consumed — the
+			// packet buffer is discarded after dispatch.
+			u32 hud_id;
+			u8 hud_type;
+			v2f hud_pos;
+			std::string hud_name;
+			v2f hud_scale;
+			std::string hud_text;
+			pkt >> hud_id >> hud_type >> hud_pos >> hud_name >> hud_scale >>
+					hud_text;
 			m_hud_add_count++;
+			m_huds[hud_id] = HudRecord{hud_type, hud_text};
 			break;
+		}
+		case TOCLIENT_HUDCHANGE: {
+			// T0.3: track the guidance HUD text updates (the phase HUD
+			// P0 -> P1 transition and the objective lines ride
+			// HUD_STAT_TEXT) — mirror of Client::handleCommand_HudChange
+			// for the text stats; the other stats need no consumption.
+			u32 hud_id;
+			u8 stat;
+			pkt >> hud_id >> stat;
+			auto hud_it = m_huds.find(hud_id);
+			if (hud_it == m_huds.end())
+				break;
+			if (stat == HUD_STAT_TEXT || stat == HUD_STAT_NAME) {
+				std::string text;
+				pkt >> text;
+				hud_it->second.text = text;
+			}
+			break;
+		}
 		case TOCLIENT_INVENTORY: {
 			std::string data;
 			if (m_proto_ver > 51) {
@@ -1507,6 +1549,10 @@ private:
 			m_got_formspec = true;
 			m_formspec_open_count++;
 			m_formspec_names_seen.insert(m_last_formspec_name);
+			// T0.3: keep the latest text per formname — m_last_formspec is
+			// overwritten by later forms (the 2 Hz machine refresh), while
+			// the scenarios assert the guide/tech forms by name.
+			m_formspecs_by_name[m_last_formspec_name] = m_last_formspec;
 			log("SHOW_FORMSPEC: name='" + m_last_formspec_name + "' size=" +
 					std::to_string(m_last_formspec.size()));
 			break;
@@ -2943,6 +2989,801 @@ private:
 		if (raw_item == "factuanti:raw_iron_ore_pure")
 			return 8;
 		return 6; // normal (the fallback batch)
+	}
+
+	// ------------------------------------------------------------------
+	// tier0_survival scenario (roadmap T0.3)
+	// ------------------------------------------------------------------
+
+	/// T0.3 — the Tier-0 acceptance loop (roadmap §4) on a fresh v6 world:
+	/// NO /give, NO creative and NO direct FFI, through the stock protocol
+	/// only. The scenario stops at M0 — smelting and automation belong to
+	/// the Tier-1 scenarios (survival_bootstrap / survival_automation):
+	///   1. join: the guide form and both guidance HUDs carry the exact P0
+	///      text (phase name, the four binding objectives with the
+	///      craft-table recipe summary, the empty-feats recap);
+	///   2. the bare hand is refused on stone and on ore — one bounded
+	///      feedback chat line per refusal reason, no bypass (the dig
+	///      keeps the node and yields nothing);
+	///   3. hand-chopped wood (x3) crafts the wooden pickaxe through the
+	///      engine craft grid; stone becomes minable with it;
+	///   4. a bounded descent (depth floor, dig budget, wall-clock deadline)
+	///      reaches a coal deposit and mines it: the raw grade yield joins
+	///      the inventory and the wood/stone conservation identities hold;
+	///   5. M0 fires ONCE: the ceiling-0 lock probe (the tier-1 furnace
+	///      craft refused with the exact locked line) succeeds after M0 —
+	///      the ceiling lift observed through the real craft path — the
+	///      phase HUD switches to P1 and the feat/milestone chat lines are
+	///      exact (full-string equality — no adjacent-memory suffixes).
+	int runTier0Survival()
+	{
+		const auto t_start = std::chrono::steady_clock::now();
+		// Wall-clock budget: the forest hunt + a bounded descent to the
+		// coal zone with the anti-cheat dig pacing. ONE coal node fires M0
+		// (a single discovery), so the budget is deliberately shorter than
+		// survival_bootstrap's 28-minute smelting loop.
+		const auto t_deadline = t_start + std::chrono::minutes(20);
+		const u32 MAX_DIGS = 400;
+		const s16 DEPTH_FLOOR = -60; // honest stop: no infinite shaft
+
+		// The exact guidance texts (Rust-owned sources of truth:
+		// guidance.rs PHASE_OBJECTIVES / phase_name, formspec.rs guide
+		// labels, progression.rs MESSAGE_TEXTS, guidance.rs
+		// refusal_text_cstr). The assertions are FULL-STRING matches on
+		// the chat lines: an adjacent-memory suffix (the FFI NUL bug
+		// class T0.0 closed) would break equality.
+		static const char *kGuideP0Texts[] = {
+			"Factuanti — progression guide",
+			"Phase 0 — Survival",
+			"· Chop wood — punch a tree trunk by hand",
+			"· Craft a wooden pickaxe — 3x wood at the craft grid (I)",
+			"· Mine stone — equip the pickaxe, mine a stone block",
+			"· Descend and discover coal (M0)",
+			"(none yet)",
+			"button[3,8.9;3,0.8;gotit;Got it!]",
+		};
+		// The four P0 objective HUD lines (the "· " pending marker + the
+		// objective display text — the same source as the guide labels).
+		static const char *kObjectiveP0Lines[] = {
+			"· Chop wood — punch a tree trunk by hand",
+			"· Craft a wooden pickaxe — 3x wood at the craft grid (I)",
+			"· Mine stone — equip the pickaxe, mine a stone block",
+			"· Descend and discover coal (M0)",
+		};
+		static const char *kPhaseP0Hud =
+				"Phase 0 — Survival · 0/4 objectives";
+		static const char *kPhaseP1Hud =
+				"Phase 1 — Coal & Tier-1 · 1/6 objectives";
+		static const char *kRefusalLine =
+				"Pickaxe required — bare hands cannot mine stone or ore.";
+		static const char *kLockedLine =
+				"Locked until M0 (Coal Discovery) — the ceiling lifts "
+				"with your first coal.";
+		static const char *kM0Line =
+				"[Factuanti] Coal found! You can now build steam power: "
+				"pump + pipes + boiler + steam turbine.";
+
+		if (!connectAndJoin())
+			return 1;
+
+		m_pos = m_spawn_pos; // claim the spawn position
+		m_pitch = 9000; // look straight down (the descent needs the blocks
+		// under the feet; the server culls the sight cone)
+
+		// --- content ids the scenario keys on ---------------------------
+		const content_t trunk_id = contentId("factuanti:tree_trunk");
+		const content_t stone_id = contentId("factuanti:stone");
+		const content_t coal_ore_id = contentId("factuanti:ore_coal");
+		if (trunk_id == CONTENT_IGNORE || stone_id == CONTENT_IGNORE ||
+				coal_ore_id == CONTENT_IGNORE)
+			return fail("tier0: required node ids missing from nodedef");
+		const std::string WOOD = "factuanti:wood";
+		const std::string STONE = "factuanti:stone";
+		const std::string PICK = "factuanti:pickaxe_wood";
+		const u32 WOOD_TARGET = 3; // the wooden pickaxe recipe
+
+		// --- 1. join artifacts: the guide form + both HUDs (exact P0) ----
+		const bool guide_seen = waitFor([this] {
+			return m_formspec_names_seen.count("factuanti:guide") > 0;
+		}, 10000, "guide formspec on join");
+		if (!guide_seen)
+			return fail("tier0: the join guide form never arrived");
+		// The join burst also pushes the guidance HUDs (held-item IMAGE +
+		// phase TEXT) plus one objective line per P0 objective: wait for
+		// the full set before asserting the content.
+		const bool huds_seen = waitFor(
+				[this] { return m_hud_add_count >= 6; }, 10000,
+				"guidance HUDs on join (2 + 4 objective lines)");
+		if (!huds_seen)
+			return fail("tier0: guidance HUDs incomplete (added=" +
+					std::to_string(m_hud_add_count) + ")");
+
+		{
+			std::string guide_error;
+			const auto guide_it = m_formspecs_by_name.find("factuanti:guide");
+			const std::string guide_fs =
+					guide_it == m_formspecs_by_name.end() ?
+					std::string() : guide_it->second;
+			for (const char *needle : kGuideP0Texts)
+				if (guide_fs.find(needle) == std::string::npos)
+					guide_error += std::string(" guide text missing: '") +
+							needle + "'";
+			// The phase HUD: exactly one TEXT element carrying the exact
+			// P0 progress line; the held-item HUD is the single IMAGE.
+			const bool phase_ok = waitFor([this] {
+				u32 n = 0;
+				for (const auto &entry : m_huds)
+					if (entry.second.type == HUD_ELEM_TEXT &&
+							entry.second.text == kPhaseP0Hud)
+						n++;
+				return n == 1;
+			}, 10000, "phase HUD P0 text");
+			if (!phase_ok)
+				guide_error += " phase HUD P0 text absent";
+			u32 image_count = 0;
+			for (const auto &entry : m_huds)
+				if (entry.second.type == HUD_ELEM_IMAGE)
+					image_count++;
+			if (image_count != 1)
+				guide_error += " held-item HUD missing (images=" +
+						std::to_string(image_count) + ")";
+			// The four objective lines: each exact P0 objective text
+			// appears in exactly one TEXT HUD (the "· " pending marker).
+			for (const char *line : kObjectiveP0Lines) {
+				u32 n = 0;
+				for (const auto &entry : m_huds)
+					if (entry.second.type == HUD_ELEM_TEXT &&
+							entry.second.text == line)
+						n++;
+				if (n != 1)
+					guide_error += " objective HUD line x" +
+							std::to_string(n) + ": '" + line + "'";
+			}
+			if (!guide_error.empty())
+				return fail("tier0: join guidance text wrong —" +
+						guide_error);
+			log("tier0: join guidance verified — guide form + held/phase "
+					"HUDs + 4 objective lines carry the exact P0 text");
+		}
+
+		// NOTE: the read-only tech view (/factuanti_tech) is NOT the
+		// ceiling probe here: the builtin chat handler (builtin/game/
+		// chat.lua) eats every unregistered "/" command with an
+		// "Invalid command" reply, so the native Server::handleChat
+		// Factuanti section is unreachable through the stock chat path.
+		// The ceiling is proven through the real craft path instead: the
+		// locked-craft refusal at ceiling 0 (descent phase a0) and the
+		// same craft succeeding after M0 (ceiling 1).
+
+		// A fresh world means a fresh player store: the run starts with an
+		// empty inventory (defensive honesty — a polluted world would
+		// invalidate the join-text and the conservation baselines).
+		const u32 wood_at_join = mainItemCount(WOOD);
+		const u32 stone_at_join = mainItemCount(STONE);
+		if (wood_at_join != 0 || stone_at_join != 0 ||
+				mainItemCount(PICK) != 0)
+			return fail("tier0: the inventory is not fresh (polluted "
+					"world)");
+
+		u32 wood_chopped = 0;
+		u32 wood_consumed = 0;
+		u32 stone_consumed = 0; // the furnace-craft probe inputs
+		u32 stone_in_grid = 0;   // probe stone held by the craft grid
+		u32 digs = 0;
+		bool lock_proven = false;         // ceiling-0 craft refusal seen
+		bool stone_gate_proven = false;   // bare-hand refusal on stone
+		bool ore_gate_proven = false;     // bare-hand refusal on ore
+		bool stone_mined_with_pick = false;
+		std::string coal_grade_item; // the mined raw coal grade
+		bool coal_mined = false;
+
+		// --- 2a. the stone gate at the surface (best effort) -------------
+		// The refusal is tool-based: the same bounded feedback fires at
+		// the first bare-hand stone dig, wherever it happens. The v6
+		// surface is a thin dirt layer, so when no stone node is in reach
+		// at spawn the proof defers to the descent's first stone node —
+		// the gate is proven either way.
+		{
+			const v3s16 feet = feetNode();
+			const std::vector<v3s16> stones =
+					scanReachable(feet, stone_id, 4);
+			if (!stones.empty()) {
+				std::map<std::string, u32> delta;
+				const DigOutcome outcome = digNodeAt(stones[0], 560,
+						&delta, emptyHandSlot());
+				digs++;
+				bool refused = outcome == DigOutcome::Kept;
+				for (const auto &entry : delta)
+					if (entry.first == STONE)
+						refused = false;
+				if (!refused)
+					return fail("tier0: stone gate broken — the bare "
+							"hand mined stone at the surface");
+				stone_gate_proven = true;
+				log("tier0: stone gate proven at the surface — the bare "
+						"hand is refused, the node is kept, no yield");
+			}
+		}
+
+		// --- 3a. the forest: hand-chop wood to the pickaxe recipe --------
+		// The seek/chop loops follow the proven survival_bootstrap pattern:
+		// scan for reachable trunks, walk toward the streamed nearest one,
+		// sweep the view when nothing streamed yet; a dig that yields no
+		// wood at a trunk node poisons it (a stale mirror ghost) and the
+		// loop moves on.
+		std::vector<v3s16> trunks;
+		{
+			const v3s16 walk_dirs[4] = {
+				v3s16(1, 0, 0), v3s16(0, 0, 1), v3s16(-1, 0, 0),
+				v3s16(0, 0, -1),
+			};
+			u32 stall_steps = 0;
+			for (u32 step = 0; step < 96 && trunks.empty(); step++) {
+				const v3s16 feet = feetNode();
+				trunks = scanReachable(feet, trunk_id, 4);
+				if (!trunks.empty())
+					break;
+				const v3s16 target = nearestMirrorNode(trunk_id, feet);
+				if (target.X != -32768) {
+					const v3s16 before = feet;
+					walkToward(target);
+					const v3s16 after = feetNode();
+					if (after == before) {
+						// No progress: the target is adjacent but out of
+						// reach (or stale) — detour along the leg direction
+						// to break the limit cycle.
+						if (++stall_steps >= 6) {
+							stall_steps = 0;
+							const v3s16 dir = walk_dirs[(step / 24) % 4];
+							m_pos.X += dir.X * 3 * BS;
+							m_pos.Z += dir.Z * 3 * BS;
+							sendPlayerPos();
+							pumpFor(600);
+							sendPlayerPos();
+							pumpFor(600);
+						}
+					} else {
+						stall_steps = 0;
+					}
+				} else {
+					// Nothing streamed yet: sweep the view every 2nd step
+					// and walk a 72-node leg per direction (the stream
+					// radius is ~32 nodes — a forest beyond it is only
+					// discovered by walking into it).
+					if (step % 2 == 0) {
+						for (s32 yaw : {0, 9000, 18000, 27000}) {
+							m_yaw = yaw;
+							m_pitch = 1500; // slightly up: trunk bases
+							sendPlayerPos();
+							pumpFor(120);
+							sendPlayerPos();
+							pumpFor(120);
+						}
+						m_yaw = 0;
+						trunks = scanReachable(feet, trunk_id, 4);
+						if (!trunks.empty())
+							break;
+						if (nearestMirrorNode(trunk_id, feet).X != -32768)
+							continue; // next step seeks it
+					}
+					const v3s16 dir = walk_dirs[(step / 24) % 4];
+					m_pos.X += dir.X * 3 * BS;
+					m_pos.Z += dir.Z * 3 * BS;
+					sendPlayerPos();
+					pumpFor(600);
+					sendPlayerPos();
+					pumpFor(600);
+				}
+			}
+		}
+		if (trunks.empty()) {
+			record(false, elapsedMsSince(t_start), "tier0-survival",
+					"phase=forest failure=\"no wood within the hunt "
+					"budget\"");
+			return fail("tier0: no forest near spawn (hunt budget "
+					"exhausted)");
+		}
+		log("tier0: forest found — chopping trunks");
+
+		{
+			u32 rounds = 0;
+			u32 chop_stall = 0;
+			std::vector<v3s16> poisoned;
+			while (mainItemCount(WOOD) - wood_at_join < WOOD_TARGET &&
+					rounds < 60) {
+				rounds++;
+				const v3s16 feet = feetNode();
+				std::vector<v3s16> live;
+				for (const v3s16 &p : scanReachable(feet, trunk_id, 12))
+					if (std::find(poisoned.begin(), poisoned.end(), p) ==
+							poisoned.end())
+						live.push_back(p);
+				if (live.empty()) {
+					const v3s16 target = nearestMirrorNode(trunk_id, feet,
+							true, &poisoned);
+					if (target.X == -32768)
+						break; // no streamed trunk left
+					const v3s16 before = feet;
+					walkToward(target);
+					if (feetNode() == before && ++chop_stall >= 4) {
+						// Stalled next to the target: it is a ghost (the
+						// server removed it, the mirror did not refresh) —
+						// poison it and seek the next trunk.
+						chop_stall = 0;
+						poisoned.push_back(target);
+					} else if (feetNode() != before) {
+						chop_stall = 0;
+					}
+					continue;
+				}
+				std::map<std::string, u32> delta;
+				const u32 wood_before = mainItemCount(WOOD);
+				const DigOutcome outcome =
+						digNodeAt(live[0], 560, &delta);
+				digs++;
+				// Settle the mirror so drops that land after the dig-delta
+				// window are still counted against this dig.
+				settleWood(WOOD, 700);
+				const u32 wood_held = mainItemCount(WOOD);
+				const u32 wood_gain = wood_held >= wood_before ?
+						wood_held - wood_before : 0;
+				wood_chopped += wood_gain;
+				log("tier0: chop round " + std::to_string(rounds) + " at (" +
+						std::to_string(live[0].X) + "," +
+						std::to_string(live[0].Y) + "," +
+						std::to_string(live[0].Z) + ") outcome=" +
+						(outcome == DigOutcome::Removed ? "Removed" :
+							outcome == DigOutcome::Kept ? "Kept" :
+							"Uncertain") + " wood=+" +
+						std::to_string(wood_gain) + " held=" +
+						std::to_string(wood_held));
+				if (wood_gain == 0) {
+					// Suspected ghost: the server resends dirty blocks only
+					// inside the sight cone — sweep the view and re-read the
+					// mirror before trusting it. If the node is gone there,
+					// the dig simply missed; otherwise poison it.
+					for (s32 yaw : {0, 9000, 18000, 27000}) {
+						m_yaw = yaw;
+						sendPlayerPos();
+						pumpFor(120);
+					}
+					m_yaw = 0;
+					if (parsedContentAt(live[0]) != trunk_id)
+						continue;
+					poisoned.push_back(live[0]);
+					pumpFor(800);
+				}
+			}
+			if (mainItemCount(WOOD) - wood_at_join < WOOD_TARGET) {
+				record(false, elapsedMsSince(t_start), "tier0-survival",
+						"phase=forest failure=\"not enough wood after "
+						"chopping\"");
+				return fail("tier0: chopped wood but not enough (" +
+						std::to_string(mainItemCount(WOOD) - wood_at_join) +
+						" of " + std::to_string(WOOD_TARGET) + ")");
+			}
+		}
+		// The wood feat completed on the first trunk dig.
+		if (!waitFor([this] {
+				return chatCountExact("[Factuanti] Feat: First wood") == 1;
+			}, 10000, "feat chat: First wood"))
+			return fail("tier0: the «First wood» feat chat never arrived");
+
+		// --- 3b. the wooden pickaxe (3 wood, shapeless, engine grid) -----
+		if (!craftItem(PICK, WOOD, WOOD_TARGET))
+			return fail("tier0: wooden pickaxe craft failed");
+		wood_consumed = WOOD_TARGET;
+		if (mainItemCount(PICK) != 1)
+			return fail("tier0: the crafted pickaxe is not in the "
+					"inventory");
+		if (!waitFor([this] {
+				return chatCountExact(
+						"[Factuanti] Feat: Wooden pickaxe") == 1;
+			}, 10000, "feat chat: Wooden pickaxe"))
+			return fail("tier0: the «Wooden pickaxe» feat chat never "
+					"arrived");
+		log("tier0: crafted the wooden pickaxe (" +
+				std::to_string(mainItemCount(WOOD)) + " wood left)");
+
+		// The descent looks straight down again (the forest hunt swept the
+		// view horizontally to stream the trunk bases).
+		m_pitch = 9000;
+		m_yaw = 0;
+
+		// --- 4. the bounded descent to the coal zone ----------------------
+		// Loop order: the ceiling-0 lock probe at 8 stone (the tier-1
+		// furnace craft refused — coal engagement stays gated on it so the
+		// window cannot be missed), then coal in reach (the bare-hand gate
+		// proof once, then the pickaxe mine — the raw grade yield fires
+		// M0), then the node below the feet decides the move: air/liquid
+		// falls, kept ore blocks (step around), terrain digs (the first
+		// stone node proves the pickaxe opens the stone gate when the
+		// surface proof never ran).
+		std::vector<v3s16> coal_probed; // dry coal nodes (no yield)
+		std::string phase_fail;
+		while (phase_fail.empty()) {
+			if (m_hp_zero_seen) {
+				phase_fail = "player died during the descent";
+				break;
+			}
+			if (std::chrono::steady_clock::now() > t_deadline) {
+				phase_fail = "wall-clock budget exhausted";
+				break;
+			}
+			if (digs >= MAX_DIGS) {
+				phase_fail = "dig budget exhausted";
+				break;
+			}
+			if (coal_mined)
+				break;
+			const v3s16 feet = feetNode();
+			if (feet.Y <= DEPTH_FLOOR) {
+				phase_fail = "depth floor reached with no coal";
+				break;
+			}
+
+			// (a0) The ceiling-0 lock probe (T0.1 assigns the
+			// locked-craft exact-text assertion to T0.3): with 8 stone in
+			// hand — BEFORE any coal is touched — the tier-1 furnace craft
+			// is refused server-side with the one bounded line. The grid
+			// keeps the 8 stone for the post-M0 unlock probe: the ceiling
+			// lift is observed through the real craft path (the same
+			// submit succeeds at ceiling 1). Coal engagement stays gated
+			// on this probe so the ceiling-0 window cannot be missed
+			// (deposits are kept — a skipped coal node is re-found later).
+			if (!lock_proven && mainItemCount(STONE) >= 8) {
+				const s16 src = mainSlotOf(STONE);
+				bool filled = src >= 0;
+				for (u16 i = 0; i < 8 && filled; i++) {
+					sendInventoryActionMove(playerLocation(), "main", src,
+							playerLocation(), "craft",
+							static_cast<s16>(i), 1);
+					filled = waitFor([this, i] {
+						return listCount("craft", i) >= 1;
+					}, 5000, "lock probe grid fill");
+				}
+				if (!filled) {
+					phase_fail = "lock probe: craft grid fill stalled";
+					break;
+				}
+				stone_in_grid = 8;
+				sendInventoryActionCraft(1);
+				if (!waitFor([this] {
+						return chatCountExact(kLockedLine) == 1;
+					}, 10000, "locked-craft refusal")) {
+					phase_fail = "the furnace craft was NOT refused at "
+							"ceiling 0 (the M0 lock is broken)";
+					break;
+				}
+				lock_proven = true;
+				log("tier0: ceiling-0 lock probe — the furnace craft was "
+						"refused with the exact locked line");
+				continue;
+			}
+
+			// (a) coal in reach — only after the lock probe: gate-proof
+			// with the bare hand (once), then mine the deposit with the
+			// crafted pickaxe.
+			if (lock_proven) {
+				const std::vector<v3s16> coal_nodes =
+						scanReachable(feet, coal_ore_id, 4);
+				bool progressed = false;
+				for (const v3s16 &pos : coal_nodes) {
+					if (std::find(coal_probed.begin(), coal_probed.end(),
+								pos) != coal_probed.end())
+						continue;
+					if (!ore_gate_proven) {
+						// THE ORE GATE PROOF: the bare hand cannot mine
+						// ore — the dig is refused (anti-cheat "not
+						// diggable with tool"), the deposit is kept and no
+						// raw item yields. Proven once, on the first coal
+						// node, before the pickaxe touches it.
+						std::map<std::string, u32> gate_delta;
+						const DigOutcome gate = digNodeAt(pos, 560,
+								&gate_delta, emptyHandSlot());
+						digs++;
+						bool refused = gate == DigOutcome::Kept;
+						for (const auto &entry : gate_delta)
+							if (entry.first.rfind("factuanti:raw_",
+											0) == 0)
+								refused = false;
+						if (!refused) {
+							phase_fail =
+									"ore gate broken: the bare hand mined "
+									"ore";
+							break;
+						}
+						ore_gate_proven = true;
+						log("tier0: ore gate proven — the bare hand cannot "
+								"mine ore (dig refused, deposit kept)");
+						progressed = true;
+						break; // re-scan: the kept node is still there
+					}
+					const s16 pick = ensureHotbarSlot(PICK);
+					if (pick < 0) {
+						phase_fail = "the crafted pickaxe vanished";
+						break;
+					}
+					const std::string yielded = mineOreNode(pos, 1,
+							static_cast<u16>(pick));
+					digs++;
+					coal_probed.push_back(pos);
+					if (!yielded.empty()) {
+						coal_grade_item = yielded;
+						coal_mined = true;
+						progressed = true;
+						log("tier0: coal mined (" + yielded + ") at (" +
+								std::to_string(pos.X) + "," +
+								std::to_string(pos.Y) + "," +
+								std::to_string(pos.Z) + ")");
+						break;
+					}
+					// The dig yielded nothing (a dry deposit position?):
+					// the node stays probed and the descent continues.
+					progressed = true;
+				}
+				if (!phase_fail.empty())
+					break;
+				if (progressed)
+					continue;
+			}
+
+			// (b) Movement: the node below the feet decides the next move.
+			const v3s16 below = feet + v3s16(0, -1, 0);
+			const content_t c_below = nodeContentAt(below);
+
+			if (c_below != CONTENT_IGNORE && isPassableContent(c_below)) {
+				fallPredictAndDeclare();
+				continue;
+			}
+
+			if (c_below == CONTENT_IGNORE) {
+				// Unknown: pump for the block, then (still unknown)
+				// blind-dig — the server decides and the ADDNODE/REMOVENODE
+				// mirror keeps the prediction honest.
+				pumpFor(800);
+				const content_t c2 = nodeContentAt(below);
+				if (c2 != CONTENT_IGNORE && isPassableContent(c2)) {
+					fallPredictAndDeclare();
+					continue;
+				}
+				const s16 pick = ensureHotbarSlot(PICK);
+				if (pick < 0) {
+					phase_fail = "the crafted pickaxe vanished";
+					break;
+				}
+				digNodeAt(below, 1100, nullptr, static_cast<u16>(pick));
+				digs++;
+				fallPredictAndDeclare();
+				continue;
+			}
+
+			if (isOreContent(c_below)) {
+				// A kept non-coal ore node blocks the shaft (F07 keeps the
+				// node): step around it. Coal below the feet is mined in
+				// place by the acquisition scan above.
+				if (!escapeSideways()) {
+					phase_fail =
+							"stuck on a kept ore node, both sides blocked";
+					break;
+				}
+				continue;
+			}
+
+			// Terrain below: dig it and fall into the hole. The first
+			// STONE node is also the pickaxe-opens-the-gate proof when the
+			// surface proof never ran: the bare hand is refused here first,
+			// then the pickaxe mines it.
+			{
+				std::string node_name = "?";
+				if (m_nodedef && c_below != CONTENT_IGNORE)
+					node_name = m_nodedef->get(MapNode(c_below)).name;
+				const bool is_stone =
+						node_name == STONE || node_name == "factuanti:cobble";
+				if (is_stone && !stone_gate_proven) {
+					std::map<std::string, u32> gate_delta;
+					const DigOutcome gate = digNodeAt(below, 560,
+							&gate_delta, emptyHandSlot());
+					digs++;
+					bool refused = gate == DigOutcome::Kept;
+					for (const auto &entry : gate_delta)
+						if (entry.first == STONE)
+							refused = false;
+					if (!refused) {
+						phase_fail =
+								"stone gate broken: the bare hand mined "
+								"stone";
+						break;
+					}
+					stone_gate_proven = true;
+					log("tier0: stone gate proven in the shaft — the bare "
+							"hand is refused on stone, the pickaxe opens "
+							"it");
+				}
+				const s16 pick = ensureHotbarSlot(PICK);
+				if (pick < 0) {
+					phase_fail = "the crafted pickaxe vanished";
+					break;
+				}
+				const std::map<std::string, u32> before = mainListTotals();
+				std::map<std::string, u32> delta;
+				const DigOutcome outcome = digNodeAt(below, 1100, &delta,
+						static_cast<u16>(pick));
+				digs++;
+				if (delta.empty())
+					delta = waitForMainDelta(before, 1500);
+				if (is_stone &&
+						(delta.count(STONE) != 0 ||
+								delta.count("factuanti:cobble") != 0))
+					stone_mined_with_pick = true;
+				if (outcome == DigOutcome::Removed) {
+					fallPredictAndDeclare();
+				} else {
+					log("warning: tier0 terrain dig at (" +
+							std::to_string(below.X) + "," +
+							std::to_string(below.Y) + "," +
+							std::to_string(below.Z) + ") [" + node_name +
+							"] kept/uncertain — retrying");
+				}
+			}
+		}
+
+		if (!phase_fail.empty()) {
+			const std::string detail =
+					"phase=descent wood_chopped=" +
+					std::to_string(wood_chopped) +
+					" stone_dug=" + std::to_string(m_stone_dug) +
+					" digs=" + std::to_string(digs) +
+					" depth=" + std::to_string(feetNode().Y);
+			log("tier0: descent failed: " + phase_fail);
+			record(false, elapsedMsSince(t_start), "tier0-survival",
+					detail + " failure=\"" + phase_fail + "\"");
+			if (m_srp_user)
+				srp_user_delete(static_cast<SRPUser *>(m_srp_user));
+			if (m_con)
+				m_con->Disconnect();
+			return 1;
+		}
+
+		// --- 5. M0: fired once, the ceiling lifts, the phase HUD switches -
+		// The milestone chat is the authoritative M0 signal (the server
+		// broadcasts it from the F10 milestone drain); "fires once" is the
+		// full-string count.
+		if (!waitFor([this] {
+				return chatCountExact(kM0Line) == 1;
+			}, 15000, "M0 milestone chat"))
+			return fail("tier0: the M0 milestone chat never arrived (or "
+					"did not fire exactly once)");
+		if (!waitFor([this] {
+				return chatCountExact(
+						"[Factuanti] Feat: First coal") == 1;
+			}, 10000, "feat chat: First coal"))
+			return fail("tier0: the «First coal» feat chat never arrived");
+		if (!waitFor([this] {
+				return chatCountExact(
+						"[Factuanti] Feat: First stone") == 1;
+			}, 10000, "feat chat: First stone"))
+			return fail("tier0: the «First stone» feat chat never arrived");
+
+		// The phase HUD switches to P1 (contract §7.6: the guidance phase
+		// derives from the same milestone set and never bypasses the
+		// server enforcement). At the M0 moment the completed-P1-objective
+		// count is 1/6: the coal feat is the only P1 objective done.
+		if (!waitFor([this] {
+				for (const auto &entry : m_huds)
+					if (entry.second.type == HUD_ELEM_TEXT &&
+							entry.second.text == kPhaseP1Hud)
+						return true;
+				return false;
+			}, 15000, "phase HUD P1 transition"))
+			return fail("tier0: the phase HUD never switched to P1");
+
+		// The ceiling lift, observed through the real craft path: the SAME
+		// grid (8 stone, unchanged since the refused submit) now crafts —
+		// the tier-1 recipe is unlocked at ceiling 1. The furnace is
+		// crafted, never placed or used (placement and smelting stay out
+		// of the Tier-0 gate; roadmap §1).
+		sendInventoryActionCraft(1);
+		const bool unlocked = waitFor([this] {
+			return listCount("craftresult", 0) >= 1 &&
+					listItemName("craftresult", 0) ==
+							"factuanti:furnace_mk1";
+		}, 10000, "unlocked furnace craft");
+		if (!unlocked)
+			return fail("tier0: the furnace craft stayed locked after M0 "
+					"(the ceiling did not lift)");
+		sendInventoryActionMove(playerLocation(), "craftresult", 0,
+				playerLocation(), "main", -1, 1);
+		if (!waitFor([this] {
+				return mainItemCount("factuanti:furnace_mk1") >= 1;
+			}, 10000, "furnace craft result"))
+			return fail("tier0: the crafted furnace vanished");
+		if (!waitFor([this] { return listTotal("craft") == 0; }, 5000,
+				"lock probe grid cleared"))
+			return fail("tier0: the craft grid was not consumed");
+		stone_consumed += 8;
+		stone_in_grid = 0;
+
+		// The refusal feedback fired exactly ONCE per reason (the Rust
+		// per-session dedup): the bare-hand refusals share one bounded
+		// line and the locked craft its own — both exact (no
+		// adjacent-memory suffix).
+		const u32 refusal_pickaxe = chatCountExact(kRefusalLine);
+		const u32 refusal_locked = chatCountExact(kLockedLine);
+		if (refusal_pickaxe != 1 || refusal_locked != 1)
+			return fail("tier0: refusal feedback counts wrong (pickaxe=" +
+					std::to_string(refusal_pickaxe) + " locked=" +
+					std::to_string(refusal_locked) + ", expected 1+1)");
+
+		// --- conservation (roadmap T0.3 row 4) ----------------------------
+		const u32 wood_left = mainItemCount(WOOD);
+		const u32 stone_left = mainItemCount(STONE);
+		std::string conservation_error;
+		// Wood: everything chopped was either held or consumed by the
+		// wooden pickaxe craft — the sapling chance drops are extra and
+		// never counted here.
+		if (wood_at_join + wood_chopped != wood_left + wood_consumed)
+			conservation_error = "wood conservation broken: join=" +
+					std::to_string(wood_at_join) + " chopped=" +
+					std::to_string(wood_chopped) + " left=" +
+					std::to_string(wood_left) + " consumed=" +
+					std::to_string(wood_consumed);
+		// Stone: everything the player holds was either there at join,
+		// dropped by a dig (the single accounting counter), held by the
+		// craft grid or consumed by a craft — nothing vanished or
+		// duplicated player-side.
+		if (stone_at_join + m_stone_dug !=
+				stone_left + stone_in_grid + stone_consumed)
+			conservation_error = "stone conservation broken: join=" +
+					std::to_string(stone_at_join) + " dug=" +
+					std::to_string(m_stone_dug) + " left=" +
+					std::to_string(stone_left) + " in_grid=" +
+					std::to_string(stone_in_grid) + " consumed=" +
+					std::to_string(stone_consumed);
+		// The raw coal yield: the mined grade joined the inventory.
+		if (coal_grade_item.empty() ||
+				mainItemCount(coal_grade_item) < 1)
+			conservation_error += " no raw coal yield in the inventory";
+		// The gate proofs, the tool unlock and the ceiling probe all ran.
+		if (!stone_gate_proven)
+			conservation_error += " stone gate never proven";
+		if (!ore_gate_proven)
+			conservation_error += " ore gate never proven";
+		if (!stone_mined_with_pick)
+			conservation_error += " no stone was mined with the pickaxe";
+		if (!lock_proven)
+			conservation_error += " locked-craft probe never ran";
+
+		const u64 duration_ms = elapsedMsSince(t_start);
+		const std::string detail =
+				"wood_chopped=" + std::to_string(wood_chopped) +
+				" wood_left=" + std::to_string(wood_left) +
+				" stone_dug=" + std::to_string(m_stone_dug) +
+				" stone_left=" + std::to_string(stone_left) +
+				" coal_grade='" + coal_grade_item + "'" +
+				" coal_left=" +
+				std::to_string(mainItemCount(coal_grade_item)) +
+				" digs=" + std::to_string(digs) +
+				" depth=" + std::to_string(feetNode().Y) +
+				" gates=stone+ore lock=refused->unlocked" +
+				" refusal=pickaxe:1x+locked:1x" +
+				" ceiling=1 phase=P1 furnace=1";
+		const bool pass = conservation_error.empty();
+		record(pass, duration_ms, "tier0-survival",
+				pass ? detail : detail + " error=\"" +
+						conservation_error + "\"");
+
+		if (m_srp_user)
+			srp_user_delete(static_cast<SRPUser *>(m_srp_user));
+		m_con->Disconnect();
+
+		std::cout << "driver: scenario tier0_survival "
+				<< (pass ? "PASS" : "FAIL") << " in " << duration_ms
+				<< "ms (" << detail << ")" << std::endl;
+		if (!pass)
+			std::cerr << "driver: FAIL:" << conservation_error
+					<< std::endl;
+		return pass ? 0 : 1;
 	}
 
 	// ------------------------------------------------------------------
@@ -5127,6 +5968,29 @@ private:
 		return false;
 	}
 
+	/// Chat messages containing `needle` (count).
+	u32 chatCount(const std::string &needle) const
+	{
+		u32 n = 0;
+		for (const auto &message : m_chat_messages)
+			if (message.find(needle) != std::string::npos)
+				n++;
+		return n;
+	}
+
+	/// Chat messages EQUAL to `text` (count). The T0.3 exact-text rows use
+	/// full-string equality: an adjacent-memory suffix (the FFI NUL bug
+	/// class) or a panic fragment would break the equality while a
+	/// substring search would miss it.
+	u32 chatCountExact(const std::string &text) const
+	{
+		u32 n = 0;
+		for (const auto &message : m_chat_messages)
+			if (message == text)
+				n++;
+		return n;
+	}
+
 	const MachineInvSnapshot &machineInv(const v3s16 &pos) const
 	{
 		static const MachineInvSnapshot kEmpty;
@@ -5359,6 +6223,19 @@ private:
 	u32 m_inventory_update_count = 0;
 	/// Server-pushed HUD elements added so far (guidance plan G2).
 	u32 m_hud_add_count = 0;
+	/// The parsed server-pushed HUD elements (T0.3): server id -> element
+	/// type + latest text. HUDADD inserts; HUD_STAT_TEXT/NAME changes
+	/// update the text in place (the phase HUD P0 -> P1 transition and the
+	/// objective lines are read from here).
+	struct HudRecord {
+		u8 type = 0;
+		std::string text;
+	};
+	std::map<u32, HudRecord> m_huds;
+	/// The latest formspec text per formname (the guide and tech forms are
+	/// asserted by name; m_last_formspec alone is overwritten by the later
+	/// forms of a session).
+	std::map<std::string, std::string> m_formspecs_by_name;
 	bool m_got_player_list = false;
 	std::vector<std::string> m_player_names;
 	std::vector<std::string> m_chat_messages;
@@ -5465,6 +6342,9 @@ const std::map<u16, std::string> E2EDriver::toClientCommandNames = {
 	{TOCLIENT_PLAYER_SPEED, "PLAYER_SPEED"},
 	{TOCLIENT_MEDIA_PUSH, "MEDIA_PUSH"},
 	{TOCLIENT_CHAT_MESSAGE, "CHAT_MESSAGE"},
+	{TOCLIENT_HUDADD, "HUDADD"},
+	{TOCLIENT_HUDCHANGE, "HUDCHANGE"},
+	{TOCLIENT_HUDRM, "HUDRM"},
 	{TOCLIENT_ACTIVE_OBJECT_REMOVE_ADD, "ACTIVE_OBJECT_REMOVE_ADD"},
 	{TOCLIENT_ACTIVE_OBJECT_MESSAGES, "ACTIVE_OBJECT_MESSAGES"},
 	{TOCLIENT_HP, "HP"},

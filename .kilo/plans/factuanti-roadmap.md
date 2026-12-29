@@ -5,11 +5,11 @@ re-checked and the priority matrix added:** 2026-12-28 (§3.4–§3.5). The imme
 **human-testable Tier 0 / P0 Survival session**. This file is the only actionable backlog; the
 former early-game, steam-slice, WP3-T2 and guidance remaining-work lists are merged here.
 
-**Verification baseline (2026-12-27 audit, HEAD `0fda5e8c3`):** Rust **403/403 tests passed**; the
-`factuantiserver`, `factuanti_e2e_driver` and `factuanti` targets built successfully. The latest
-recorded full E2E run predates the final guidance commits and ended with
-`driver=PASS survival=FAIL f11=PASS`; the audited HEAD therefore still needs a fresh E2E record
-before human acceptance. Re-check later working-tree edits against §3 before executing T0.0.
+**Verification baseline (2026-12-29, HEAD `4d5254324` + T0.3 working tree):** Rust **416/416
+tests passed**, `cargo fmt`/`clippy`/`audit` clean; `factuantiserver`, `factuanti_e2e_driver`
+and `factuanti` build without warnings. E2E: **`tier0_survival` PASS recorded (2026-12-29)**
+with `spike`+`cycle` green in the same run; the full-suite survival/f11 rows are re-running
+after the Q1-hook crash fix (§3.6). The human Tier 0 run (T0.4) remains the open gate.
 
 ---
 
@@ -128,9 +128,9 @@ robot, remote Moon, or true separate dimension.
 
 | Area | Current evidence | Not proven / current gap |
 |---|---|---|
-| Rust | `cd factory_rust && cargo test`: **403 passed** in this audit | `fmt`, `clippy` and `audit` must be rerun after each increment |
-| C++ | `factuantiserver`, `factuanti_e2e_driver`, `factuanti` built successfully in this audit | Rebuild after the T0 fixes; no zero-warning claim is made here |
-| Stock-protocol E2E | Historical `survival_bootstrap` PASS records exist, including 2026-12-27T19:14:17Z | Latest recorded bootstrap FAILed at 19:24:48Z; latest full summary was `survival=FAIL`; automation is repeatedly red; no fresh full run at current HEAD |
+| Rust | `cd factory_rust && cargo test`: **416 passed** (2026-12-29); `fmt`/`clippy`/`audit` clean | Rust checks must be rerun after each increment |
+| C++ | `factuantiserver`, `factuanti_e2e_driver`, `factuanti` rebuilt warning-free (2026-12-29) | — |
+| Stock-protocol E2E | **`tier0_survival` PASS recorded 2026-12-29** (fresh v6 world, seed 777, no `/give`); `spike`+`cycle` green; post-fix full-suite rerun (2026-12-29): **`survival_bootstrap` PASS (250 s)** — unblocked by the §3.6.1 crash fix — and **`f11_chains` PASS (135 s, milestones M0,M1,M3)**; historical bootstrap PASS records exist (2026-12-27) | `survival_automation` still red — the pre-existing "no buildable train geometry" signature (identical to the 2026-12-27T19:00Z rows; it `/giveme`s its components and never crafts, so the Q1 crash is not its cause) → S0. The f11 M3 stall did not reproduce in the 2026-12-29 run — intermittent; S1 stays open until the focused tests land |
 | Guidance | Join smoke rows recorded `guide=1 huds=2` | Exact text, feat completion, phase change and quest recap are not content-verified; invalid C-string pointers can garble text and crash |
 | Human acceptance | `SURVIVAL.md` and a throwaway v6 testworld exist | No recorded human Tier 0 run; no human steam run |
 | Scale/soak | Micro-benchmarks and append-path measurements exist | Real-disk/integration targets, representative scale and 72-hour soak remain |
@@ -168,8 +168,10 @@ stone), and `SURVIVAL.md` lacked the Tier 0 checklist.
 **T0.0, T0.1 and T0.2 were completed on 2026-12-28** per those decisions and verified (Rust 416
 tests, 3 C++ targets, `cargo audit` clean, E2E `spike` + `cycle` PASS with clean feat chat); the
 pre-existing `f11`/`survival` shutdown crash is bisect-proven unrelated to this work (→ S1).
-**T0.3/T0.4 remain:** no `tier0_survival` scenario exists in `util/test_factuanti_e2e.sh`; no
-human run is recorded.
+**T0.3 was completed on 2026-12-29** (§4): the `tier0_survival` scenario is wired into
+`util/test_factuanti_e2e.sh` and has a recorded PASS at the current HEAD; it also exposed and
+drove the fix of the P0 Q1-hook MoveSomewhere server crash (§3.6). **T0.4 remains:** no human
+run is recorded.
 
 User decisions recorded by the 2026-12-28 re-check (these resolved the working-tree deviations;
 the working tree was brought in line, not the spec):
@@ -189,10 +191,10 @@ acceptance gate; **HIGH** = blocks the next playable milestone or acceptance evi
 
 | # | Task | Pri | Criticality | Depends on | Status (re-check 2026-12-28) |
 |---|---|---|---|---|---|
-| 1 | T0.3 `tier0_survival` stock-protocol scenario | P0 | BLOCKER | T0.0, T0.1 (done) | Not started |
-| 2 | T0.4 Record the human Tier 0 run (§8.1 gate) | P0 | BLOCKER | T0.3 | Not started |
-| 3 | S0 Tier-1 early-game human run (no `/give`) | P1 | HIGH | T0.4 | Not started |
-| 4 | S1 F11 wave-1 proof gaps (solar/processor/circuit stalls, watered-hold) | P1 | HIGH | Tier 0 gate (§4) | Not started |
+| 1 | T0.3 `tier0_survival` stock-protocol scenario | P0 | BLOCKER | T0.0, T0.1 (done) | **Done 2026-12-29** — PASS recorded at HEAD `4d5254324` + the §3.6 crash fix; prerequisite fix included |
+| 2 | T0.4 Record the human Tier 0 run (§8.1 gate) | P0 | BLOCKER | T0.3 (done) | Not started |
+| 3 | S0 Tier-1 early-game human run (no `/give`) | P1 | HIGH | T0.4 | Not started — the bootstrap E2E now PASSes post-fix (§3.6.1); the automation scenario still fails with the pre-existing "no buildable train geometry" signature (repair/replace stays in S0) |
+| 4 | S1 F11 wave-1 proof gaps (solar/processor/circuit stalls, watered-hold) | P1 | HIGH | Tier 0 gate (§4) | Not started — `f11_chains` PASSed the 2026-12-29 rerun (M0,M1,M3); the stall is intermittent, the focused tests stay in S1 |
 | 5 | S2 Tier-1/steam real-path proofs (boiler `MEET_ADDNODE`, craft veto, ids, drill) | P1 | HIGH | S1 | Not started |
 | 6 | S3 Steam scenarios (`steam_slice` hardening + `steam_survival`) | P1 | HIGH | S1, S2, H1 | Not started |
 | 7 | S4 Steam guide section + human steam acceptance | P1 | HIGH | S0, S3 | Not started |
@@ -212,8 +214,46 @@ acceptance gate; **HIGH** = blocks the next playable milestone or acceptance evi
 | 21 | Hardening/release: scale benchmarks → 72-hour soak → final F01–F28 acceptance | P1 | HIGH | waves 18–20 | Not started |
 
 **Critical path to the first human acceptance:** T0.0 → T0.1 → T0.3 → T0.4, with T0.2 in
-parallel. T0.0–T0.2 are complete and verified (2026-12-28, §3.4/§4); the critical path now runs
-T0.3 → T0.4 → the §8.1 human gate.
+parallel. T0.0–T0.3 are complete and verified (2026-12-28/29, §3.4/§4); the critical path is
+now T0.4 → the §8.1 human gate.
+
+### 3.6 T0.3 findings and the P0 craft-take crash fix (2026-12-29)
+
+Building `tier0_survival` exposed a **P0 server crash** and one integration gap:
+
+1. **Q1-hook MoveSomewhere crash (FIXED, uncommitted at recording time).** The guidance-wave
+   Q1 quest hook (`Server::handleCommand_InventoryAction`, landed in `6ff8a3dc6`, 2026-12-28)
+   read `list->getItem(ma->to_i)` after `apply()` for every move landing in `main`/`hand`. A
+   `MoveSomewhere` action resolves its destination slot inside `apply()` and restores
+   `to_i = -1`, so the read went out of bounds (the `getItem` assert is compiled out in
+   Release) and **segfaulted the server** — on every shift-move of a crafted result, which is
+   exactly what the stock client sends (`guiFormSpecMenu.cpp` shift-move-after-craft). This is
+   the true cause of the 2026-12-28T19:57Z `survival_bootstrap` "wooden pickaxe craft failed"
+   row (the scenario crafts through the same craftresult→main take); the post-fix rerun
+   **passed bootstrap in 250 s** (2026-12-29, §3.2). The `survival_automation` reds are a
+   separate, earlier, pre-existing issue (the "no buildable train geometry" failure — it
+   `/giveme`s its components and never crafts; → S0). Fix: capture the source stack before
+   `apply`, bound the destination read, and fire `ItemCrafted` for a MoveSomewhere
+   craft-result take from the captured source; the held-count snapshot is skipped for
+   MoveSomewhere (the destination slot is unknown and the snapshot semantics are the held
+   count — the next explicit move or hand swap refreshes it). The explicit-slot path is
+   unchanged. Proven end-to-end by `tier0_survival` (its craft-result take is a
+   MoveSomewhere) and by the post-fix full-suite rerun (§3.2).
+2. **Builtin chat shadowing of the native Factuanti commands (OPEN — user decision).**
+   `builtin/game/chat.lua` eats every `/`-command it does not know ("-!- Invalid command")
+   before `Server::handleChat` reaches the native Factuanti section, so **`/factuanti_tech`
+   and `/guide` are unreachable through the stock chat path** (the native `/giveme` handler
+   is already known-shadowed by the builtin's `/giveme`). `SURVIVAL.md` documents `/guide` as
+   the player-facing guide reopen — currently broken for humans. Fixing it means changing the
+   shared chat-command path the `/give`-based scenarios depend on (native-before-Lua ordering
+   or a builtin shim), so it gets its own increment and an explicit user decision, not a
+   T0.3 opportunistic rewrite. T0.3 works around it: the ceiling is proven through the real
+   craft path — the locked-craft refusal at ceiling 0 (the exact-text assertion T0.1 assigned
+   to T0.3) and the same craft succeeding after M0.
+3. **Harness additions.** `tier0_survival` runs on a dedicated fresh v6 world (seed 777,
+   `FACTUANTI_TIER0_SEED` override, `FACTUANTI_SKIP_TIER0=1` skips); the tier0 server log is
+   `tests/factuanti_e2e_tier0_server.log` and its panic grep runs before the shutdown (the S1
+   shutdown crash happens after that point, when the cleanup trap kills the server).
 
 ---
 
@@ -241,23 +281,47 @@ Evidence: Rust 416 tests, 3 C++ targets, `cargo audit` clean. The pre-existing `
 shutdown crash is bisect-proven unrelated to this work (→ S1, §3.5). **The remaining Tier 0
 work is T0.3 + T0.4 below.**
 
-### T0.3 — Add a dedicated `tier0_survival` stock-protocol scenario
+### T0.3 — Completed (2026-12-29)
 
-**Work:** create a fresh-v6-world scenario, wired into `util/test_factuanti_e2e.sh`, that uses no
-`/give`, creative or direct FFI and asserts:
+`tier0_survival` is implemented in `src/test/factuanti_e2e_driver.cpp`, wired into
+`util/test_factuanti_e2e.sh` on a dedicated fresh v6 world (seed 777), and has a **recorded
+PASS at the current HEAD** in `tests/factuanti_e2e_results.log` (2026-12-29) with `spike` and
+`cycle` green in the same run. No `/give`, no creative, no direct FFI. The five work rows and
+how they are proven:
 
-1. Join guide form and both HUDs exist with exact, readable P0 text.
-2. Bare hand is refused on stone and ore with the new feedback.
-3. Three hand-chopped wood craft one wooden pickaxe; stone is then minable with it.
-4. A bounded descent reaches and mines coal; raw yield and wood/stone conservation hold.
-5. M0 fires once, ceiling becomes 1, the phase HUD changes to P1, and feat/milestone chat text is
-   exact — no adjacent-memory suffixes or panic output.
+1. **Join artifacts** — the guide form (`factuanti:guide`) and the guidance HUDs are asserted
+   by exact text: the phase label, the four binding objectives (wood → wooden pickaxe → stone →
+   coal/M0, with the craft-table recipe summary "3x wood at the craft grid (I)"), the
+   `(none yet)` feats recap, the `Got it!` button, the held-item IMAGE HUD and the phase TEXT
+   HUD `Phase 0 — Survival · 0/4 objectives` plus the four `· ` objective lines. The driver
+   now parses HUDADD/HUDCHANGE text and formspecs by name to assert this.
+2. **Bare-hand refusals** — the stone gate is proven at the surface when stone is in reach and
+   otherwise at the first shaft stone node; the ore gate at the first coal node. Each refusal
+   keeps the node and yields nothing, and the bounded `«Pickaxe required — bare hands cannot
+   mine stone or ore.»` line is asserted to fire **exactly once** (full-string equality — the
+   per-session dedup and the no-adjacent-memory-suffix property).
+3. **Wood → pickaxe → stone** — three hand-chopped wood craft the wooden pickaxe through the
+   engine craft grid (the result take is a MoveSomewhere — the §3.6 crash path); stone is then
+   mined with it in the shaft (`First stone` feat asserted).
+4. **Bounded descent + conservation** — depth floor -60, dig budget and a 20-minute wall-clock
+   deadline; the mined raw coal grade joins the inventory; wood (`join+chopped == left+3`) and
+   stone (`join+dug == left+grid+consumed`) identities hold.
+5. **M0 once, ceiling 1, phase P1** — the milestone chat fires exactly once (full-string); the
+   ceiling-0 lock probe (the tier-1 furnace craft refused with the exact `«Locked until M0
+   (Coal Discovery) — the ceiling lifts with your first coal.»` line — the T0.1-assigned
+   assertion) succeeds after M0 through the same craft grid (the ceiling lift observed through
+   the real craft path; the read-only tech view is unreachable via stock chat — §3.6.2); the
+   phase HUD switches to `Phase 1 — Coal & Tier-1 · 1/6 objectives`; the P0 feat lines
+   (`First wood`, `Wooden pickaxe`, `First stone`, `First coal`) are each asserted exactly
+   once. The scenario stops at M0 — no smelting or automation.
 
-Keep the existing `survival_bootstrap` and `survival_automation` as separate Tier-1 regression
-scenarios; do not expand the Tier 0 scenario into smelting or automation.
-
-**Done:** `tier0_survival` has a recorded PASS at current HEAD in
-`tests/factuanti_e2e_results.log`; `spike` and `cycle` remain green.
+Evidence row (2026-12-29, recorded harness runs): `result=PASS scenario=tier0-survival
+duration_ms≈50300 wood_chopped=3 wood_left=0 stone_dug=8-9 stone_left=0-1
+coal_grade='factuanti:raw_coal_normal' coal_left=1 digs=17-18 depth=-6..-7
+gates=stone+ore lock=refused->unlocked refusal=pickaxe:1x+locked:1x ceiling=1 phase=P1
+furnace=1` (three consecutive recorded PASS rows; the seed-777 run is reproducible, the
+deposit grade varies). The run also exposed and drove the §3.6.1 P0 crash fix (the craft take
+crashed the server before the fix).
 
 ### T0.4 — Record the human Tier 0 run
 
@@ -387,7 +451,7 @@ the approved F01–F28 pack.
 | F06 | Native crafting and survival acquisition | P0 | Full craft set and F10 gating landed | T0.4, then S0/S3/S4 |
 | F07 | Deposit authority and digging | P0 | Manual-dig/drill batch codecs landed | E3 design decisions |
 | F08 | Versioned persistence and journal | P0 | Core lifecycle landed | H3/H4/H5 |
-| F09 | Stock-client E2E harness | P0 | Tier-1 matrix and Tier-2 driver landed; latest survival rows red | T0.0/T0.3/T0.4, then H1 |
+| F09 | Stock-client E2E harness | P0 | Tier-1 matrix and Tier-2 driver landed; `tier0_survival` PASS recorded 2026-12-29 | T0.4, then H1 |
 | F10 | Progression and enforced unlocks | P1 | Rule engine and enforcement landed | Human feedback in T0.1; crash matrix in H3 |
 | F11 | Recipe capacity and production chains | P1 | Wave-1 format/core and partial real-bridge proof landed | S1; fluid execution with F21 |
 | F12 | Inserters and underground belts/pipes | P1 | Not started | Factory-depth wave |
@@ -407,7 +471,7 @@ the approved F01–F28 pack.
 | F26 | Hydroelectric power | P1 | Not started; natural water exists | World-systems wave |
 | F27 | Plasma fusion and rocket engine | P1 | Not started; mandatory for F19 | After F18 |
 | F28 | Radiation and hazmat protection | P1 | Not started | Alongside nuclear chain |
-| G | Phase guidance, feats and machine access (workstream) | P1 | Core, wiring and guide landed; FFI/content verification red | T0.0–T0.3, then E4 |
+| G | Phase guidance, feats and machine access (workstream) | P1 | Core, wiring and guide landed; FFI stabilized (T0.0) and Tier-0 content verified (T0.3); the Q1-hook MoveSomewhere crash is fixed (§3.6) | T0.4, then E4 |
 
 ---
 
