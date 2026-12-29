@@ -346,7 +346,9 @@ bool factory_machine_set_owner(FactoryHandle *handle, int16_t x, int16_t y,
 		int16_t z, const char *player);
 bool factory_machine_set_access(FactoryHandle *handle, int16_t x, int16_t y,
 		int16_t z, uint8_t access);
-// Leaked C string (process lifetime, rare call): copy before the next call.
+// Thread-local arena (T0.0 bounded ownership): the returned string is valid
+// until the next call of this function on this thread; copy before the next
+// call. Empty = unowned. Never freed per call.
 const char *factory_machine_owner(FactoryHandle *handle, int16_t x,
 		int16_t y, int16_t z);
 // Access-aware formspec for an acting player (null = hidden by `Private`).
@@ -361,7 +363,9 @@ struct QuestCompletionPod {
 	const uint16_t *ids;
 	const char *const *titles;
 };
-// Leaked pod (process lifetime, rare call): copy before the next call.
+// Thread-local arena (T0.0 bounded ownership): the pod and its contents are
+// valid until the next call of this function on this thread; copy before the
+// next call. Rare call (completions are event-driven). Never freed per call.
 const QuestCompletionPod *factory_quest_drain_completions(
 		FactoryHandle *handle);
 
@@ -380,6 +384,9 @@ struct ObjectiveListPod {
 	const char *const *texts;
 	const uint8_t *done;
 };
+// Thread-local arena (T0.0 bounded ownership): the pod and its contents are
+// valid until the next call of this function on this thread; copy before the
+// next call. Never freed per call.
 const ObjectiveListPod *factory_guidance_objective_list(FactoryHandle *handle,
 		const char *player);
 struct QuestListPod {
@@ -387,8 +394,25 @@ struct QuestListPod {
 	const uint16_t *ids;
 	const char *const *titles;
 };
+// Thread-local arena (T0.0 bounded ownership): the pod and its contents are
+// valid until the next call of this function on this thread; copy before the
+// next call. Rare call (recap path). Never freed per call.
 const QuestListPod *factory_quest_completed_list(FactoryHandle *handle,
 		const char *player);
+
+// --- T0.1 : refusal feedback (Rust-owned text + once-per-session dedup) -----
+// Reason codes passed to factory_refusal_feedback (mirror the Rust
+// REFUSAL_* constants in sim/guidance.rs).
+#define FACTUANTI_REFUSAL_PICKAXE_REQUIRED 0
+#define FACTUANTI_REFUSAL_LOCKED 1
+#define FACTUANTI_REFUSAL_INVENTORY_VETO 2
+// The static chat text for a refusal reason, or null when the reason is
+// unknown or already delivered to this player this session (Rust dedups; the
+// bridge only presents the line). The pointer is a static NUL-terminated
+// string (process lifetime): copy before use, never free. Null handle fails
+// closed to null.
+const char *factory_refusal_feedback(FactoryHandle *handle, const char *player,
+		uint8_t reason);
 
 // --- Phase 5c : generic command transport (F02) ---
 // Callback delivering a command response; each string is null when absent.
@@ -750,6 +774,11 @@ public:
 	/// The current phase's objectives with done flags (HUD tracker).
 	std::vector<std::pair<std::string, bool>> guidanceObjectives(
 			const std::string &player) const;
+	/// T0.1 refusal feedback: the chat text to send for a refusal reason, or
+	/// the empty string when the reason is unknown or already delivered to
+	/// this player this session (Rust-owned dedup; empty = send nothing).
+	std::string refusalFeedback(const std::string &player,
+			uint8_t reason) const;
 
 	// === Phase 5 : formspecs UI ============================================
 

@@ -340,3 +340,167 @@ fn production_credit_attributes_to_the_machine_owner() {
     assert!(completions.iter().any(|(p, _)| p == "alice"));
     assert!(completions.iter().any(|(p, _)| p == "bob"));
 }
+
+#[test]
+fn p0_objective_order_is_binding() {
+    // Roadmap decision 2026-12-28: the P0 sequence is wood -> wooden pickaxe
+    // -> stone -> coal/M0. The pickaxe objective (quest 11) MUST precede
+    // "Mine stone" (quest 1) because the stone gate requires the pickaxe.
+    let p0 = guidance::PHASE_OBJECTIVES[0];
+    let done: Vec<_> = p0.iter().map(|o| o.done).collect();
+    assert_eq!(
+        done,
+        vec![
+            guidance::ObjectiveDone::Quest(0),     // Chop wood
+            guidance::ObjectiveDone::Quest(11),    // Craft a wooden pickaxe
+            guidance::ObjectiveDone::Quest(1),     // Mine stone
+            guidance::ObjectiveDone::Milestone(0), // Descend and discover coal (M0)
+        ],
+        "P0 order is binding: the pickaxe precedes 'Mine stone'"
+    );
+}
+
+#[test]
+fn craft_objectives_carry_registry_recipe_summary() {
+    // The craft-backed objectives source their recipe summary from the shipped
+    // craft table (not a baked-in string), so the guide never drifts from the
+    // balance and the format is consistent across P0/P1.
+    let sim = make_sim();
+    let pickaxe = &guidance::PHASE_OBJECTIVES[0][1];
+    assert_eq!(
+        guidance::objective_display_text(&sim, pickaxe),
+        "Craft a wooden pickaxe — 3x wood at the craft grid (I)"
+    );
+    let p1 = guidance::PHASE_OBJECTIVES[1];
+    assert_eq!(
+        guidance::objective_display_text(&sim, &p1[1]),
+        "Craft a furnace — 8x stone at the craft grid (I)"
+    );
+    assert_eq!(
+        guidance::objective_display_text(&sim, &p1[2]),
+        "Craft a generator — 9x stone at the craft grid (I)"
+    );
+    // A milestone-backed objective (M0) carries no recipe suffix.
+    let coal = &guidance::PHASE_OBJECTIVES[0][3];
+    assert_eq!(
+        guidance::objective_display_text(&sim, coal),
+        "Descend and discover coal (M0)"
+    );
+}
+
+#[test]
+fn every_objective_maps_to_a_defined_feat_or_milestone() {
+    // Fail-closed content contract: every objective's Quest(id) resolves to a
+    // defined feat and every Milestone(id) to a defined milestone, so the
+    // guide can never reference a missing completion source (T0.1 P1 check).
+    let sim = make_sim();
+    let defs = sim.quest_defs();
+    let milestones = crate::content::progression::load_milestones();
+    for (phase, objectives) in guidance::PHASE_OBJECTIVES.iter().enumerate() {
+        for obj in objectives.iter() {
+            match obj.done {
+                guidance::ObjectiveDone::Quest(id) => assert!(
+                    defs.iter().any(|d| d.id == id),
+                    "phase {phase}: objective references undefined feat {id}"
+                ),
+                guidance::ObjectiveDone::Milestone(id) => assert!(
+                    milestones.iter().any(|m| m.id == id),
+                    "phase {phase}: objective references undefined milestone {id}"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn refusal_feedback_is_deduped_per_reason_per_session() {
+    let mut sim = make_sim();
+    sim.guidance_join("alice");
+    // First delivery of each reason returns its text.
+    let pick = sim
+        .refusal_feedback("alice", guidance::REFUSAL_PICKAXE_REQUIRED)
+        .expect("first pickaxe refusal is delivered");
+    assert!(!pick.is_empty());
+    assert_eq!(pick.last(), Some(&0u8), "the text is NUL-terminated");
+    let locked = sim
+        .refusal_feedback("alice", guidance::REFUSAL_LOCKED)
+        .expect("first locked refusal is delivered");
+    assert!(!locked.is_empty());
+    // A second call for the SAME reason this session is suppressed (no spam).
+    assert!(
+        sim.refusal_feedback("alice", guidance::REFUSAL_PICKAXE_REQUIRED)
+            .is_none(),
+        "the same reason is delivered at most once per session"
+    );
+    assert!(
+        sim.refusal_feedback("alice", guidance::REFUSAL_LOCKED)
+            .is_none(),
+        "the same reason is delivered at most once per session"
+    );
+    // A different player has an independent dedup set.
+    sim.guidance_join("bob");
+    assert!(
+        sim.refusal_feedback("bob", guidance::REFUSAL_PICKAXE_REQUIRED)
+            .is_some(),
+        "another player is told independently"
+    );
+    // An unknown reason fails closed.
+    assert!(
+        sim.refusal_feedback("alice", 200).is_none(),
+        "an unknown reason fails closed"
+    );
+}
+
+#[test]
+fn refusal_feedback_resets_on_rejoin() {
+    let mut sim = make_sim();
+    sim.guidance_join("alice");
+    assert!(sim
+        .refusal_feedback("alice", guidance::REFUSAL_PICKAXE_REQUIRED)
+        .is_some());
+    assert!(sim
+        .refusal_feedback("alice", guidance::REFUSAL_PICKAXE_REQUIRED)
+        .is_none());
+    // A (re)join starts a fresh feedback session: the reason is deliverable
+    // again at most once in the new session.
+    sim.guidance_join("alice");
+    assert!(
+        sim.refusal_feedback("alice", guidance::REFUSAL_PICKAXE_REQUIRED)
+            .is_some(),
+        "a rejoin resets the dedup for a fresh session"
+    );
+    assert!(sim
+        .refusal_feedback("alice", guidance::REFUSAL_PICKAXE_REQUIRED)
+        .is_none());
+}
+
+#[test]
+fn refusal_texts_match_the_shipped_strings() {
+    // The exact chat texts (T0.1): pin them so a drift is caught.
+    assert_eq!(
+        std::str::from_utf8(
+            &guidance::refusal_text_cstr(guidance::REFUSAL_PICKAXE_REQUIRED)
+                [..guidance::refusal_text_cstr(guidance::REFUSAL_PICKAXE_REQUIRED).len() - 1]
+        )
+        .unwrap(),
+        "Pickaxe required — bare hands cannot mine stone or ore."
+    );
+    assert_eq!(
+        std::str::from_utf8(
+            &guidance::refusal_text_cstr(guidance::REFUSAL_LOCKED)
+                [..guidance::refusal_text_cstr(guidance::REFUSAL_LOCKED).len() - 1]
+        )
+        .unwrap(),
+        "Locked until M0 (Coal Discovery) — the ceiling lifts with your first coal."
+    );
+    assert_eq!(
+        std::str::from_utf8(
+            &guidance::refusal_text_cstr(guidance::REFUSAL_INVENTORY_VETO)
+                [..guidance::refusal_text_cstr(guidance::REFUSAL_INVENTORY_VETO).len() - 1]
+        )
+        .unwrap(),
+        "Inventory edit refused — machine output lists are read-only."
+    );
+    // An unknown reason is the empty (fail-closed) slice.
+    assert!(guidance::refusal_text_cstr(200).is_empty());
+}

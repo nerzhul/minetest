@@ -27,19 +27,24 @@ pub struct PhaseObjective {
 
 /// Phase objectives, indexed by phase (0 = survival … 5 = later waves).
 pub const PHASE_OBJECTIVES: [&[PhaseObjective]; 6] = [
-    // P0 — Survival: wood, stone, the pickaxe gate, the first craft.
+    // P0 — Survival: wood, the pickaxe craft, the stone gate, the first coal.
+    // The order is binding (roadmap decision 2026-12-28): wood -> wooden
+    // pickaxe -> stone -> coal/M0. The pickaxe objective precedes "Mine
+    // stone" because the stone gate requires the pickaxe; the craft-backed
+    // objectives carry no baked-in recipe hint — `objective_display_text`
+    // sources it from the craft table so the guide never drifts.
     &[
         PhaseObjective {
             text: "Chop wood — punch a tree trunk by hand",
             done: ObjectiveDone::Quest(0),
         },
         PhaseObjective {
-            text: "Mine stone — equip the pickaxe, mine a stone block",
-            done: ObjectiveDone::Quest(1),
+            text: "Craft a wooden pickaxe",
+            done: ObjectiveDone::Quest(11),
         },
         PhaseObjective {
-            text: "Craft a wooden pickaxe — 3 wood at the craft grid (I)",
-            done: ObjectiveDone::Quest(11),
+            text: "Mine stone — equip the pickaxe, mine a stone block",
+            done: ObjectiveDone::Quest(1),
         },
         PhaseObjective {
             text: "Descend and discover coal (M0)",
@@ -53,7 +58,7 @@ pub const PHASE_OBJECTIVES: [&[PhaseObjective]; 6] = [
             done: ObjectiveDone::Quest(2),
         },
         PhaseObjective {
-            text: "Craft a furnace — 8 stone at the craft grid (I)",
+            text: "Craft a furnace",
             done: ObjectiveDone::Quest(14),
         },
         PhaseObjective {
@@ -126,10 +131,49 @@ pub fn phase_name_cstr(phase: u8) -> &'static [u8] {
     NAMES[if phase < 6 { phase as usize } else { 5 }]
 }
 
+/// Refusal-feedback reason codes (T0.1): the values the C++ bridge passes to
+/// `factory_refusal_feedback`. Rust owns the text and the once-per-session
+/// dedup; the bridge only presents the returned chat line.
+pub const REFUSAL_PICKAXE_REQUIRED: u8 = 0;
+pub const REFUSAL_LOCKED: u8 = 1;
+pub const REFUSAL_INVENTORY_VETO: u8 = 2;
+
+/// The refusal-feedback chat texts as NUL-terminated static byte strings (the
+/// FFI boundary must hand over terminated strings). An unknown reason maps to
+/// the empty slice, which `FactorySim::refusal_feedback` treats as fail-closed.
+pub fn refusal_text_cstr(reason: u8) -> &'static [u8] {
+    match reason {
+        REFUSAL_PICKAXE_REQUIRED => {
+            b"Pickaxe required \xe2\x80\x94 bare hands cannot mine stone or ore.\0"
+        }
+        REFUSAL_LOCKED => {
+            b"Locked until M0 (Coal Discovery) \xe2\x80\x94 the ceiling lifts with your first coal.\0"
+        }
+        REFUSAL_INVENTORY_VETO => {
+            b"Inventory edit refused \xe2\x80\x94 machine output lists are read-only.\0"
+        }
+        _ => b"",
+    }
+}
+
+/// Pretty item name for the player-facing guide: the `factuanti:` namespace
+/// prefix removed and `_` -> space (the same convention as the logistics
+/// dropdowns). Item names are `[a-z0-9_]`, so the result is formspec-safe
+/// (no `]`, `;` or `,`).
+fn pretty_item_name(name: &str) -> String {
+    name.strip_prefix("factuanti:")
+        .unwrap_or(name)
+        .replace('_', " ")
+        .to_string()
+}
+
 /// The display text of an objective: craft-backed objectives carry their
-/// recipe summary (inputs + counts) straight from the recipe registry, so
-/// the guide never drifts from the shipped balance ("9 stone at the craft
-/// grid"), whatever the table says.
+/// recipe summary (inputs + counts) straight from the shipped player-craft
+/// table — the same source the engine registers the craft-grid recipes from —
+/// so the guide never drifts from the balance ("3x wood at the craft grid
+/// (I)"), whatever the static objective text says. Player crafts are NOT in
+/// the machine-recipe registry, so the craft table is the only correct
+/// source for them.
 pub fn objective_display_text(sim: &super::FactorySim, obj: &PhaseObjective) -> String {
     let ObjectiveDone::Quest(id) = obj.done else {
         return obj.text.to_string();
@@ -140,20 +184,17 @@ pub fn objective_display_text(sim: &super::FactorySim, obj: &PhaseObjective) -> 
     let crate::content::quests::QuestKind::ItemCrafted(item) = def.kind else {
         return obj.text.to_string();
     };
-    let Some(recipe) = sim
-        .recipes()
-        .all()
-        .iter()
-        .find(|r| r.outputs.iter().any(|o| o.item == item))
+    let item_name = crate::content::item_registry().id_to_name(item);
+    let Some(craft) = crate::content::crafts::load_all_crafts()
+        .into_iter()
+        .find(|c| c.output == item_name)
     else {
         return obj.text.to_string();
     };
-    let names = crate::content::item_registry();
-    let parts: Vec<String> = recipe
+    let parts: Vec<String> = craft
         .inputs
         .iter()
-        .filter(|s| s.is_used())
-        .map(|s| format!("{}x {}", s.count, names.id_to_name(s.item)))
+        .map(|(name, count)| format!("{}x {}", count, pretty_item_name(name)))
         .collect();
     if parts.is_empty() {
         return obj.text.to_string();

@@ -9714,13 +9714,44 @@ pub struct GuidanceStatePod {
     pub obj_total: u32,
 }
 
-/// Completed-feat list pod (leaked per call — the recap path is rare: join,
-/// guide-form open, phase change).
+/// Completed-feat list pod (by reference): the recap path is rare (join,
+/// guide-form open, phase change). The pod and its contents live in a
+/// thread-local arena (T0.0 bounded ownership) — see `QuestListBuf`.
 #[repr(C)]
 pub struct QuestListPod {
     pub count: u32,
     pub ids: *const u16,
     pub titles: *const *const std::os::raw::c_char,
+}
+
+/// Thread-local reusable storage for [`QuestListPod`]. Refilled (capacity
+/// kept) on every call, so memory is bounded by the largest payload seen and
+/// never leaks per call. The returned pod pointer stays valid until the next
+/// call of the same function on this thread; the C++ bridge copies the
+/// contents before any further call.
+struct QuestListBuf {
+    /// Keeps the title `CString`s alive (their heap buffers back the pointers
+    /// in `title_ptrs`; `Vec` growth moves the `CString` values but never the
+    /// heap buffers they point at).
+    titles: Vec<std::ffi::CString>,
+    title_ptrs: Vec<*const std::os::raw::c_char>,
+    ids: Vec<u16>,
+    pod: QuestListPod,
+}
+
+thread_local! {
+    static QUEST_LIST_BUF: std::cell::RefCell<QuestListBuf> = const {
+        std::cell::RefCell::new(QuestListBuf {
+            titles: Vec::new(),
+            title_ptrs: Vec::new(),
+            ids: Vec::new(),
+            pod: QuestListPod {
+                count: 0,
+                ids: std::ptr::null(),
+                titles: std::ptr::null(),
+            },
+        })
+    };
 }
 
 fn ffi_cstr_to_string(ptr: *const std::os::raw::c_char) -> String {
@@ -9741,8 +9772,10 @@ fn guidance_pod(sim: &FactorySim, player: &str) -> GuidanceStatePod {
     }
 }
 
-/// Objective list pod (leaked per call): the current phase's objectives with
-/// their done flags — the guide form and recap render them.
+/// Objective list pod (by reference): the current phase's objectives with
+/// their done flags — the guide form and recap render them. The pod and its
+/// contents live in a thread-local arena (T0.0 bounded ownership) — see
+/// `ObjectiveListBuf`.
 #[repr(C)]
 pub struct ObjectiveListPod {
     pub count: u32,
@@ -9750,15 +9783,44 @@ pub struct ObjectiveListPod {
     pub done: *const u8,
 }
 
+/// Thread-local reusable storage for [`ObjectiveListPod`] (T0.0 bounded
+/// ownership): refilled with capacity kept on every call, so memory is bounded
+/// by the largest payload seen and never leaks per call. The returned pod
+/// pointer stays valid until the next call of the same function on this
+/// thread; the C++ bridge copies the contents before any further call.
+struct ObjectiveListBuf {
+    /// Keeps the objective-text `CString`s alive (their heap buffers back the
+    /// pointers in `text_ptrs`; `Vec` growth moves the `CString` values but
+    /// never the heap buffers they point at).
+    strings: Vec<std::ffi::CString>,
+    text_ptrs: Vec<*const std::os::raw::c_char>,
+    done: Vec<u8>,
+    pod: ObjectiveListPod,
+}
+
+thread_local! {
+    static OBJECTIVE_LIST_BUF: std::cell::RefCell<ObjectiveListBuf> = const {
+        std::cell::RefCell::new(ObjectiveListBuf {
+            strings: Vec::new(),
+            text_ptrs: Vec::new(),
+            done: Vec::new(),
+            pod: ObjectiveListPod {
+                count: 0,
+                texts: std::ptr::null(),
+                done: std::ptr::null(),
+            },
+        })
+    };
+}
+
 /// The item id the player currently holds (0 = none), fed by hand-swap
+/// events — the bridge cross-checks it against the native wield stack.
+/// Returns by value; nothing is allocated for the caller.
 ///
 /// # Safety
 /// `handle` must come from `factory_init()` and must not have already been
 /// freed (null fails closed). `player` must be a NUL-terminated C string
-/// valid for the call (null fails closed). Any returned pod pointer is
-/// owned by the caller and must not be freed (process-lifetime leak by
-/// contract, like the milestone messages).
-/// events — the bridge cross-checks it against the native wield stack.
+/// valid for the call (null fails closed).
 #[no_mangle]
 pub unsafe extern "C" fn factory_quest_held(
     handle: *mut FactoryHandle,
@@ -9777,14 +9839,15 @@ pub unsafe extern "C" fn factory_quest_held(
     .unwrap_or(0)
 }
 
+/// The objectives of the player's current phase with done flags.
 ///
 /// # Safety
 /// `handle` must come from `factory_init()` and must not have already been
 /// freed (null fails closed). `player` must be a NUL-terminated C string
-/// valid for the call (null fails closed). Any returned pod pointer is
-/// owned by the caller and must not be freed (process-lifetime leak by
-/// contract, like the milestone messages).
-/// The objectives of the player's current phase with done flags.
+/// valid for the call (null fails closed). The returned pod points into a
+/// thread-local arena (T0.0 bounded ownership): it stays valid until the next
+/// call of this function on this thread and must not be freed; the caller
+/// copies its contents before making the next call.
 #[no_mangle]
 pub unsafe extern "C" fn factory_guidance_objective_list(
     handle: *mut FactoryHandle,
@@ -9794,44 +9857,60 @@ pub unsafe extern "C" fn factory_guidance_objective_list(
     let Some(sim) = sim_lock(handle) else {
         return std::ptr::null_mut();
     };
-    let view = sim.guidance_view(&player);
-    let completed = sim.quest_book_completed(&player);
-    let objectives = crate::sim::guidance::PHASE_OBJECTIVES[view.phase as usize];
-    let mut texts: Vec<*const std::os::raw::c_char> = Vec::with_capacity(objectives.len());
-    let mut done: Vec<u8> = Vec::with_capacity(objectives.len());
-    for obj in objectives {
-        // NUL-terminated: `str::as_ptr` does NOT guarantee a terminator and
-        // the C++ side would read past the end into adjacent memory.
-        // Craft-backed objectives carry their recipe summary (the same
-        // display text the guide form renders).
-        let text = crate::sim::guidance::objective_display_text(&sim, obj);
-        let cs = std::ffi::CString::new(text).unwrap_or_default();
-        texts.push(Box::leak(cs.into_boxed_c_str()).as_ptr());
-        let is_done = match obj.done {
-            crate::sim::guidance::ObjectiveDone::Quest(id) => completed.contains(&id),
-            crate::sim::guidance::ObjectiveDone::Milestone(id) => sim.is_milestone_completed(id),
-        };
-        done.push(u8::from(is_done));
-    }
-    let pod = Box::new(ObjectiveListPod {
-        count: done.len() as u32,
-        texts: Box::leak(texts.into_boxed_slice()).as_ptr(),
-        done: Box::leak(done.into_boxed_slice()).as_ptr(),
-    });
-    Box::into_raw(pod)
+    catch_unwind(AssertUnwindSafe(|| {
+        let view = sim.guidance_view(&player);
+        let completed = sim.quest_book_completed(&player);
+        let objectives = crate::sim::guidance::PHASE_OBJECTIVES[view.phase as usize];
+        OBJECTIVE_LIST_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            // Refill keeping capacity: the arena grows only when a larger phase
+            // arrives and never leaks per call (T0.0 bounded ownership).
+            buf.strings.clear();
+            buf.text_ptrs.clear();
+            buf.done.clear();
+            buf.strings.reserve(objectives.len());
+            buf.text_ptrs.reserve(objectives.len());
+            buf.done.reserve(objectives.len());
+            for obj in objectives {
+                // NUL-terminated: `str::as_ptr` does NOT guarantee a terminator and
+                // the C++ side would read past the end into adjacent memory.
+                // Craft-backed objectives carry their recipe summary (the same
+                // display text the guide form renders). The heap buffer behind
+                // `cs.as_ptr()` outlives the move into `strings`, so the pointer
+                // stays valid.
+                let text = crate::sim::guidance::objective_display_text(&sim, obj);
+                let cs = std::ffi::CString::new(text).unwrap_or_default();
+                buf.text_ptrs.push(cs.as_ptr());
+                buf.strings.push(cs);
+                let is_done = match obj.done {
+                    crate::sim::guidance::ObjectiveDone::Quest(id) => completed.contains(&id),
+                    crate::sim::guidance::ObjectiveDone::Milestone(id) => {
+                        sim.is_milestone_completed(id)
+                    }
+                };
+                buf.done.push(u8::from(is_done));
+            }
+            buf.pod = ObjectiveListPod {
+                count: buf.done.len() as u32,
+                texts: buf.text_ptrs.as_ptr(),
+                done: buf.done.as_ptr(),
+            };
+            &buf.pod as *const ObjectiveListPod as *mut ObjectiveListPod
+        })
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Push a gameplay event for a player; returns the number of feats newly
 /// completed. kind: 0 = node dug (name), 1 = node placed (name),
 /// 2 = item crafted (id, count), 3 = inventory snapshot (id, count),
+/// 4 = hand swap (id). Unknown kinds fail closed (0). Returns by value;
+/// nothing is allocated for the caller.
 ///
 /// # Safety
 /// `handle` must come from `factory_init()` and must not have already been
 /// freed (null fails closed). `player` must be a NUL-terminated C string
-/// valid for the call (null fails closed). Any returned pod pointer is
-/// owned by the caller and must not be freed (process-lifetime leak by
-/// contract, like the milestone messages).
-/// 4 = hand swap (id). Unknown kinds fail closed (0).
+/// valid for the call (null fails closed).
 #[no_mangle]
 pub unsafe extern "C" fn factory_quest_event(
     handle: *mut FactoryHandle,
@@ -9865,14 +9944,13 @@ pub unsafe extern "C" fn factory_quest_event(
         .unwrap_or(0)
 }
 
+/// Join a player to the quest book; returns the initial guidance view by
+/// value; nothing is allocated for the caller.
 ///
 /// # Safety
 /// `handle` must come from `factory_init()` and must not have already been
 /// freed (null fails closed). `player` must be a NUL-terminated C string
-/// valid for the call (null fails closed). Any returned pod pointer is
-/// owned by the caller and must not be freed (process-lifetime leak by
-/// contract, like the milestone messages).
-/// Join a player to the quest book; returns the initial guidance view.
+/// valid for the call (null fails closed).
 #[no_mangle]
 pub unsafe extern "C" fn factory_guidance_join(
     handle: *mut FactoryHandle,
@@ -9897,14 +9975,13 @@ pub unsafe extern "C" fn factory_guidance_join(
     })
 }
 
+/// The current guidance view of a player (phase + objective progress),
+/// returned by value; nothing is allocated for the caller.
 ///
 /// # Safety
 /// `handle` must come from `factory_init()` and must not have already been
 /// freed (null fails closed). `player` must be a NUL-terminated C string
-/// valid for the call (null fails closed). Any returned pod pointer is
-/// owned by the caller and must not be freed (process-lifetime leak by
-/// contract, like the milestone messages).
-/// The current guidance view of a player (phase + objective progress).
+/// valid for the call (null fails closed).
 #[no_mangle]
 pub unsafe extern "C" fn factory_guidance_state(
     handle: *mut FactoryHandle,
@@ -9925,16 +10002,47 @@ pub unsafe extern "C" fn factory_guidance_state(
     })
 }
 
-/// The completed-feat ids + titles of a player (guide-form recap list).
-/// The pod and its id vector are leaked for the process lifetime (the recap
+/// T0.1 refusal feedback: the static chat text for a refusal reason, or null
+/// when the reason is unknown or already delivered to this player this
+/// session (Rust-owned once-per-reason dedup; the bridge only presents the
+/// line). The returned pointer is a static NUL-terminated string with process
+/// lifetime: never free it; the caller copies it before use.
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have been freed (null
+/// fails closed to null). `player` must be a NUL-terminated C string valid for
+/// the call. `reason` is a `REFUSAL_*` code; an unknown code fails closed to
+/// null.
+#[no_mangle]
+pub unsafe extern "C" fn factory_refusal_feedback(
+    handle: *mut FactoryHandle,
+    player: *const std::os::raw::c_char,
+    reason: u8,
+) -> *const std::os::raw::c_char {
+    let player = ffi_cstr_to_string(player);
+    let Some(mut sim) = sim_lock(handle) else {
+        return std::ptr::null();
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        match sim.refusal_feedback(&player, reason) {
+            Some(text) => text.as_ptr() as *const std::os::raw::c_char,
+            None => std::ptr::null(),
+        }
+    }))
+    .unwrap_or(std::ptr::null())
+}
+
+/// The completed-feat ids + titles of a player (guide-form recap list). The
+/// recap path is rare (join, guide-form open, phase change). The pod and its
+/// contents live in a thread-local arena (T0.0 bounded ownership).
 ///
 /// # Safety
 /// `handle` must come from `factory_init()` and must not have already been
 /// freed (null fails closed). `player` must be a NUL-terminated C string
-/// valid for the call (null fails closed). Any returned pod pointer is
-/// owned by the caller and must not be freed (process-lifetime leak by
-/// contract, like the milestone messages).
-/// path is rare: join, guide-form open, phase change).
+/// valid for the call (null fails closed). The returned pod points into a
+/// thread-local arena: it stays valid until the next call of this function on
+/// this thread and must not be freed; the caller copies its contents before
+/// making the next call.
 #[no_mangle]
 pub unsafe extern "C" fn factory_quest_completed_list(
     handle: *mut FactoryHandle,
@@ -9944,27 +10052,50 @@ pub unsafe extern "C" fn factory_quest_completed_list(
     let Some(sim) = sim_lock(handle) else {
         return std::ptr::null_mut();
     };
-    let completed =
-        catch_unwind(AssertUnwindSafe(|| sim.quest_book_completed(&player))).unwrap_or_default();
-    let defs = sim.quest_defs();
-    let mut titles: Vec<*const std::os::raw::c_char> = Vec::with_capacity(completed.len());
-    for id in &completed {
-        let title = defs.iter().find(|d| d.id == *id).map(|d| {
-            let cs = std::ffi::CString::new(d.title).unwrap_or_default();
-            Box::leak(cs.into_boxed_c_str()).as_ptr()
-        });
-        titles.push(title.unwrap_or(std::ptr::null()));
-    }
-    let ids: Vec<u16> = completed;
-    let pod = Box::new(QuestListPod {
-        count: ids.len() as u32,
-        ids: Box::leak(ids.into_boxed_slice()).as_ptr(),
-        titles: Box::leak(titles.into_boxed_slice()).as_ptr(),
-    });
-    Box::into_raw(pod)
+    catch_unwind(AssertUnwindSafe(|| {
+        let completed = sim.quest_book_completed(&player);
+        let defs = sim.quest_defs();
+        QUEST_LIST_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            // Refill keeping capacity (T0.0 bounded ownership): the arena
+            // grows only when a larger recap arrives and never leaks per call.
+            buf.titles.clear();
+            buf.title_ptrs.clear();
+            buf.ids.clear();
+            buf.titles.reserve(completed.len());
+            buf.title_ptrs.reserve(completed.len());
+            buf.ids.reserve(completed.len());
+            for id in &completed {
+                buf.ids.push(*id);
+                match defs.iter().find(|d| d.id == *id) {
+                    Some(def) => {
+                        let cs = std::ffi::CString::new(def.title).unwrap_or_default();
+                        // The heap buffer behind `cs.as_ptr()` outlives the
+                        // move into `titles`, so the pointer stays valid.
+                        buf.title_ptrs.push(cs.as_ptr());
+                        buf.titles.push(cs);
+                    }
+                    // A completed id with no matching def fails closed to a
+                    // null title (the C++ side renders null as "").
+                    None => buf.title_ptrs.push(std::ptr::null()),
+                }
+            }
+            buf.pod = QuestListPod {
+                count: buf.ids.len() as u32,
+                ids: buf.ids.as_ptr(),
+                titles: buf.title_ptrs.as_ptr(),
+            };
+            &buf.pod as *const QuestListPod as *mut QuestListPod
+        })
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Whether a machine record exists at `pos` (self-heal probe).
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have been freed (null
+/// fails closed to 0). Returns by value; nothing is allocated for the caller.
 #[no_mangle]
 pub unsafe extern "C" fn factory_machine_exists(
     handle: *mut FactoryHandle,
@@ -9992,6 +10123,12 @@ thread_local! {
 }
 
 /// Builds the join/refresh guide formspec of a player (null on failure).
+///
+/// # Safety
+/// `handle` must come from `factory_init()` and must not have been freed (null
+/// fails closed to null). `player` must be a NUL-terminated C string valid for
+/// the call (null fails closed). The returned pointer is a thread-local static
+/// buffer reused across calls: copy it before the next call; never free it.
 #[no_mangle]
 pub unsafe extern "C" fn factory_build_guide_formspec(
     handle: *mut FactoryHandle,
@@ -10017,6 +10154,11 @@ pub unsafe extern "C" fn factory_build_guide_formspec(
 
 /// What a guide-form submit means, decided in Rust: 0 = ignore (quit /
 /// unknown), 1 = close the window (the "Got it!" button).
+///
+/// # Safety
+/// `handle` and `player` are accepted but unused (a null handle/player fails
+/// closed). `fields` must be a NUL-terminated C string valid for the call
+/// (null fails closed to 0). Returns by value; nothing is allocated.
 #[no_mangle]
 pub unsafe extern "C" fn factory_guide_form_submit(
     handle: *mut FactoryHandle,
@@ -10054,6 +10196,11 @@ pub unsafe extern "C" fn factory_guide_form_submit(
 }
 
 /// The human-readable phase name (guide form + phase HUD share it).
+///
+/// # Safety
+/// Takes no pointers; an out-of-range `phase` is clamped by the static table.
+/// The returned pointer is a static NUL-terminated string with process
+/// lifetime: never free it.
 #[no_mangle]
 pub unsafe extern "C" fn factory_phase_name(phase: u8) -> *const c_char {
     crate::sim::guidance::phase_name_cstr(phase).as_ptr() as *const c_char
@@ -10061,12 +10208,13 @@ pub unsafe extern "C" fn factory_phase_name(phase: u8) -> *const c_char {
 
 // === Machine ownership + production credit (guidance plan §6-ter) =========
 //
+/// Set the machine owner (the placing player; empty = unowned). Returns by
+/// value; nothing is allocated for the caller.
 ///
 /// # Safety
 /// `handle` must come from `factory_init()` and must not have already been
 /// freed (null fails closed). `player` must be a NUL-terminated C string
 /// valid for the call (null or empty fails closed).
-/// Set the machine owner (the placing player; empty = unowned).
 #[no_mangle]
 pub unsafe extern "C" fn factory_machine_set_owner(
     handle: *mut FactoryHandle,
@@ -10088,12 +10236,12 @@ pub unsafe extern "C" fn factory_machine_set_owner(
     .unwrap_or(false)
 }
 
+/// Set the machine access level for others (0 All, 1 Read, 2 Private).
+/// Returns by value; nothing is allocated for the caller.
 ///
 /// # Safety
 /// `handle` must come from `factory_init()` and must not have already been
-/// freed (null fails closed). `player` must be a NUL-terminated C string
-/// valid for the call (null or empty fails closed).
-/// Set the machine access level for others (0 All, 1 Read, 2 Private).
+/// freed (null fails closed). An unknown `access` value fails closed (false).
 #[no_mangle]
 pub unsafe extern "C" fn factory_machine_set_access(
     handle: *mut FactoryHandle,
@@ -10114,10 +10262,22 @@ pub unsafe extern "C" fn factory_machine_set_access(
     .unwrap_or(false)
 }
 
-/// The machine owner (leaked C string; empty = unowned).
+// Thread-local reusable storage for the machine-owner C string (T0.0 bounded
+// ownership): refilled keeping capacity, so it never leaks per call. The
+// returned pointer stays valid until the next call of this function on this
+// thread; the caller copies it before the next call.
+thread_local! {
+    static MACHINE_OWNER_BUF: std::cell::RefCell<std::ffi::CString> =
+        std::cell::RefCell::new(std::ffi::CString::new("").unwrap());
+}
+
+/// The machine owner (empty = unowned). The string lives in a thread-local
+/// arena (T0.0 bounded ownership).
 ///
 /// # Safety
-/// `handle` must come from `factory_init()` and must not have been freed.
+/// `handle` must come from `factory_init()` and must not have been freed. The
+/// returned pointer stays valid until the next call of this function on this
+/// thread and must not be freed; the caller copies it before the next call.
 #[no_mangle]
 pub unsafe extern "C" fn factory_machine_owner(
     handle: *mut FactoryHandle,
@@ -10128,12 +10288,15 @@ pub unsafe extern "C" fn factory_machine_owner(
     let Some(sim) = sim_lock(handle) else {
         return std::ptr::null();
     };
-    let owner = catch_unwind(AssertUnwindSafe(|| sim.machine_owner(BlockPos { x, y, z })))
-        .unwrap_or_default();
-    match CString::new(owner) {
-        Ok(cs) => Box::leak(cs.into_boxed_c_str()).as_ptr(),
-        Err(_) => std::ptr::null(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let owner = sim.machine_owner(BlockPos { x, y, z });
+        MACHINE_OWNER_BUF.with(|buf| {
+            let mut b = buf.borrow_mut();
+            *b = CString::new(owner).unwrap_or_default();
+            b.as_ptr()
+        })
+    }))
+    .unwrap_or(std::ptr::null())
 }
 
 /// Access-aware node formspec for an acting player (guidance plan §6-ter):
@@ -10189,7 +10352,9 @@ pub unsafe extern "C" fn factory_credit_production(handle: *mut FactoryHandle) -
     catch_unwind(AssertUnwindSafe(|| sim.credit_production())).unwrap_or(0)
 }
 
-/// A queued quest completion: player + feat id + title.
+/// A queued quest completion: player + feat id + title. The pod and its
+/// contents live in a thread-local arena (T0.0 bounded ownership) — see
+/// `QuestCompletionBuf`.
 #[repr(C)]
 pub struct QuestCompletionPod {
     pub count: u32,
@@ -10198,11 +10363,50 @@ pub struct QuestCompletionPod {
     pub titles: *const *const std::os::raw::c_char,
 }
 
-/// Drain the queued quest completions (chat delivery by the bridge).
+/// Thread-local reusable storage for [`QuestCompletionPod`] (T0.0 bounded
+/// ownership): refilled keeping capacity on every drain, so memory is bounded
+/// by the largest batch seen and never leaks per call. Completions are rare.
+/// The returned pod pointer stays valid until the next call of the same
+/// function on this thread; the C++ bridge copies the contents before any
+/// further call.
+struct QuestCompletionBuf {
+    /// Keeps the player-name and title `CString`s alive (their heap buffers
+    /// back the pointers in `player_ptrs`/`title_ptrs`; `Vec` growth moves the
+    /// `CString` values but never the heap buffers they point at).
+    players_cs: Vec<std::ffi::CString>,
+    player_ptrs: Vec<*const std::os::raw::c_char>,
+    titles_cs: Vec<std::ffi::CString>,
+    title_ptrs: Vec<*const std::os::raw::c_char>,
+    ids: Vec<u16>,
+    pod: QuestCompletionPod,
+}
+
+thread_local! {
+    static QUEST_COMPLETION_BUF: std::cell::RefCell<QuestCompletionBuf> = const {
+        std::cell::RefCell::new(QuestCompletionBuf {
+            players_cs: Vec::new(),
+            player_ptrs: Vec::new(),
+            titles_cs: Vec::new(),
+            title_ptrs: Vec::new(),
+            ids: Vec::new(),
+            pod: QuestCompletionPod {
+                count: 0,
+                players: std::ptr::null(),
+                ids: std::ptr::null(),
+                titles: std::ptr::null(),
+            },
+        })
+    };
+}
+
+/// Drain the queued quest completions (chat delivery by the bridge). The pod
+/// and its contents live in a thread-local arena (T0.0 bounded ownership).
 ///
 /// # Safety
-/// `handle` must come from `factory_init()`; the returned pod and its
-/// contents are leaked for the process lifetime (completions are rare).
+/// `handle` must come from `factory_init()` (null fails closed). The returned
+/// pod points into a thread-local arena: it stays valid until the next call of
+/// this function on this thread and must not be freed; the caller copies its
+/// contents before making the next call.
 #[no_mangle]
 pub unsafe extern "C" fn factory_quest_drain_completions(
     handle: *mut FactoryHandle,
@@ -10210,39 +10414,91 @@ pub unsafe extern "C" fn factory_quest_drain_completions(
     let Some(mut sim) = sim_lock(handle) else {
         return std::ptr::null_mut();
     };
-    let drained =
-        catch_unwind(AssertUnwindSafe(|| sim.quest_drain_completions())).unwrap_or_default();
-    let defs = sim.quest_defs();
-    let mut players: Vec<*const std::os::raw::c_char> = Vec::with_capacity(drained.len());
-    let mut ids: Vec<u16> = Vec::with_capacity(drained.len());
-    let mut titles: Vec<*const std::os::raw::c_char> = Vec::with_capacity(drained.len());
-    for (player, id) in &drained {
-        players.push(
-            Box::leak(
-                CString::new(player.clone())
-                    .unwrap_or_default()
-                    .into_boxed_c_str(),
-            )
-            .as_ptr(),
-        );
-        ids.push(*id);
-        titles.push(
-            defs.iter()
-                .find(|d| d.id == *id)
-                .map(|d| {
-                    let cs = std::ffi::CString::new(d.title).unwrap_or_default();
-                    Box::leak(cs.into_boxed_c_str()).as_ptr()
-                })
-                .unwrap_or(std::ptr::null()),
-        );
-    }
-    let pod = Box::new(QuestCompletionPod {
-        count: ids.len() as u32,
-        players: Box::leak(players.into_boxed_slice()).as_ptr(),
-        ids: Box::leak(ids.into_boxed_slice()).as_ptr(),
-        titles: Box::leak(titles.into_boxed_slice()).as_ptr(),
-    });
-    Box::into_raw(pod)
+    catch_unwind(AssertUnwindSafe(|| {
+        let drained = sim.quest_drain_completions();
+        let defs = sim.quest_defs();
+        QUEST_COMPLETION_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            // Refill keeping capacity (T0.0 bounded ownership).
+            buf.players_cs.clear();
+            buf.player_ptrs.clear();
+            buf.titles_cs.clear();
+            buf.title_ptrs.clear();
+            buf.ids.clear();
+            buf.players_cs.reserve(drained.len());
+            buf.player_ptrs.reserve(drained.len());
+            buf.titles_cs.reserve(drained.len());
+            buf.title_ptrs.reserve(drained.len());
+            buf.ids.reserve(drained.len());
+            for (player, id) in &drained {
+                buf.ids.push(*id);
+                let cs = CString::new(player.clone()).unwrap_or_default();
+                // The heap buffer behind `cs.as_ptr()` outlives the move into
+                // `players_cs`, so the pointer stays valid.
+                buf.player_ptrs.push(cs.as_ptr());
+                buf.players_cs.push(cs);
+                match defs.iter().find(|d| d.id == *id) {
+                    Some(def) => {
+                        let cs = std::ffi::CString::new(def.title).unwrap_or_default();
+                        buf.title_ptrs.push(cs.as_ptr());
+                        buf.titles_cs.push(cs);
+                    }
+                    // A completion with no matching def fails closed to a null
+                    // title (the C++ side renders null as "").
+                    None => buf.title_ptrs.push(std::ptr::null()),
+                }
+            }
+            buf.pod = QuestCompletionPod {
+                count: buf.ids.len() as u32,
+                players: buf.player_ptrs.as_ptr(),
+                ids: buf.ids.as_ptr(),
+                titles: buf.title_ptrs.as_ptr(),
+            };
+            &buf.pod as *const QuestCompletionPod as *mut QuestCompletionPod
+        })
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Test-only capacity probe (T0.0 bounded-ownership test): reports the current
+/// arena vector capacities so a test can assert that repeated calls stop
+/// reallocating after warmup. Not part of the FFI surface.
+#[cfg(test)]
+pub(crate) fn guidance_arena_caps() -> [usize; 8] {
+    [
+        OBJECTIVE_LIST_BUF.with(|b| {
+            let b = b.borrow();
+            b.strings.capacity()
+        }),
+        OBJECTIVE_LIST_BUF.with(|b| {
+            let b = b.borrow();
+            b.text_ptrs.capacity()
+        }),
+        OBJECTIVE_LIST_BUF.with(|b| {
+            let b = b.borrow();
+            b.done.capacity()
+        }),
+        QUEST_LIST_BUF.with(|b| {
+            let b = b.borrow();
+            b.titles.capacity()
+        }),
+        QUEST_LIST_BUF.with(|b| {
+            let b = b.borrow();
+            b.title_ptrs.capacity()
+        }),
+        QUEST_LIST_BUF.with(|b| {
+            let b = b.borrow();
+            b.ids.capacity()
+        }),
+        QUEST_COMPLETION_BUF.with(|b| {
+            let b = b.borrow();
+            b.players_cs.capacity()
+        }),
+        QUEST_COMPLETION_BUF.with(|b| {
+            let b = b.borrow();
+            b.titles_cs.capacity()
+        }),
+    ]
 }
 
 #[cfg(test)]
@@ -10349,8 +10605,30 @@ mod ffi_guidance_tests {
     use super::*;
     use std::ffi::CString;
 
+    /// The exact P0 objective strings the guide form + objective list render,
+    /// in order (T0.1: wood -> wooden pickaxe -> stone -> coal/M0). The
+    /// craft-backed objective carries its recipe summary sourced from the
+    /// craft table, so the static text stays drift-free.
+    const P0_OBJECTIVES: [&str; 4] = [
+        "Chop wood — punch a tree trunk by hand",
+        "Craft a wooden pickaxe — 3x wood at the craft grid (I)",
+        "Mine stone — equip the pickaxe, mine a stone block",
+        "Descend and discover coal (M0)",
+    ];
+
+    fn objective_texts(pod: *mut ObjectiveListPod) -> Vec<String> {
+        unsafe {
+            let count = (*pod).count as usize;
+            let texts = std::slice::from_raw_parts((*pod).texts, count);
+            texts
+                .iter()
+                .map(|p| std::ffi::CStr::from_ptr(*p).to_str().unwrap().to_string())
+                .collect()
+        }
+    }
+
     #[test]
-    fn objective_list_strings_are_clean() {
+    fn objective_list_exact_strings() {
         unsafe {
             let handle = factory_init();
             assert!(!handle.is_null());
@@ -10358,17 +10636,226 @@ mod ffi_guidance_tests {
             factory_guidance_join(handle, player.as_ptr());
             let pod = factory_guidance_objective_list(handle, player.as_ptr());
             assert!(!pod.is_null());
-            let count = (*pod).count as usize;
-            assert_eq!(count, 4);
-            let texts = std::slice::from_raw_parts((*pod).texts, count);
-            for i in 0..count {
-                let s = std::ffi::CStr::from_ptr(texts[i]).to_str().unwrap();
-                assert!(!s.is_empty(), "objective {i} empty");
+            assert_eq!(objective_texts(pod), P0_OBJECTIVES, "P0 objectives");
+            // Done flags: a fresh join completes nothing.
+            let done = std::slice::from_raw_parts((*pod).done, (*pod).count as usize);
+            assert!(done.iter().all(|&d| d == 0), "fresh join: nothing done");
+            factory_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn objective_list_strings_are_clean() {
+        // General guard: no control chars / adjacent-memory garbage in any
+        // rendered objective (the invalid-read symptom the CString fix targets).
+        unsafe {
+            let handle = factory_init();
+            assert!(!handle.is_null());
+            let player = CString::new("alice").unwrap();
+            factory_guidance_join(handle, player.as_ptr());
+            let pod = factory_guidance_objective_list(handle, player.as_ptr());
+            assert!(!pod.is_null());
+            for s in objective_texts(pod) {
+                assert!(!s.is_empty(), "objective empty");
                 assert!(
                     s.chars().all(|c| !c.is_control()),
-                    "objective {i} has control chars: {s:?}"
+                    "objective has control chars: {s:?}"
                 );
             }
+            factory_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn completed_list_exact_titles() {
+        unsafe {
+            let handle = factory_init();
+            assert!(!handle.is_null());
+            let player = CString::new("alice").unwrap();
+            factory_guidance_join(handle, player.as_ptr());
+            // Empty recap before any completion.
+            let pod = factory_quest_completed_list(handle, player.as_ptr());
+            assert!(!pod.is_null());
+            assert_eq!((*pod).count, 0, "fresh join: no completed feats");
+            // Complete "First wood" (quest 0) by digging a tree trunk.
+            let trunk = CString::new("factuanti:tree_trunk").unwrap();
+            let newly = factory_quest_event(handle, player.as_ptr(), 0, 0, trunk.as_ptr(), 0);
+            assert_eq!(newly, 1, "the first trunk completes one feat");
+            let pod = factory_quest_completed_list(handle, player.as_ptr());
+            assert!(!pod.is_null());
+            assert_eq!((*pod).count, 1);
+            let ids = std::slice::from_raw_parts((*pod).ids, 1);
+            let titles = std::slice::from_raw_parts((*pod).titles, 1);
+            assert_eq!(ids[0], 0, "quest 0 completed");
+            assert_eq!(
+                std::ffi::CStr::from_ptr(titles[0]).to_str().unwrap(),
+                "First wood",
+                "recap title must match exactly"
+            );
+            factory_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn drain_completions_exact_and_bounded() {
+        unsafe {
+            let handle = factory_init();
+            assert!(!handle.is_null());
+            let player = CString::new("alice").unwrap();
+            factory_guidance_join(handle, player.as_ptr());
+            let trunk = CString::new("factuanti:tree_trunk").unwrap();
+            factory_quest_event(handle, player.as_ptr(), 0, 0, trunk.as_ptr(), 0);
+            // First drain: the queued completion, exact player + title.
+            let pod = factory_quest_drain_completions(handle);
+            assert!(!pod.is_null());
+            assert_eq!((*pod).count, 1);
+            let players = std::slice::from_raw_parts((*pod).players, 1);
+            let ids = std::slice::from_raw_parts((*pod).ids, 1);
+            let titles = std::slice::from_raw_parts((*pod).titles, 1);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(players[0]).to_str().unwrap(),
+                "alice"
+            );
+            assert_eq!(ids[0], 0);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(titles[0]).to_str().unwrap(),
+                "First wood"
+            );
+            // Second drain: the queue was taken -> empty (no duplicate).
+            let pod2 = factory_quest_drain_completions(handle);
+            assert!(!pod2.is_null());
+            assert_eq!((*pod2).count, 0, "the queue is drained once");
+            factory_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn repeated_calls_bounded_ownership() {
+        // T0.0 done criterion: repeated calls have bounded ownership. The
+        // thread-local arenas refill keeping capacity, so after a warmup call
+        // the capacities stop growing (no per-call process-lifetime leak).
+        unsafe {
+            let handle = factory_init();
+            assert!(!handle.is_null());
+            let player = CString::new("alice").unwrap();
+            factory_guidance_join(handle, player.as_ptr());
+            // Warmup: one call establishes the arena capacities.
+            let pod = factory_guidance_objective_list(handle, player.as_ptr());
+            assert!(!pod.is_null());
+            let warm = objective_texts(pod);
+            let caps_after_warmup = guidance_arena_caps();
+            // Many more calls: correctness holds and capacities do not grow.
+            for i in 0..1000 {
+                let pod = factory_guidance_objective_list(handle, player.as_ptr());
+                assert!(!pod.is_null());
+                assert_eq!(objective_texts(pod), warm, "call {i} drifted");
+            }
+            assert_eq!(
+                caps_after_warmup,
+                guidance_arena_caps(),
+                "objective arena must stop growing after warmup (bounded)"
+            );
+            // The recap + drain arenas are bounded too.
+            let trunk = CString::new("factuanti:tree_trunk").unwrap();
+            factory_quest_event(handle, player.as_ptr(), 0, 0, trunk.as_ptr(), 0);
+            let _ = factory_quest_completed_list(handle, player.as_ptr());
+            let _ = factory_quest_drain_completions(handle);
+            let caps1 = guidance_arena_caps();
+            for _ in 0..1000 {
+                let _ = factory_quest_completed_list(handle, player.as_ptr());
+                let _ = factory_quest_drain_completions(handle);
+            }
+            assert_eq!(caps1, guidance_arena_caps(), "recap/drain arenas bounded");
+            factory_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn refusal_feedback_ffo_returns_text_once() {
+        unsafe {
+            let handle = factory_init();
+            assert!(!handle.is_null());
+            let player = CString::new("alice").unwrap();
+            factory_guidance_join(handle, player.as_ptr());
+            // First delivery returns the static text.
+            let text = factory_refusal_feedback(
+                handle,
+                player.as_ptr(),
+                crate::sim::guidance::REFUSAL_PICKAXE_REQUIRED,
+            );
+            assert!(!text.is_null());
+            let s = std::ffi::CStr::from_ptr(text).to_str().unwrap();
+            assert_eq!(s, "Pickaxe required — bare hands cannot mine stone or ore.");
+            // A second call for the same reason this session is suppressed.
+            assert!(
+                factory_refusal_feedback(
+                    handle,
+                    player.as_ptr(),
+                    crate::sim::guidance::REFUSAL_PICKAXE_REQUIRED,
+                )
+                .is_null(),
+                "the same reason is delivered at most once per session"
+            );
+            // A different reason is delivered independently.
+            let locked = factory_refusal_feedback(
+                handle,
+                player.as_ptr(),
+                crate::sim::guidance::REFUSAL_LOCKED,
+            );
+            assert!(!locked.is_null());
+            // An unknown reason fails closed.
+            assert!(
+                factory_refusal_feedback(handle, player.as_ptr(), 200).is_null(),
+                "an unknown reason fails closed"
+            );
+            // A null handle fails closed.
+            assert!(factory_refusal_feedback(
+                std::ptr::null_mut(),
+                player.as_ptr(),
+                crate::sim::guidance::REFUSAL_LOCKED,
+            )
+            .is_null());
+            factory_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn fail_closed_and_no_panic() {
+        unsafe {
+            let player = CString::new("alice").unwrap();
+            // A null handle fails closed for every pod-returning entry.
+            assert!(
+                factory_guidance_objective_list(std::ptr::null_mut(), player.as_ptr()).is_null()
+            );
+            assert!(factory_quest_completed_list(std::ptr::null_mut(), player.as_ptr()).is_null());
+            assert!(factory_quest_drain_completions(std::ptr::null_mut()).is_null());
+            assert_eq!(
+                factory_guidance_state(std::ptr::null_mut(), player.as_ptr()).obj_total,
+                0,
+                "null handle -> zeroed state pod"
+            );
+            // A valid handle never panics on a null or empty player: the
+            // empty player is the valid pre-join state (phase 0 objectives,
+            // empty recap / drain).
+            let handle = factory_init();
+            assert!(!handle.is_null());
+            let pod = factory_guidance_objective_list(handle, std::ptr::null());
+            assert!(!pod.is_null());
+            assert_eq!((*pod).count as usize, P0_OBJECTIVES.len());
+            let recap = factory_quest_completed_list(handle, std::ptr::null());
+            assert!(!recap.is_null());
+            assert_eq!((*recap).count, 0);
+            let drain = factory_quest_drain_completions(handle);
+            assert!(!drain.is_null());
+            assert_eq!((*drain).count, 0);
+            // machine_owner of an unknown position is the empty (unowned) string.
+            let owner = factory_machine_owner(handle, 999, 999, 999);
+            assert!(!owner.is_null());
+            assert_eq!(
+                std::ffi::CStr::from_ptr(owner).to_bytes().len(),
+                0,
+                "unowned machine -> empty owner"
+            );
             factory_destroy(handle);
         }
     }

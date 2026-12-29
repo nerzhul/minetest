@@ -220,6 +220,12 @@ pub struct FactorySim {
     last_credited_produced: HashMap<u16, u64>,
     /// Quest completions waiting for the bridge to drain (chat delivery).
     pending_quest_completions: Vec<(String, u16)>,
+    /// Refusal-feedback dedup (T0.1): the refusal reasons already delivered
+    /// to each player this session. In-memory only (never persisted): it
+    /// bounds delivery to one chat message per reason per player per session
+    /// and is reset on `guidance_join` (a fresh connection session). No
+    /// player-leave hook exists, so the set is also server-run scoped.
+    refusal_told: HashMap<String, HashSet<u8>>,
     total_produced: HashMap<u16, u64>,
     total_eu_produced: u64,
     discovered_ores: HashSet<u16>,
@@ -271,6 +277,7 @@ impl FactorySim {
             joined_players: HashSet::new(),
             last_credited_produced: HashMap::new(),
             pending_quest_completions: Vec::new(),
+            refusal_told: HashMap::new(),
             total_produced: HashMap::new(),
             total_eu_produced: 0,
             discovered_ores: HashSet::new(),
@@ -1041,6 +1048,26 @@ impl FactorySim {
     /// Register a player in the quest book (join).
     pub fn guidance_join(&mut self, player: &str) {
         self.quest_join_player(player);
+        // T0.1: a (re)join starts a fresh feedback session — clear any
+        // refusal reasons already delivered so the player is told again at
+        // most once per reason in the new session.
+        self.refusal_told.remove(player);
+    }
+
+    /// T0.1 refusal feedback: the static chat text for `reason` when this
+    /// player has not been told it yet this session (marking it told), else
+    /// `None`. Bounds delivery to one message per reason per player per
+    /// session (no spam). An unknown reason fails closed to `None`.
+    pub fn refusal_feedback(&mut self, player: &str, reason: u8) -> Option<&'static [u8]> {
+        let text = guidance::refusal_text_cstr(reason);
+        if text.is_empty() {
+            return None; // unknown reason: fail closed
+        }
+        let told = self.refusal_told.entry(player.to_string()).or_default();
+        if !told.insert(reason) {
+            return None; // already delivered this session
+        }
+        Some(text)
     }
 
     /// The guidance view of a player (phase + objective progress).

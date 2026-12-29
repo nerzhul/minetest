@@ -497,6 +497,18 @@ std::vector<std::pair<std::string, bool>> FactoryBridge::guidanceObjectives(
 	return out;
 }
 
+std::string FactoryBridge::refusalFeedback(const std::string &player,
+		uint8_t reason) const
+{
+	if (!m_handle || player.empty())
+		return "";
+	// Rust owns the text and the once-per-session dedup; null = nothing to
+	// send (unknown reason or already delivered). The pointer is a static
+	// NUL-terminated string: copy it before returning.
+	const char *text = factory_refusal_feedback(m_handle, player.c_str(), reason);
+	return text ? std::string(text) : std::string();
+}
+
 uint8_t FactoryBridge::guideFormSubmit(const std::string &player,
 		const std::string &fields) const
 {

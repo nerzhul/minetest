@@ -166,9 +166,7 @@ pub fn build_guide_formspec(sim: &FactorySim, player: &str) -> Option<String> {
     fs.push_str("label[0.4,5.6;Feats:]");
     y = 6.1;
     if completed.is_empty() {
-        fs.push_str(&format!(
-            "image[0.2,5.95;8.6,0.6;factuanti_ui_objectives_bg.png]"
-        ));
+        fs.push_str("image[0.2,5.95;8.6,0.6;factuanti_ui_objectives_bg.png]");
         fs.push_str("label[0.4,6.0;(none yet)]");
     } else {
         let feat_rows = completed.len().min(4);

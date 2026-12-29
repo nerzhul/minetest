@@ -35,6 +35,7 @@
 #include "util/base64.h"
 #include "util/pointedthing.h"
 #include "util/srp.h"
+#include "util/string.h"
 #include "clientdynamicinfo.h"
 
 #include <algorithm>
@@ -769,12 +770,28 @@ void Server::handleCommand_InventoryAction(NetworkPacket* pkt)
 						*static_cast<const ICraftAction *>(a.get()))) {
 			infostream << "TOSERVER_INVENTORY_ACTION: Factuanti craft veto "
 					"denied for " << player->getName() << std::endl;
+			// T0.1: bounded "locked until M0" feedback. A null Rust handle
+			// fails closed to an empty string (no chat), so only a genuine
+			// lock produces a line; Rust dedups per reason per session.
+			std::string feedback = m_factory_bridge->refusalFeedback(
+					player->getName(), FACTUANTI_REFUSAL_LOCKED);
+			if (!feedback.empty()) {
+				SendChatMessage(peer_id, ChatMessage(
+						CHATMESSAGE_TYPE_SYSTEM, utf8_to_wide(feedback)));
+			}
 			SendInventory(player, true);
 			return;
 		}
 		if (!factuanti::vetoInventoryAction(m_factory_bridge.get(), a.get())) {
 			infostream << "TOSERVER_INVENTORY_ACTION: Factuanti veto denied for "
 					<< player->getName() << std::endl;
+			// T0.1: bounded inventory/edit-veto feedback (Rust dedups).
+			std::string feedback = m_factory_bridge->refusalFeedback(
+					player->getName(), FACTUANTI_REFUSAL_INVENTORY_VETO);
+			if (!feedback.empty()) {
+				SendChatMessage(peer_id, ChatMessage(
+						CHATMESSAGE_TYPE_SYSTEM, utf8_to_wide(feedback)));
+			}
 			SendInventory(player, true);
 			return;
 		}
@@ -1135,6 +1152,37 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 #ifdef BUILD_FACTUANTI_RUST
 				factuanti_native_node = factuanti::getNodeFactuantiInfo(
 						m_nodedef->get(n).name) != nullptr;
+				// T0.1: a bare-hand (or wrong-tool) attempt on a tool-gated
+				// Factuanti node (stone/ore, dig_immediate=0) gets one bounded
+				// chat line. The stock client sends START_DIGGING for these
+				// punches even though the dig never completes (the client only
+				// sets a huge dig time); Rust owns the text and the
+				// once-per-session dedup, the bridge only presents the line.
+				if (factuanti_native_node && m_factory_bridge) {
+					ItemStack selected_item, hand_item;
+					ItemStack &tool_item = player->getWieldedItem(
+							&selected_item, &hand_item);
+					const auto &groups = m_nodedef->get(n).groups;
+					DigParams params = getDigParams(groups,
+							&tool_item.getToolCapabilities(m_itemdef,
+									&hand_item),
+							tool_item.wear);
+					if (!params.diggable) {
+						params = getDigParams(groups,
+								&hand_item.getToolCapabilities(m_itemdef));
+					}
+					if (!params.diggable) {
+						std::string feedback =
+								m_factory_bridge->refusalFeedback(
+										player->getName(),
+										FACTUANTI_REFUSAL_PICKAXE_REQUIRED);
+						if (!feedback.empty()) {
+							SendChatMessage(peer_id, ChatMessage(
+									CHATMESSAGE_TYPE_SYSTEM,
+									utf8_to_wide(feedback)));
+						}
+					}
+				}
 #endif
 				if (!factuanti_native_node)
 					m_script->node_on_punch(p_under, n, playersao, pointed);
@@ -1408,6 +1456,15 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 			if (factuanti_locked) {
 				infostream << "Factuanti: native place LOCKED (F10 U3): "
 						<< selected_item->name << std::endl;
+				// T0.1: bounded "locked until M0" feedback (Rust dedups per
+				// reason per session); the prediction is reverted below.
+				std::string feedback = m_factory_bridge->refusalFeedback(
+						player->getName(), FACTUANTI_REFUSAL_LOCKED);
+				if (!feedback.empty()) {
+					SendChatMessage(peer_id, ChatMessage(
+							CHATMESSAGE_TYPE_SYSTEM,
+							utf8_to_wide(feedback)));
+				}
 				prediction_success = false;
 			} else {
 				const factuanti::PlacementOutcome outcome =
