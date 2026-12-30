@@ -154,3 +154,6 @@ factory_rust/target/
 
 # Corrosion build artifacts (generated)
 _deps/
+
+# corrosion build integration artifacts (required_libs list)
+/corrosion/
