@@ -131,6 +131,13 @@ private:
 	// pos = {x=num, y=num, z=num}
 	static int l_add_item(lua_State *L);
 
+	// Increment 3b-iii: add_item_to_player(name, itemstack) -> leftover itemstack.
+	// The Rust-backed bridge for the engine builtin item pickup: adds the
+	// stack to the player's main list through the 2c adapter (Rust decides,
+	// the mirror is rebuilt). Replaces `get_inventory():add_item` (removed
+	// at 3c) for builtin/game/item.lua's item_pickup.
+	static int l_add_item_to_player(lua_State *L);
+
 	// get_connected_players()
 	static int l_get_connected_players(lua_State *L);
 

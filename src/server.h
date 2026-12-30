@@ -41,6 +41,11 @@ class Inventory;
 class IRollbackManager;
 class IWritableCraftDefManager;
 class IWritableItemDefManager;
+struct InventoryAction;
+struct IMoveAction;
+struct IDropAction;
+struct ICraftAction;
+struct ItemStack;
 class LuaError;
 class MetricsBackend;
 class ModChannelMgr;
@@ -234,6 +239,55 @@ public:
 	void handleCommand_PlayerPos(NetworkPacket* pkt);
 	void handleCommand_DeletedBlocks(NetworkPacket* pkt);
 	void handleCommand_InventoryAction(NetworkPacket* pkt);
+#ifdef BUILD_FACTUANTI_RUST
+	/// Increment 1f (inventory-rust-authority amendment A1) + Increment 2b
+	/// (amendment A2): route a player inventory action that touches a
+	/// Factuanti container position OR a player-side surface through the Rust
+	/// authority. Returns true when the action was fully handled (applied, or
+	/// refused with prediction repair) — the caller must skip the native
+	/// apply. Returns false when no routed surface is involved (the native
+	/// apply runs unchanged; the write-through safety net syncs the store
+	/// afterwards when a PLAYER location was touched). The caller must hold
+	/// the engine EnvAutoLock (the packet handlers run under it); the routing
+	/// opens its own SimWriteTransaction scopes for the store writes and runs
+	/// the Lua drop callbacks outside them.
+	bool routedInventoryAction(InventoryAction *action, RemotePlayer *player,
+			PlayerSAO *playersao);
+	/// The Move half of the routing: PUT (player→container), TAKE
+	/// (container→player), player↔player moves and same-position
+	/// container→container moves. `from_c`/`to_c` mark the container
+	/// surfaces; `from_p`/`to_p` the player-side surfaces (Increment 2b).
+	/// Returns true when handled (the caller skips the native apply).
+	bool routedMoveAction(IMoveAction &action, bool from_c, bool to_c,
+			bool from_p, bool to_p, RemotePlayer *player,
+			PlayerSAO *playersao);
+	/// The Drop half of the routing: a drop out of a container list keeps
+	/// the native callback sequence (item_OnDrop spawns the drop entity)
+	/// and replaces only the list removal with the Rust authority.
+	bool routedDropAction(IDropAction &action, RemotePlayer *player,
+			PlayerSAO *playersao);
+	/// The player-side Drop half (Increment 2b): the source stack is read
+	/// from the authoritative player store, the native item_OnDrop sequence
+	/// spawns the drop entity, and the removal is applied through the store.
+	bool routedPlayerDropAction(IDropAction &action, RemotePlayer *player,
+			PlayerSAO *playersao);
+	/// The Craft routing (Increment 2b-iii): the Rust matcher owns the
+	/// shapeless match, the consume and the craftresult add; the C++ keeps
+	/// the native callback ORDERING (item_CraftPredict before, item_OnCraft
+	/// with the pre-consumption grid snapshot after, the actionstream log).
+	/// Returns false when the player must stay engine-owned (guard /
+	/// bootstrap failure — the native apply runs and the safety net syncs).
+	bool routedCraftAction(ICraftAction &action, RemotePlayer *player,
+			PlayerSAO *playersao);
+	/// Write-through (native → store) for a player's inventory: push every
+	/// native list into the Rust-authoritative store (Increment 2b, amendment
+	/// A2). The hook at the native mutation sites the routing does not cover
+	/// (tool wear, node placement, batch yields, non-routed or fallback
+	/// packet applies). No-op when the bridge is absent or the player has no
+	/// store (the bootstrap has not run — there is nothing to sync). Safe to
+	/// call from any context holding the engine env lock.
+	void syncPlayerInventoryToStore(const std::string &player_name);
+#endif
 	void handleCommand_ChatMessage(NetworkPacket* pkt);
 	void handleCommand_Damage(NetworkPacket* pkt);
 	void handleCommand_PlayerItem(NetworkPacket* pkt);
@@ -435,6 +489,25 @@ public:
 	void sendDetachedInventories(session_t peer_id);
 	// Send detached inventory updates to everyone
 	void sendDetachedInventories();
+
+#ifdef BUILD_FACTUANTI_RUST
+	// inventory-rust-authority 2b-iv: drain the join-path marks — heal the
+	// marked players' mirrors from the authoritative Rust store. Called
+	// from ServerEnvironment::step (env lock held ambiently).
+	void reconcilePendingPlayerInventories();
+
+	// Increment 2c (Q7 adapter approach): the Rust-decided add adapter for
+	// the builtin item-pickup bridge (`core.add_item_to_player`). Returns
+	// true when the store APPLIED the operation (the caller must NOT run the
+	// engine path — the mirror is rebuilt from the store); false means the
+	// caller falls back to the engine path + the write-through sync (no
+	// store, unrepresentable player, registry-unknown item, oversized stack,
+	// or no write transaction). The engine env lock must be held ambiently
+	// (the Lua call site runs under it).
+	bool adapterAddItem(const std::string &player_name,
+			const std::string &listname, const ItemStack &item,
+			ItemStack &leftover_out);
+#endif
 
 	bool joinModChannel(const std::string &channel) override;
 	bool leaveModChannel(const std::string &channel) override;
@@ -770,6 +843,15 @@ private:
 	std::unique_ptr<factuanti::NativePersistenceAdapter> m_persistence;
 	u32 m_factory_persistence_counter = 0;
 	bool m_factory_persistence_warned = false;
+
+	// inventory-rust-authority 2b-iv: players marked at join for the
+	// deferred inventory reconciliation. The Rust store (factuanti.db) may
+	// hold newer content than the world.sqlite player save the join just
+	// loaded (crash window between the two persistence sides); the mirror
+	// is healed from the store on the next step. Drained in
+	// ServerEnvironment::step (env lock held) via
+	// reconcilePendingPlayerInventories().
+	std::vector<std::string> m_pending_inventory_reconciles;
 #endif
 
 	// Item definition manager

@@ -158,60 +158,16 @@ std::string getFormspecForNode(FactoryBridge *bridge,
 	return bridge->getNodeFormspecFor(pos, features.name, player);
 }
 
-static void packInventoryList(InventoryList *list,
-		const FactoryBridge &bridge, std::vector<SimItemStackPod> &out)
-{
-	out.clear();
-	if (!list)
-		return;
-	const u32 size = list->getSize();
-	out.resize(size);
-	for (u32 i = 0; i < size; i++) {
-		const ItemStack &stack = list->getItem(i);
-		if (stack.empty()) {
-			out[i].item_id = 0;
-			out[i].count = 0;
-		} else {
-			out[i].item_id = bridge.itemNameToId(stack.name);
-			out[i].count = stack.count;
-		}
-	}
-}
-
-bool syncMachineInventories(FactoryBridge *bridge,
-		ServerEnvironment *env, v3s16 pos)
-{
-	if (!bridge || !env || !bridge->isInitialized())
-		return false;
-
-	ServerMap &map = env->getServerMap();
-	// Le node existe (formspec ouvert / machine posée) — le bloc est chargé.
-	NodeMetadata *meta = map.getNodeMetadata(pos);
-	if (!meta)
-		return false;
-
-	Inventory *inv = meta->getInventory();
-	if (!inv)
-		return false;
-
-	std::vector<SimItemStackPod> in_buf, out_buf;
-	packInventoryList(inv->getList("input"), *bridge, in_buf);
-	packInventoryList(inv->getList("output"), *bridge, out_buf);
-
-	return bridge->syncMachineInventories(pos,
-			in_buf.empty() ? nullptr : in_buf.data(), in_buf.size(),
-			out_buf.empty() ? nullptr : out_buf.data(), out_buf.size());
-}
-
 std::string handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
 		v3s16 pos, const StringMap &fields, const std::string &player)
 {
 	if (!bridge || !env)
 		return std::string();
 
-	// Sync d'abord : les drag & drop du joueur ont déjà été appliqués à la
-	// node metadata par le moteur (TOSERVER_INVENTORY_ACTION, natif).
-	syncMachineInventories(bridge, env, pos);
+	// Increment 1f (inventory-rust-authority amendment A1): no native→sim
+	// pre-sync here anymore — player container actions are routed through
+	// the Rust authority at the packet handler (routedInventoryAction), so
+	// the sim store is already current when a submit is serialized.
 
 	// F02 step 6 : sérialise les champs en lignes "key=value\n" pour l'op
 	// batch. Le Server route le submit accepté through le batch drainé
@@ -242,13 +198,23 @@ void trackFormspec(FactoryBridge *bridge, uint16_t peer_id, v3s16 pos,
 	if (!bridge)
 		return;
 	auto &entries = bridge->openFormspecs();
-	// Remplace l'entrée existante (pair, pos) si présente
+	// Single-formspec model (the client shows ONE form at a time): opening a
+	// machine form REPLACES any other machine form open for this peer. The
+	// engine validates a submit against the LAST-SHOWN form name, and the
+	// ~2 Hz refresh re-sends every tracked form whose content changed — with
+	// a stale form still tracked (a replaced generator whose content churns),
+	// the refresh flips the engine's last-shown record to that stale form and
+	// the player's next submit to the form they ARE looking at fails the
+	// anti-abuse name check (the f11 recipe-switch stall). Untracking the
+	// peer's other forms here keeps the tracked set — and therefore the
+	// refresh — aligned with the single form the client actually shows.
+	std::vector<FactoryBridge::OpenFormspec> kept;
+	kept.reserve(entries.size());
 	for (auto &e : entries) {
-		if (e.peer_id == peer_id && e.pos == pos) {
-			e.last_formspec = formspec;
-			return;
-		}
+		if (e.peer_id != peer_id)
+			kept.push_back(std::move(e));
 	}
+	entries = std::move(kept);
 	entries.push_back({peer_id, pos, formspec});
 }
 
@@ -293,9 +259,9 @@ void refreshOpenFormspecs(FactoryBridge *bridge, ServerEnvironment *env,
 	for (size_t i = 0; i < entries.size(); ) {
 		FactoryBridge::OpenFormspec &e = entries[i];
 
-		// Sync metadata → Rust (le joueur a pu déplacer des items depuis
-		// la dernière soumission), puis régénération du formspec.
-		syncMachineInventories(bridge, env, e.pos);
+		// Increment 1f (amendment A1): the sim store is authoritative — the
+		// formspec is regenerated from it directly (player container actions
+		// are routed through the Rust authority; no native→sim sync needed).
 		RemotePlayer *rp = env->getPlayer(e.peer_id);
 		const std::string player = rp ? rp->getName() : std::string();
 		std::string formspec =

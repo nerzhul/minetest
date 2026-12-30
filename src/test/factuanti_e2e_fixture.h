@@ -94,6 +94,13 @@ public:
 	/// Idempotent (a missing player is a no-op).
 	void removeTestPlayer(const std::string &name);
 
+	/// Mark a registered player for the deferred inventory reconciliation
+	/// (inventory-rust-authority 2b-iv): the join-path mark
+	/// Server::StageTwoClientInit sets — addTestPlayer bypasses that path,
+	/// so the drain test sets the mark through this friend access and then
+	/// runs Server::reconcilePendingPlayerInventories().
+	void markPlayerForInventoryReconcile(const std::string &name);
+
 	/// Record the last-shown formspec name for a peer — the name
 	/// handleCommand_InventoryFields trusts as the only client-supplied
 	/// position. Production sets it through SendShowFormspecMessage (which

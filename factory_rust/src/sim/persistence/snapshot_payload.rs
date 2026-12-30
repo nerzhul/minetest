@@ -65,6 +65,19 @@ pub const SECTION_QUESTS: u32 = 8;
 /// Section 9: machine ownership + access (guidance plan §6-ter).
 pub const SECTION_MACHINE_OWNERS: u32 = 9;
 
+/// Section 10: container content (inventory-rust-authority amendment A1) —
+/// the Rust-authoritative lists/slots of the non-machine `has_inventory`
+/// nodes. The native NodeMetadata inventories are transport mirrors rebuilt
+/// from this section, never a second authority.
+pub const SECTION_CONTAINERS: u32 = 10;
+
+/// Section 11: player inventories (inventory-rust-authority Increment 2 /
+/// roadmap amendment A2) — the Rust-authoritative lists/slots of the player
+/// inventories in the `factuanti.db` simulation store. The engine's
+/// `RemotePlayer::inventory` is the transport mirror; this section is what
+/// survives the restart.
+pub const SECTION_PLAYER_INVENTORIES: u32 = 11;
+
 /// One section payload: an id, its version, and the canonical bytes (§4.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionData {

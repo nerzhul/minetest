@@ -2,19 +2,21 @@
 
 **Status:** IN PROGRESS. **Consolidated and re-prioritized:** 2026-12-27; **working-tree
 re-checked and the priority matrix added:** 2026-12-28; **post-T0.3 cleanup — completed work
-compressed to records, matrix re-prioritized:** 2026-12-29. The immediate goal is the
+compressed to records, matrix re-prioritized:** 2026-12-29; **inventory authority migration
+complete (Rust sole decider for container + player inventory content; Lua inventory surface
+removed; stock games removed):** 2026-12-30. The immediate goal is the
 **human-testable Tier 0 / P0 Survival session** — T0.4 is the sole remaining Tier-0 step. This
 file is the only actionable backlog; the former early-game, steam-slice, WP3-T2 and guidance
 remaining-work lists are merged here.
 
-**Verification baseline (2026-12-29, HEAD `4d8d5bd95`):** Rust untouched by the Tier-0 fixes —
-`cargo fmt --check` clean and **416/416 tests passed**; `factuantiserver`,
-`factuanti_e2e_driver` and `factuanti` build without warnings. E2E: **`tier0_survival` PASS
-recorded twice (2026-12-29)** with the §3.6.2 step-1b chat-command assertions and the §3.7
-observed-gain wood accounting; `spike`+`cycle` green in the same runs. The post-Q1-fix
-full-suite rows stand (`survival_bootstrap` PASS, `f11_chains` PASS — unaffected by the fixes;
-`survival_automation` stays red → S0). **The human Tier 0 run (T0.4) is the sole open
-Tier-0 gate.**
+**Verification baseline (2026-12-30, working tree post-inventory-migration):** Rust
+`cargo fmt`/`build --all-targets`/`clippy` zero warnings, **485/485 tests passed**,
+`cargo audit` rc=0; `factuantiserver`, `factuanti_e2e_driver` and `factuanti` build without
+warnings. Catch2: `[factuanti]` 49 cases 41/8 and `[factuanti_e2e]` 19 cases 9/10 — both
+failure sets are the documented F11 recipe-drift baseline. Tier-2 harness: **spike-place,
+cycle, drop-pickup and tier0-survival PASS**. `f11_chains` stalled at gold_wire=0 in the
+2026-12-30 runs (the documented intermittent stall family — S1). **The human Tier 0 run
+(T0.4) is the sole open Tier-0 gate.**
 
 ---
 
@@ -23,6 +25,7 @@ Tier-0 gate.**
 | Document | Role | Status |
 |---|---|---|
 | **`factuanti-roadmap.md`** (this file) | Current status, priorities, increments, contracts and acceptance gates | **LIVE — start here** |
+| `inventory-rust-authority.md` | Inventory authority migration record (A1–A3 landed) | **COMPLETE 2026-12-30** — compact record; contracts live in §7.3 |
 | `factuanti-11a-implementation-foundation.md` | Design reference F01–F09: ABI, storage, transaction contracts and tests | Reference; its status banners are historical |
 | `factuanti-11b-implementation-content.md` | Design reference F10–F19; F27/F28 sections pending | Reference; its status banners are historical |
 | `factuanti-11c-implementation-world-systems.md` | Design reference F20–F26; F26 section pending | Reference; its status banners are historical |
@@ -178,14 +181,14 @@ acceptance gate; **HIGH** = blocks the next playable milestone or acceptance evi
 |---|---|---|---|---|---|
 | 1 | T0.4 Record the human Tier 0 run (§8.1 gate) | P0 | BLOCKER | none (T0.0–T0.3 landed) | Not started — the sole remaining Tier-0 gate; `/guide` works for the run (§3.6.2) |
 | 2 | S0 Tier-1 early-game human run (no `/give`) | P1 | HIGH | T0.4 | Not started — the bootstrap E2E PASSes post-fix (§3.6.1); the automation scenario still fails with the pre-existing "no buildable train geometry" signature (repair/replace stays in S0) |
-| 3 | S1 F11 wave-1 proof gaps (solar/processor/circuit stalls, watered-hold) | P1 | HIGH | Tier 0 gate (§4) | Not started — `f11_chains` PASSed the 2026-12-29 rerun (M0,M1,M3); the stall is intermittent, the focused tests stay in S1 |
+| 3 | S1 F11 wave-1 proof gaps (solar/processor/circuit stalls, watered-hold) | P1 | HIGH | Tier 0 gate (§4) | Not started — `f11_chains` PASSed the 2026-12-29 rerun (M0,M1,M3); the 2026-12-30 runs stall at gold_wire=0 (the documented intermittent stall family); the focused tests stay in S1 |
 | 4 | S2 Tier-1/steam real-path proofs (boiler `MEET_ADDNODE`, craft veto, ids, drill) | P1 | HIGH | S1 | Not started |
 | 5 | S3 Steam scenarios (`steam_slice` hardening + `steam_survival`) | P1 | HIGH | S1, S2, H1 | Not started |
 | 6 | S4 Steam guide section + human steam acceptance | P1 | HIGH | S0, S3 | Not started |
 | 7 | H1 F04/F09 capacity + acceptance-matrix proofs | P1 | HIGH | none (Tier-2 driver landed); coordinate with S3 | Not started |
 | 8 | H3 F08/F10 crash + I/O matrix | P1 | HIGH | none | Not started |
 | 9 | H4 Recovery usability (quarantine/resync) | P1 | MEDIUM | H3 | Not started |
-| 10 | H2 F02 step-7 reconciliation + legacy-path removal | P1 | MEDIUM | none | Not started |
+| 10 | H2 F02 step-7 reconciliation + legacy-path removal | P1 | MEDIUM | none | **Closed 2026-12-30** — superseded by the inventory migration: the Rust store is the sole decider (no reconciliation path remains) and the legacy submit/chat paths are removed (plan: `inventory-rust-authority.md`) |
 | 11 | H5 Legacy-world audit + explicit user decision | P1 | MEDIUM | user decision | Not started |
 | 12 | E4 Guidance content rows (phase change, recap, ownership) | P2 | MEDIUM | none (T0.3 landed) | Not started |
 | 13 | E1 `stack_max` decision + registry forwarding | P2 | MEDIUM | user decision | Not started |
@@ -193,7 +196,7 @@ acceptance gate; **HIGH** = blocks the next playable milestone or acceptance evi
 | 15 | E2 Early-game navigation/pacing | P2 | LOW | T0.4 friction observation (conditional) | Not started |
 | 16 | E5 Living-reference sync (09 FFI / 10 code) | P2 | LOW | T0 + F11 stabilization (S1) | Not started |
 | 17 | World-systems wave: F15 → F20 → F21 → F22/F23, F25, F26 | P1/P2 | MEDIUM | F21 after F20; F21 unlocks fluid F11 recipes; F26 needs natural water (landed) | Not started |
-| 18 | Factory-depth wave: F12 → F24, F13, F14, F16, F17 | P1/P2 | MEDIUM | F24 after F12; F14 after F21/F25; fluid F11 recipes after F21 | Not started |
+| 18 | Factory-depth wave: F12 (inserters, underground belts/pipes, belt sorters/mergers/splitters) → F24, F13, F14, F16, F17 | P1/P2 | MEDIUM | F24 after F12; F14 after F21/F25; fluid F11 recipes after F21 | Not started |
 | 19 | Nuclear/fusion/space wave: F18 → F27 → F19; F28 alongside | P1 | MEDIUM | F27 gates F19 (mandatory rocket engine) | Not started |
 | 20 | Hardening/release: scale benchmarks → 72-hour soak → final F01–F28 acceptance | P1 | HIGH | waves 17–19 | Not started |
 
@@ -337,9 +340,9 @@ expansion.
    container capacities, backpressure and id rules through the real `FactoryBridge` and stock
    protocol. Add recorded driver rows for fill/hold cycle, drag mid-cycle, chest-through-belt and
    edit-during-production. The Tier-2 harness exists; this is **unblocked**, not blocked.
-2. **H2 — F02 step-7 reconciliation then deletion.** Prove native-inventory → mirror
-   reconciliation through the batch, then remove the legacy submit/mirror path and migrate its
-   remaining test consumers.
+2. **H2 — F02 step-7 reconciliation then deletion. CLOSED 2026-12-30** — superseded by the
+   inventory migration: the Rust store became the sole decider (no reconciliation path
+   remains) and the legacy submit/chat paths are removed (`inventory-rust-authority.md`).
 3. **H3 — F08/F10 crash and I/O matrix.** Add the player-database-save and batch-close fault
    points, the F01 restart-at-crash-point variant, and the complete F10
    milestone-transition/publication crash matrix specified by guide 11b §1 (including commit
@@ -382,8 +385,12 @@ the legacy-world behavior matches an explicit user-approved contract.
 - **World systems:** F15 → F20–F23 + F25 + F26 in dependency order. Real natural water liquids are
   landed; F20 oil-field biomes/finite oil and F26 hydro turbines are not. F26 produces EU only
   adjacent to natural water and refuses placement without it.
-- **Factory depth:** F12–F14, F16, F17, F24; fluid-consuming F11 recipes follow F21. F17 production
-  statistics/admin commands are distinct from the landed guidance-workstream HUDs.
+- **Factory depth:** F12–F14, F16, F17, F24; fluid-consuming F11 recipes follow F21. F12 covers the
+  inserters, the underground belts/pipes and the physical belt sorters/mergers/splitters (native
+  configuration + Rust-owned in-transit buffers, guide 11b §3 — the already-registered
+  `factuanti:sorter`, `factuanti:merger` and `factuanti:splitter` nodes and their WIP logistics
+  path are consolidated there); F24's chest network stays separate. F17 production statistics/admin
+  commands are distinct from the landed guidance-workstream HUDs.
 - **Nuclear/fusion/space:** F18 → F27 → F19, with F28 alongside the nuclear chain. F27 consumes
   depleted-uranium-derived plasma, produces clean EU and builds the mandatory rocket engine. F28
   uses `node_damage` and a wearable hazmat suit reducing that radiation damage by 95%.
@@ -402,17 +409,17 @@ the approved F01–F28 pack.
 | ID | Feature | Pri | Current status | Next work |
 |---|---|---|---|---|
 | F01 | Native node placement and prediction | P0 | Core and real placement paths landed | Missing real-path rows in S2 |
-| F02 | Formspec/command security | P0 | Steps 1–6 landed; legacy path remains | H2 |
+| F02 | Formspec/command security | P0 | Steps 1–6 + the generic command transport landed; the legacy per-command paths are removed (3a) | — |
 | F03 | Sparse IDs and unified registry | P0 | Core and registry round-trip landed | Node-backed edge proofs in S2 |
 | F04 | Stack/container/batch/generation integrity | P0 | Steps 1/3/4/9–13 landed; step 2 unblocked | H1 |
 | F05 | Boiler dual registration and fueled generator | P0 | Rust and generator paths landed | Boiler real `MEET_ADDNODE` proof in S2 |
 | F06 | Native crafting and survival acquisition | P0 | Full craft set and F10 gating landed | T0.4, then S0/S3/S4 |
 | F07 | Deposit authority and digging | P0 | Manual-dig/drill batch codecs landed | E3 design decisions |
 | F08 | Versioned persistence and journal | P0 | Core lifecycle landed | H3/H4/H5 |
-| F09 | Stock-client E2E harness | P0 | Tier-1 matrix and Tier-2 driver landed; `tier0_survival` PASS recorded 2026-12-29 | T0.4, then H1 |
+| F09 | Stock-client E2E harness | P0 | Tier-1 matrix and Tier-2 driver landed; `tier0_survival` PASS recorded; the drop-pickup row added 2026-12-30 | T0.4, then H1 |
 | F10 | Progression and enforced unlocks | P1 | Rule engine and enforcement landed | Human feedback in T0.1; crash matrix in H3 |
 | F11 | Recipe capacity and production chains | P1 | Wave-1 format/core and partial real-bridge proof landed | S1; fluid execution with F21 |
-| F12 | Inserters and underground belts/pipes | P1 | Not started | Factory-depth wave |
+| F12 | Inserters, underground belts/pipes and belt sorters/mergers/splitters | P1 | Not started; the registered sorter/merger/splitter nodes + WIP logistics path are consolidated per guide 11b §3 | Factory-depth wave |
 | F13 | Machine modules and copy/paste | P1 | Not started | Factory-depth wave |
 | F14 | Valves and power configuration | P1/P2 | Not started | After F21/F25 |
 | F15 | Exploration mapgen and limestone strata | P1 | Not started | World-systems wave |
@@ -443,9 +450,21 @@ The detailed ABI and format specifications remain in the guides; these rules are
    adapter. When Rust replaces a path, remove the obsolete C++ hook/FFI and update tests together.
 2. **Real-path evidence:** player-facing acceptance uses the unmodified stock protocol/client.
    Direct Rust tests prove rules, not placement, crafting, presentation or inventory integration.
-3. **Storage homes:** engine world state is in `<world>/world.sqlite`; simulation state is in
-   `factuanti.db` + `factuanti_journal.log`; native inventories/counters remain native-wins for
-   their data classes. Derived mirrors are rebuilt, never a second authority.
+ 3. **Storage homes:** engine world state is in `<world>/world.sqlite`; simulation state is in
+    `factuanti.db` + `factuanti_journal.log`. Derived mirrors are rebuilt, never a second
+    authority.
+    **Amendments A1–A3 (inventory-rust-authority plan, approved by the user execute directive
+    2026-12-29, landed 2026-12-30):** inventory content is **Rust-authority** end to end.
+    A1 — Factuanti container content (machine `input`/`output` lists, `factuanti:chest` lists)
+    moved from native-wins to the simulation store; the native `NodeMetadata` inventories of
+    Factuanti containers are transport mirrors — rebuilt idempotently from Rust state after
+    every committed batch, read-only for the engine, never merged back. A2 — player inventories
+    (main/craft/craftpreview/craftresult; detached stays engine-owned) moved to the same
+    authority; `RemotePlayer::inventory` is a transport mirror; the Lua `allow_*`/`on_*`
+    callbacks lost gating authority. A3 — the Lua inventory surface is removed (InvRef, object/
+    nodemeta inventory readers, ItemStack mutators, the player/detached dispatch);
+    `/give`/`/giveme`/`/pulverize`/`/clearinv` run through the generic Rust command registry
+    transport. Deposit counters and the other native data classes remain native-wins.
 4. **Legacy worlds:** under the current engine-layer user directive, a world without
    `world.sqlite` starts fresh and no legacy four-file migration is implied. That directive does
    not decide the remaining simulation-side legacy-world import: existing `migrate.rs` and

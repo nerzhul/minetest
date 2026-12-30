@@ -5,6 +5,7 @@
 #include <algorithm>
 #include "lua_api/l_env.h"
 #include "lua_api/l_internal.h"
+#include "lua_api/l_item.h"
 #include "lua_api/l_nodemeta.h"
 #include "lua_api/l_nodetimer.h"
 #include "lua_api/l_noise.h"
@@ -615,6 +616,48 @@ int ModApiEnv::l_add_item(lua_State *L)
 	PCALL_RESL(L, lua_pcall(L, 2, 1, error_handler));
 
 	lua_remove(L, error_handler);
+	return 1;
+}
+
+// The Rust-backed bridge for the engine builtin item pickup (item.lua's
+// core.item_pickup): adds the stack to the player's main list through the
+// store adapter (Rust decides placement) and returns the leftover itemstack
+// (empty when the whole stack fit). Runs under the ambient engine env lock
+// (the object-punch path), matching the adapter's contract.
+int ModApiEnv::l_add_item_to_player(lua_State *L)
+{
+	GET_ENV_PTR;
+	const std::string player_name = luaL_checkstring(L, 1);
+	ItemStack item = read_item(L, 2, getGameDef(L)->idef());
+	if (item.empty()) {
+		LuaItemStack::create(L, item);
+		return 1;
+	}
+#ifdef BUILD_FACTUANTI_RUST
+	Server *server = env->getServer();
+	if (server) {
+		ItemStack leftover;
+		if (server->adapterAddItem(player_name, "main", item, leftover)) {
+			LuaItemStack::create(L, leftover);
+			return 1;
+		}
+		// The Rust path declined — never in the Factuanti game (items are
+		// registry-known, players representable, the adapter bootstraps on
+		// first touch): fall through to the engine path.
+	}
+#endif
+	// Engine fallback (a non-Factuanti build, or a declined Rust path).
+	RemotePlayer *player = env->getPlayer(player_name);
+	if (player) {
+		InventoryList *list = player->inventory.getList("main");
+		if (list) {
+			LuaItemStack::create(L, list->addItem(item));
+			return 1;
+		}
+	}
+	// No such player / no main list: the stack is not picked up (it stays
+	// in the world entity) — returned untouched.
+	LuaItemStack::create(L, item);
 	return 1;
 }
 
@@ -1366,6 +1409,7 @@ void ModApiEnv::Initialize(lua_State *L, int top)
 	API_FCT(swap_node);
 	API_FCT(bulk_swap_node);
 	API_FCT(add_item);
+	API_FCT(add_item_to_player);
 	API_FCT(remove_node);
 	API_FCT(get_node_raw);
 	API_FCT(get_node_light);

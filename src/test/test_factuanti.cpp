@@ -27,6 +27,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 // === Vérifications d'ABI (POD Rust ↔ C++) =================================
@@ -64,7 +65,33 @@ static_assert(sizeof(BlockPosPod) == 6, "ABI: BlockPosPod");
 static_assert(sizeof(SimDeltaPod) == 48, "ABI: SimDeltaPod");
 static_assert(offsetof(SimDeltaPod, payload) == 16,
 		"ABI: SimDeltaPod::payload offset");
-static_assert(sizeof(SimItemStackPod) == 4, "ABI: SimItemStackPod");
+static_assert(sizeof(SimItemStackPod) == 6, "ABI: SimItemStackPod");
+
+// Container content FFI (inventory-rust-authority Increment 1c): the PODs
+// ABI-mirror factory_rust/src/types.rs — the Rust `container_pod_layout`
+// test pins the same sizes on the Rust side.
+static_assert(sizeof(FactoryContainerSlotPod) == 12,
+		"ABI: FactoryContainerSlotPod");
+static_assert(sizeof(FactoryContainerInfoPod) == 12,
+		"ABI: FactoryContainerInfoPod");
+static_assert(sizeof(FactoryContainerListSpecPod) == 8,
+		"ABI: FactoryContainerListSpecPod");
+static_assert(sizeof(FactoryContainerActionPod) == 32,
+		"ABI: FactoryContainerActionPod");
+static_assert(sizeof(FactoryContainerActionResultPod) == 20,
+		"ABI: FactoryContainerActionResultPod");
+
+// Player inventory FFI (inventory-rust-authority Increment 2a): the PODs
+// ABI-mirror factory_rust/src/types.rs — the Rust `player_pod_layout` test
+// pins the same sizes.
+static_assert(sizeof(FactoryPlayerActionPod) == 56,
+		"ABI: FactoryPlayerActionPod");
+static_assert(sizeof(FactoryPlayerActionResultPod) == 24,
+		"ABI: FactoryPlayerActionResultPod");
+static_assert(sizeof(FactoryPlayerListSpecPod) == 20,
+		"ABI: FactoryPlayerListSpecPod");
+static_assert(sizeof(FactoryPlayerCraftResultPod) == 24,
+		"ABI: FactoryPlayerCraftResultPod");
 
 // NodeDefPod (phase 1 + groupes factory_fluid/logistics phases 4b/5b +
 // forest & tools wave dig_immediate/drop_chance + water wave liquid
@@ -476,9 +503,9 @@ TEST_CASE("Factuanti: FFI — cycle furnace complet via FFI brute", "[factuanti]
 	// l'inventaire passe par la sync native→miroir (la voie légitime ; le
 	// batch possède désormais tout mouvement d'items).
 	{
-		SimItemStackPod in_buf[1] = {{10, 99}}; // iron_ore ×99 au slot 0
-		SimItemStackPod out_buf[1] = {{0, 0}};  // sortie vide (n_out=0)
-		CHECK(factory_sync_machine_inventories(handle, x, y, z, in_buf, 1,
+		SimItemStackPod in_buf[1] = {{10, 99, 0}}; // iron_ore ×99 au slot 0
+		SimItemStackPod out_buf[1] = {{0, 0, 0}};  // sortie vide (n_out=0)
+		CHECK(factory_seed_machine_inventories_test_only(handle, x, y, z, in_buf, 1,
 				out_buf, 0));
 	}
 
@@ -620,9 +647,9 @@ TEST_CASE("Factuanti: FFI — purificateur (concentré + gangue)",
 	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
 	// par la sync native→miroir.
 	{
-		SimItemStackPod in_buf[1] = {{200, 4}}; // raw coal impure ×4
-		SimItemStackPod out_buf[1] = {{0, 0}};
-		CHECK(factory_sync_machine_inventories(handle, x, y, z, in_buf, 1,
+		SimItemStackPod in_buf[1] = {{200, 4, 0}}; // raw coal impure ×4
+		SimItemStackPod out_buf[1] = {{0, 0, 0}};
+		CHECK(factory_seed_machine_inventories_test_only(handle, x, y, z, in_buf, 1,
 				out_buf, 0));
 	}
 
@@ -1211,9 +1238,9 @@ TEST_CASE("Factuanti: FFI — soumission formspec + sync inventoires", "[factuan
 	CHECK(factory_add_power_node(handle, x, y, z, 1, 100, 0, 128, 0));
 
 	// Sync des inventoires depuis la "vue C++" : 10 minerai dans l'input
-	SimItemStackPod input[2] = {{10, 10}, {0, 0}}; // 10 minerai (item_id 10)
-	SimItemStackPod output[2] = {{0, 0}, {0, 0}};
-	CHECK(factory_sync_machine_inventories(handle, x, y, z, input, 2, output, 2));
+	SimItemStackPod input[2] = {{10, 10, 0}, {0, 0, 0}}; // 10 minerai (item_id 10)
+	SimItemStackPod output[2] = {{0, 0, 0}, {0, 0, 0}};
+	CHECK(factory_seed_machine_inventories_test_only(handle, x, y, z, input, 2, output, 2));
 
 	// Soumission textlist : "CHG:1" (idx 1-based) → recette index 0
 	// (ore → ingot) pour la furnace.
@@ -1245,8 +1272,8 @@ TEST_CASE("Factuanti: FFI — soumission formspec + sync inventoires", "[factuan
 	// Sync vide → inventoires vidés côté Rust (la sync native→miroir est
 	// prouvée par son retour ; la lecture du miroir via take_output est
 	// supprimée — F04 step 12).
-	SimItemStackPod empty[1] = {{0, 0}};
-	CHECK(factory_sync_machine_inventories(handle, x, y, z, empty, 1, empty, 1));
+	SimItemStackPod empty[1] = {{0, 0, 0}};
+	CHECK(factory_seed_machine_inventories_test_only(handle, x, y, z, empty, 1, empty, 1));
 
 	factory_destroy(handle);
 }
@@ -1641,9 +1668,9 @@ TEST_CASE("Factuanti: FFI — persistence fresh + snapshot round-trip (F08)",
 	CHECK(factory_add_machine(handle, X, Y, Z, MTP_FURNACE));
 	CHECK(factory_set_recipe(handle, X, Y, Z, 0));
 	{
-		SimItemStackPod in_buf[1] = {{10, 1}}; // iron_ore ×1
-		SimItemStackPod out_buf[1] = {{0, 0}};
-		CHECK(factory_sync_machine_inventories(handle, X, Y, Z, in_buf, 1,
+		SimItemStackPod in_buf[1] = {{10, 1, 0}}; // iron_ore ×1
+		SimItemStackPod out_buf[1] = {{0, 0, 0}};
+		CHECK(factory_seed_machine_inventories_test_only(handle, X, Y, Z, in_buf, 1,
 				out_buf, 0));
 	}
 
@@ -1723,9 +1750,9 @@ TEST_CASE("Factuanti: FFI — batch prepare/commit (F08/F04 substrate)",
 	CHECK(factory_add_machine(handle, X, Y, Z, MTP_FURNACE));
 	CHECK(factory_set_recipe(handle, X, Y, Z, 0));
 	{
-		SimItemStackPod in_buf[1] = {{10, 1}}; // iron_ore ×1
-		SimItemStackPod out_buf[1] = {{0, 0}};
-		CHECK(factory_sync_machine_inventories(handle, X, Y, Z, in_buf, 1,
+		SimItemStackPod in_buf[1] = {{10, 1, 0}}; // iron_ore ×1
+		SimItemStackPod out_buf[1] = {{0, 0, 0}};
+		CHECK(factory_seed_machine_inventories_test_only(handle, X, Y, Z, in_buf, 1,
 				out_buf, 0));
 	}
 
@@ -2039,6 +2066,422 @@ TEST_CASE("Factuanti: F04 step 10 — chest gets real 8+8 lists through the "
 	CHECK(map.getNodeMetadata(stone_pos) == nullptr);
 }
 
+TEST_CASE("Factuanti: container mirror rebuild + chest lifecycle "
+		"(Increment 1d, amendment A1)", "[factuanti]")
+{
+	DummyGameDef gamedef;
+	NodeDefManager *nodedef = gamedef.getWritableNodeDefManager();
+	IWritableItemDefManager *itemdef = gamedef.getWritableItemDefManager();
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+	FactoryHandle *handle = bridge.getHandle();
+
+	const v3s16 pos(9, 3, 9);
+	TestMap map(&gamedef);
+	map.createBlockAt(pos);
+	map.setNode(pos, MapNode(nodedef->getId("factuanti:chest")));
+
+	// The native mirror lists exist through the generic storage path.
+	factuanti::storeNodeContainerMetadata(map, pos, "factuanti:chest",
+			itemdef);
+	NodeMetadata *meta = map.getNodeMetadata(pos);
+	REQUIRE(meta != nullptr);
+	Inventory *inv = meta->getInventory();
+	REQUIRE(inv != nullptr);
+	InventoryList *input = inv->getList("input");
+	REQUIRE(input != nullptr);
+
+	// Placement lifecycle: the Rust store is created (chest 8+8).
+	bridge.onContainerNodePlaced(pos, "factuanti:chest");
+	CHECK(bridge.containerAt(pos));
+	FactoryContainerInfoPod info;
+	CHECK(factory_container_info(handle, pos.X, pos.Y, pos.Z, &info));
+	CHECK(info.list_count == 2);
+	CHECK(info.sizes[0] == 8);
+	CHECK(info.sizes[1] == 8);
+	// Placement is once: a second create refuses (never double-stored).
+	bridge.onContainerNodePlaced(pos, "factuanti:chest");
+	CHECK(bridge.containerAt(pos));
+
+	// Seed through the authority under the write transaction.
+	CHECK(factory_write_transaction_begin(handle));
+	FactoryContainerActionPod put;
+	put.action = FACTUANTI_CONTAINER_ACTION_PUT;
+	put.from_list = -1;
+	put.from_slot = -1;
+	put.to_list = 0;
+	put.to_slot = 0;
+	put.item_id = 2; // factuanti:coal (registry id)
+	put.count = 5;
+	put.wear = 0;
+	FactoryContainerActionResultPod res;
+	CHECK(bridge.applyContainerPlayerActionLocked(pos, "tester", put, res));
+	CHECK(res.status == FACTUANTI_CONTAINER_STATUS_APPLIED);
+	CHECK(res.moved == 5);
+	CHECK(factory_write_transaction_end(handle));
+
+	// The native mirror is untouched until a rebuild runs.
+	CHECK(input->getItem(0).empty());
+
+	// Rebuild: the native list carries the authoritative content. The read
+	// entry is `_locked` — the rebuild runs inside the write transaction
+	// (the production hooks: the post-commit batch rebuild and the 1f
+	// player-action routing).
+	CHECK(factory_write_transaction_begin(handle));
+	REQUIRE(factuanti::rebuildContainerMirror(handle, map, pos, itemdef));
+	CHECK(input->getItem(0).name == "factuanti:coal");
+	CHECK(input->getItem(0).count == 5);
+
+	// Idempotent: a second rebuild changes nothing.
+	REQUIRE(factuanti::rebuildContainerMirror(handle, map, pos, itemdef));
+	CHECK(input->getItem(0).count == 5);
+	CHECK(factory_write_transaction_end(handle));
+
+	// Guard discipline: without the write transaction the read entry fails
+	// closed — the rebuild leaves the native lists untouched. A native-only
+	// edit survives the refused rebuild and heals on the next committed one.
+	input->changeItem(0, ItemStack());
+	factuanti::rebuildContainerMirror(handle, map, pos, itemdef); // no tx
+	CHECK(input->getItem(0).empty());
+	CHECK(factory_write_transaction_begin(handle));
+	REQUIRE(factuanti::rebuildContainerMirror(handle, map, pos, itemdef));
+	CHECK(input->getItem(0).count == 5);
+	CHECK(factory_write_transaction_end(handle));
+
+	// Removal lifecycle: the store is gone; a rebuild without a store
+	// fails closed and leaves the native lists untouched (transport,
+	// never guessed).
+	bridge.onContainerNodeRemoved(pos);
+	CHECK(!bridge.containerAt(pos));
+	CHECK(!factuanti::rebuildContainerMirror(handle, map, pos, itemdef));
+}
+
+TEST_CASE("Factuanti: player mirror helpers — bootstrap/rebuild/write-through "
+		"(Increment 2b, amendment A2)", "[factuanti]")
+{
+	DummyGameDef gamedef;
+	NodeDefManager *nodedef = gamedef.getWritableNodeDefManager();
+	IWritableItemDefManager *itemdef = gamedef.getWritableItemDefManager();
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+	factuanti::registerItemsFromRust(itemdef);
+
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+	FactoryHandle *handle = bridge.getHandle();
+
+	// The native player inventory (the engine shape: main + craft).
+	Inventory inv(itemdef);
+	inv.addList("main", 4);
+	inv.addList("craft", 2);
+	InventoryList *main = inv.getList("main");
+	REQUIRE(main != nullptr);
+	// Native content: 3 coal in main[0] — the bootstrap seeds from here.
+	main->changeItem(0, ItemStack("factuanti:coal", 3, 0, itemdef));
+
+	// No store yet: the write-through is a no-op (nothing to sync).
+	factuanti::pushPlayerListsToStore(handle, &inv, "alice");
+	CHECK(!factory_player_inventory_at(handle, "alice"));
+
+	// Bootstrap: the store is born from the CURRENT native state
+	// (native == store at birth).
+	REQUIRE(factuanti::bootstrapPlayerStore(handle, &inv, "alice"));
+	CHECK(factory_player_inventory_at(handle, "alice"));
+	// Idempotent: a second bootstrap never replaces the authority.
+	CHECK(factuanti::bootstrapPlayerStore(handle, &inv, "alice"));
+
+	// The store carries the seeded content (read under the transaction).
+	CHECK(factory_write_transaction_begin(handle));
+	std::vector<FactoryContainerSlotPod> slots(4);
+	uint32_t n = factory_player_inventory_read_locked(handle, "alice",
+			"main", slots.data(), 4);
+	CHECK(n == 4);
+	CHECK(slots[0].item_id == 2); // factuanti:coal (registry id)
+	CHECK(slots[0].count == 3);
+	CHECK(slots[1].item_id == 0); // the untouched slots stay empty
+	CHECK(factory_write_transaction_end(handle));
+
+	// Rebuild: the mirror is restored from the store (idempotent).
+	CHECK(factory_write_transaction_begin(handle));
+	REQUIRE(factuanti::rebuildPlayerMirror(handle, &inv, "alice", itemdef));
+	CHECK(main->getItem(0).name == "factuanti:coal");
+	CHECK(main->getItem(0).count == 3);
+	CHECK(factory_write_transaction_end(handle));
+
+	// Write-through: a native mutation (the Lua pickup path) reaches the
+	// store — the authority never goes stale behind a native write.
+	main->changeItem(1, ItemStack("factuanti:coal", 7, 0, itemdef));
+	factuanti::pushPlayerListsToStore(handle, &inv, "alice");
+	CHECK(factory_write_transaction_begin(handle));
+	std::vector<FactoryContainerSlotPod> pushed(4);
+	n = factory_player_inventory_read_locked(handle, "alice", "main",
+			pushed.data(), 4);
+	CHECK(n == 4);
+	CHECK(pushed[0].count == 3);
+	CHECK(pushed[1].item_id == 2);
+	CHECK(pushed[1].count == 7);
+	CHECK(factory_write_transaction_end(handle));
+
+	// Guard discipline: without the write transaction the read entry fails
+	// closed — the rebuild leaves the native lists untouched. A native-only
+	// edit survives the refused rebuild and heals on the next allowed one.
+	main->changeItem(0, ItemStack());
+	factuanti::rebuildPlayerMirror(handle, &inv, "alice", itemdef); // no tx
+	CHECK(main->getItem(0).empty());
+	CHECK(factory_write_transaction_begin(handle));
+	REQUIRE(factuanti::rebuildPlayerMirror(handle, &inv, "alice", itemdef));
+	CHECK(main->getItem(0).count == 3); // healed from the store
+	CHECK(factory_write_transaction_end(handle));
+
+	// A list name outside the FFI buffer domain refuses the bootstrap
+	// (fail closed — the player stays engine-owned, no half-born store).
+	Inventory long_names(itemdef);
+	long_names.addList("main", 2);
+	long_names.addList("averylonglistname", 2); // > 15 chars
+	CHECK(!factuanti::bootstrapPlayerStore(handle, &long_names, "bob"));
+	CHECK(!factory_player_inventory_at(handle, "bob"));
+}
+
+TEST_CASE("Factuanti: Increment 2e — ItemStack <-> slot POD round-trips "
+		"exhaustively over the registry", "[factuanti]")
+{
+	// Row: the representation boundary (engine ItemStack <-> authoritative
+	// slot POD) is lossless over the WHOLE registry — every occupied id
+	// round-trips name/count/wear through the production converters, the
+	// derived stack limit is always in domain, and every fail-closed path
+	// (registry-unknown name, out-of-domain POD fields, sparse-space gap id)
+	// refuses instead of guessing.
+	DummyGameDef gamedef;
+	NodeDefManager *nodedef = gamedef.getWritableNodeDefManager();
+	IWritableItemDefManager *itemdef = gamedef.getWritableItemDefManager();
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+	factuanti::registerItemsFromRust(itemdef);
+
+	// The id space is sparse (raw-ore variants and gangue live at high ids):
+	// iterate the SPACE, not the entry count (which would truncate).
+	const u32 id_space = factory_item_id_space();
+	REQUIRE(id_space > 0);
+
+	// Corner (count, wear) pairs: pristine, mid, and the u16 maxima on both
+	// fields (the engine stack carries count/wear as u16; the POD fields are
+	// u32 — every in-domain value must survive the boundary). TOOL stacks
+	// are an exception the ENGINE makes: the ItemStack constructor clamps a
+	// tool's count to 1 (inventory.cpp:38-39), so tools round-trip at
+	// count=1 with every wear value (wear is never clamped).
+	static const std::pair<u16, u16> plain_corners[] = {
+			{1, 0}, {99, 12345}, {65535, 65535}};
+	static const std::pair<u16, u16> tool_corners[] = {
+			{1, 0}, {1, 12345}, {1, 65535}};
+
+	u32 round_tripped = 0;
+	u32 gaps = 0;
+	uint16_t gap_id = 0;
+	for (u32 id = 0; id < id_space; ++id) {
+		const char *name = factory_item_name(static_cast<uint16_t>(id));
+		if (!name || !name[0]) {
+			// Gap id: 0 is the reserved empty sentinel; any other gap
+			// exercises the fail-closed unknown-id path below.
+			if (id != 0) {
+				++gaps;
+				if (!gap_id)
+					gap_id = static_cast<uint16_t>(id);
+			}
+			continue;
+		}
+		const std::string item_name(name);
+		const uint16_t uid = static_cast<uint16_t>(id);
+
+		// The stack limit is derived from the registry, never fabricated
+		// (F03): every real entry carries a limit in 1..=65535.
+		const u32 stack_max = factory_item_stack_max(uid);
+		CHECK((stack_max >= 1u && stack_max <= 65535u));
+
+		const bool is_tool =
+				itemdef->get(item_name).type == ITEM_TOOL;
+		const std::pair<u16, u16> *corners =
+				is_tool ? tool_corners : plain_corners;
+		const size_t corner_count = is_tool ?
+				sizeof(tool_corners) / sizeof(tool_corners[0]) :
+				sizeof(plain_corners) / sizeof(plain_corners[0]);
+		for (size_t ci = 0; ci < corner_count; ++ci) {
+			const std::pair<u16, u16> &corner = corners[ci];
+			// native -> POD: id, count and wear land in the domain fields.
+			ItemStack original(item_name, corner.first, corner.second,
+					itemdef);
+			FactoryContainerSlotPod pod = {};
+			REQUIRE(factuanti::slotPodFromStack(original, pod));
+			CHECK(pod.item_id == uid);
+			CHECK(pod.count == corner.first);
+			CHECK(pod.wear == corner.second);
+			// POD -> native: the same stack comes back, unchanged.
+			ItemStack restored;
+			REQUIRE(factuanti::stackFromSlotPod(pod, itemdef, restored));
+			CHECK(restored.name == item_name);
+			CHECK(restored.count == corner.first);
+			CHECK(restored.wear == corner.second);
+		}
+		++round_tripped;
+	}
+
+	// A meaningful registry round-tripped, and the sparse space has gaps —
+	// proving the iteration reached the fail-closed unknown-id path.
+	CHECK(round_tripped > 0);
+	CHECK(gaps > 0);
+	CHECK(gap_id != 0);
+
+	// The empty stack round-trips as the representable zero pod.
+	ItemStack empty_stack;
+	FactoryContainerSlotPod empty_pod = {};
+	REQUIRE(factuanti::slotPodFromStack(empty_stack, empty_pod));
+	CHECK(empty_pod.item_id == 0);
+	CHECK(empty_pod.count == 0);
+	CHECK(empty_pod.wear == 0);
+	ItemStack from_empty;
+	REQUIRE(factuanti::stackFromSlotPod(empty_pod, itemdef, from_empty));
+	CHECK(from_empty.empty());
+
+	// A pod with a nonzero id but zero count is an empty slot (the store
+	// occupancy rule: item_id != 0 && count != 0).
+	FactoryContainerSlotPod zero_count = {};
+	zero_count.item_id = 2; // factuanti:coal
+	zero_count.count = 0;
+	zero_count.wear = 5;
+	ItemStack from_zero_count;
+	REQUIRE(factuanti::stackFromSlotPod(zero_count, itemdef,
+			from_zero_count));
+	CHECK(from_zero_count.empty());
+
+	// Fail closed — a registry-unknown native stack never enters the POD.
+	ItemStack unknown("factuanti:definitely_not_registered", 1, 0,
+			itemdef);
+	FactoryContainerSlotPod unknown_pod = {};
+	CHECK(!factuanti::slotPodFromStack(unknown, unknown_pod));
+
+	// Fail closed — out-of-domain POD fields and unknown ids never become a
+	// native stack (the caller leaves the live slot untouched).
+	ItemStack bad;
+	FactoryContainerSlotPod bad_id = {};
+	bad_id.item_id = 65536; // past the u16 registry domain
+	bad_id.count = 1;
+	CHECK(!factuanti::stackFromSlotPod(bad_id, itemdef, bad));
+	FactoryContainerSlotPod bad_count = {};
+	bad_count.item_id = 2;
+	bad_count.count = 65536;
+	CHECK(!factuanti::stackFromSlotPod(bad_count, itemdef, bad));
+	FactoryContainerSlotPod bad_wear = {};
+	bad_wear.item_id = 2;
+	bad_wear.count = 1;
+	bad_wear.wear = 65536;
+	CHECK(!factuanti::stackFromSlotPod(bad_wear, itemdef, bad));
+	FactoryContainerSlotPod gap_pod = {};
+	gap_pod.item_id = gap_id; // a sparse-space gap: registry-unknown
+	gap_pod.count = 1;
+	CHECK(!factuanti::stackFromSlotPod(gap_pod, itemdef, bad));
+}
+
+TEST_CASE("Factuanti: Increment 2c — Rust-decided add adapter for the "
+		"builtin pickup bridge (Q7)", "[factuanti]")
+{
+	// Row: the builtin pickup bridge (core.add_item_to_player) routes the
+	// player main-list adds through the Rust store (Q7 adapter): the STORE
+	// decides the mutation (the shared slot rules) and the mirror is rebuilt
+	// from it. Every fallback (no store after the bootstrap attempt,
+	// unrepresentable player, registry-unknown item, oversized add) leaves
+	// the native state untouched for the engine path.
+	DummyGameDef gamedef;
+	NodeDefManager *nodedef = gamedef.getWritableNodeDefManager();
+	IWritableItemDefManager *itemdef = gamedef.getWritableItemDefManager();
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+	factuanti::registerItemsFromRust(itemdef);
+
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+	FactoryHandle *handle = bridge.getHandle();
+
+	// --- add: the store decides (merge/first-empty) -----------------
+	// No store yet: the first add boots the authority from the native state.
+	Inventory inv(itemdef);
+	inv.addList("main", 4);
+	InventoryList *main = inv.getList("main");
+	REQUIRE(main != nullptr);
+	main->changeItem(0, ItemStack("factuanti:coal", 3, 0, itemdef));
+
+	ItemStack leftover;
+	REQUIRE(factuanti::routePlayerAddItem(handle, &inv, "alice", "main",
+			ItemStack("factuanti:coal", 5, 0, itemdef), itemdef,
+			leftover));
+	CHECK(leftover.empty()); // everything fit (3 + 5 <= 999)
+	CHECK(main->getItem(0).name == "factuanti:coal");
+	CHECK(main->getItem(0).count == 8); // the mirror carries the merge
+	// A new item goes to the first empty slot.
+	REQUIRE(factuanti::routePlayerAddItem(handle, &inv, "alice", "main",
+			ItemStack("factuanti:wood", 2, 0, itemdef), itemdef,
+			leftover));
+	CHECK(leftover.empty());
+	CHECK(main->getItem(1).name == "factuanti:wood");
+	CHECK(main->getItem(1).count == 2);
+	// The store carries the same content.
+	CHECK(factory_write_transaction_begin(handle));
+	std::vector<FactoryContainerSlotPod> slots(4);
+	uint32_t n = factory_player_inventory_read_locked(handle, "alice",
+			"main", slots.data(), 4);
+	CHECK(n == 4);
+	CHECK(slots[0].item_id == 2); // factuanti:coal
+	CHECK(slots[0].count == 8);
+	CHECK(slots[1].item_id == 5); // factuanti:wood
+	CHECK(slots[1].count == 2);
+	CHECK(factory_write_transaction_end(handle));
+
+	// Partial add: the input is NOT oversized (within the registry limit)
+	// but the list cannot hold it all — the leftover is the shortfall, and
+	// the ENGINE produces the same placement and leftover (the merge rule
+	// coincides: room = limit - count).
+	Inventory small_inv(itemdef);
+	small_inv.addList("main", 1);
+	InventoryList *small_main = small_inv.getList("main");
+	small_main->changeItem(0, ItemStack("factuanti:coal", 900, 0, itemdef));
+	ItemStack leftover3;
+	REQUIRE(factuanti::routePlayerAddItem(handle, &small_inv, "bob", "main",
+			ItemStack("factuanti:coal", 200, 0, itemdef), itemdef,
+			leftover3));
+	CHECK(leftover3.name == "factuanti:coal");
+	CHECK(leftover3.count == 101); // 999 - 900 = 99 room; 200 - 99 = 101
+	CHECK(small_main->getItem(0).count == 999);
+	Inventory equiv(itemdef);
+	equiv.addList("main", 1);
+	equiv.getList("main")->changeItem(0,
+			ItemStack("factuanti:coal", 900, 0, itemdef));
+	ItemStack engine_leftover = equiv.getList("main")->addItem(
+			ItemStack("factuanti:coal", 200, 0, itemdef));
+	CHECK(engine_leftover.count == leftover3.count);
+	CHECK(equiv.getList("main")->getItem(0).count ==
+			small_main->getItem(0).count);
+
+	// An OVERSIZED add (count above the registry limit): the engine places
+	// the whole stack into an empty slot (uncapped), the store caps at the
+	// limit — the adapter falls back so the engine keeps deciding.
+	Inventory oversized_inv(itemdef);
+	oversized_inv.addList("main", 1);
+	ItemStack leftover4;
+	CHECK(!factuanti::routePlayerAddItem(handle, &oversized_inv, "frank",
+			"main", ItemStack("factuanti:coal", 65535, 0, itemdef),
+			itemdef, leftover4));
+	CHECK(oversized_inv.getList("main")->getItem(0).empty());
+
+	// --- guards: an unrepresentable player never gets a store --------------
+	Inventory eve_inv(itemdef);
+	eve_inv.addList("main", 2);
+	eve_inv.getList("main")->changeItem(0,
+			ItemStack("default:dirt", 1, 0, itemdef));
+	ItemStack leftover6;
+	CHECK(!factuanti::routePlayerAddItem(handle, &eve_inv, "eve", "main",
+			ItemStack("factuanti:coal", 1, 0, itemdef), itemdef,
+			leftover6));
+	CHECK(!factory_player_inventory_at(handle, "eve"));
+	CHECK(eve_inv.getList("main")->getItem(0).name == "default:dirt");
+}
+
 TEST_CASE("Factuanti: F04 step 10 — delta-driven NODE_CHANGE placement "
 		"cannot bypass generic storage", "[factuanti]")
 {
@@ -2146,12 +2589,16 @@ TEST_CASE("Factuanti: F04 step 11 — C++ item-move rules deleted, transfer "
 TEST_CASE("Factuanti: F04 step 12 — per-machine FFI family deleted, the "
 		"drained batch owns machine inventory", "[factuanti]")
 {
-	// Structural proof (F04 step 12): the per-machine inventory FFI family
-	// (factory_machine_put_input / take_output / count) and its dead bridge
-	// wrappers are DELETED — direct mirror mutations outside the drained
-	// batch were a second game-rules path. Machine inventory moves ride
-	// OP_KIND_TRANSFER and the commit reconciles the mirrors; the canonical
-	// guarded mirror reconciliation is factory_sync_machine_inventories_locked.
+	// Structural proof (F04 step 12 + inventory-rust-authority A1): the
+	// per-machine inventory FFI family (factory_machine_put_input /
+	// take_output / count) and its dead bridge wrappers are DELETED — direct
+	// mirror mutations outside the drained batch were a second game-rules
+	// path. Machine inventory moves ride OP_KIND_TRANSFER and the commit
+	// reconciles the mirrors. The native→sim sync family
+	// (factory_sync_machine_inventories[_locked]) is retired with the 1f
+	// routing — the Rust store is the sole authority; the test-only seed
+	// entry (factory_seed_machine_inventories_test_only) replaces it for
+	// test seeding.
 	const std::string bridge_h =
 			readRepoSource("/src/factuanti/factory_bridge.h");
 	REQUIRE(!bridge_h.empty());
@@ -2161,9 +2608,11 @@ TEST_CASE("Factuanti: F04 step 12 — per-machine FFI family deleted, the "
 	CHECK(countOccurrences(bridge_h, "machinePutInput(") == 0);
 	CHECK(countOccurrences(bridge_h, "machineTakeOutput(") == 0);
 	CHECK(countOccurrences(bridge_h, "getMachineCount(") == 0);
-	// The canonical guarded mirror reconciliation is declared.
+	// The native→sim sync family is gone; the test-only seed entry is the
+	// declared replacement.
+	CHECK(countOccurrences(bridge_h, "factory_sync_machine_inventories") == 0);
 	CHECK(countOccurrences(
-			bridge_h, "factory_sync_machine_inventories_locked(") == 1);
+			bridge_h, "factory_seed_machine_inventories_test_only(") == 1);
 
 	const std::string bridge_cpp =
 			readRepoSource("/src/factuanti/factory_bridge.cpp");
@@ -2179,9 +2628,11 @@ TEST_CASE("Factuanti: F04 step 12 — per-machine FFI family deleted, the "
 	CHECK(countOccurrences(ffi_rs, "fn factory_machine_put_input") == 0);
 	CHECK(countOccurrences(ffi_rs, "fn factory_machine_take_output") == 0);
 	CHECK(countOccurrences(ffi_rs, "fn factory_machine_count") == 0);
-	// The canonical guarded mirror reconciliation exists in the FFI.
+	// The native→sim sync family is retired (amendment A1); the test-only
+	// seed entry exists in the FFI as its replacement.
+	CHECK(countOccurrences(ffi_rs, "fn factory_sync_machine_inventories") == 0);
 	CHECK(countOccurrences(
-			ffi_rs, "fn factory_sync_machine_inventories_locked") == 1);
+			ffi_rs, "fn factory_seed_machine_inventories_test_only") == 1);
 
 	// The drained-batch adapter calls the canonical `_locked` names (the
 	// F04 guard discipline: every guard-held mutation is `_locked`).
@@ -2194,6 +2645,69 @@ TEST_CASE("Factuanti: F04 step 12 — per-machine FFI family deleted, the "
 			persistence_cpp, "factory_batch_commit_locked(") >= 1);
 	CHECK(countOccurrences(persistence_cpp,
 			"factory_batch_verify_preimages_locked(") >= 1);
+}
+
+TEST_CASE("Factuanti: Increment 3c — the Lua inventory surface is removed "
+		"(amendment A3)", "[factuanti]")
+{
+	// Structural proof: no Lua entry point can read or write inventory
+	// content anymore — the InvRef bindings and module registration, the
+	// object/nodemeta inventory readers, the ItemStack mutators and the
+	// player/detached gating + notification dispatch are gone (the Rust
+	// store is the sole decider; the builtin pickup bridge routes through
+	// the Rust adapter). The nodemeta dispatch and the ItemStack readers
+	// (plus the drop-ack `clear`) survive by design.
+
+	const std::string scripting =
+			readRepoSource("/src/script/scripting_server.cpp");
+	REQUIRE(!scripting.empty());
+	CHECK(countOccurrences(scripting, "InvRef::Register") == 0);
+	CHECK(countOccurrences(scripting, "ModApiInventory::Initialize") == 0);
+
+	const std::string l_object =
+			readRepoSource("/src/script/lua_api/l_object.cpp");
+	REQUIRE(!l_object.empty());
+	CHECK(countOccurrences(
+			l_object, "luamethod(ObjectRef, get_inventory)") == 0);
+	CHECK(countOccurrences(
+			l_object, "luamethod(ObjectRef, get_wielded_item)") == 0);
+	CHECK(countOccurrences(
+			l_object, "luamethod(ObjectRef, set_wielded_item)") == 0);
+	CHECK(countOccurrences(
+			l_object, "luamethod(ObjectRef, get_wield_list)") == 0);
+	CHECK(countOccurrences(
+			l_object, "luamethod(ObjectRef, get_wield_index)") == 0);
+
+	const std::string l_nodemeta =
+			readRepoSource("/src/script/lua_api/l_nodemeta.cpp");
+	REQUIRE(!l_nodemeta.empty());
+	CHECK(countOccurrences(
+			l_nodemeta, "luamethod(NodeMetaRef, get_inventory)") == 0);
+
+	const std::string l_item =
+			readRepoSource("/src/script/lua_api/l_item.cpp");
+	REQUIRE(!l_item.empty());
+	CHECK(countOccurrences(l_item, "luamethod(LuaItemStack, add_item)") == 0);
+	CHECK(countOccurrences(l_item, "luamethod(LuaItemStack, take_item)") == 0);
+	CHECK(countOccurrences(l_item, "luamethod(LuaItemStack, set_count)") == 0);
+	CHECK(countOccurrences(l_item, "luamethod(LuaItemStack, set_wear)") == 0);
+	CHECK(countOccurrences(l_item, "luamethod(LuaItemStack, add_wear)") == 0);
+	CHECK(countOccurrences(l_item, "luamethod(LuaItemStack, replace)") == 0);
+	// The drop-ack protocol survives: the builtin item drop clears the
+	// stack copy and the C++ side reads the count back.
+	CHECK(countOccurrences(l_item, "luamethod(LuaItemStack, clear)") == 1);
+
+	const std::string s_player =
+			readRepoSource("/src/script/cpp_api/s_player.cpp");
+	REQUIRE(!s_player.empty());
+	CHECK(countOccurrences(s_player, "player_inventory_") == 0);
+
+	const std::string inv_mgr = readRepoSource("/src/inventorymanager.cpp");
+	REQUIRE(!inv_mgr.empty());
+	CHECK(countOccurrences(inv_mgr, "detached_inventory_") == 0);
+	CHECK(countOccurrences(inv_mgr, "player_inventory_") == 0);
+	// The nodemeta dispatch survives (engine-generic container callbacks).
+	CHECK(countOccurrences(inv_mgr, "nodemeta_inventory_") >= 1);
 }
 
 TEST_CASE("Factuanti: F02 step 6 — accepted submits route through the drained "

@@ -313,12 +313,28 @@ impl ProgressionSection {
 // is the canonical wire form of a machine's durable fields; the live
 // `FactorySim` `Machine` maps to/from it in the snapshot writer.
 
+/// One inventory slot in canonical wire form. The machines section v2
+/// (inventory-rust-authority amendment A1 / plan Q6): slots carry the tool
+/// wear so a worn stack survives container round-trips in the
+/// Rust-authoritative store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SlotRecord {
+    pub item_id: u16,
+    pub count: u16,
+    pub wear: u16,
+}
+
 /// Machines section format version (§4.3 section 1).
-pub const MACHINES_SECTION_VERSION: u32 = 1;
+///
+/// v2 (inventory-rust-authority A1): inventory slots carry `wear` (6 bytes
+/// per slot instead of 4). The decoder is version-strict — a v1 store is
+/// rejected, never silently upgraded: the game is in development and no
+/// data migration exists or is planned (worlds start fresh).
+pub const MACHINES_SECTION_VERSION: u32 = 2;
 
 /// Fixed per-machine bytes: position (3×i16) + type(4) + state(4) + progress(4)
-/// + recipe(2) + input(4×4) + output(4×4) + miner target (2+4+1).
-const PER_MACHINE_BYTES: usize = 6 + 4 + 4 + 4 + 2 + 16 + 16 + 2 + 4 + 1;
+/// + recipe(2) + input(4×6) + output(4×6) + miner target (2+4+1).
+const PER_MACHINE_BYTES: usize = 6 + 4 + 4 + 4 + 2 + 24 + 24 + 2 + 4 + 1;
 
 /// A machine's durable state in canonical wire form (§4.3 section 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,10 +349,10 @@ pub struct MachineRecord {
     pub progress: u32,
     /// Selected recipe id; `u16::MAX` = none.
     pub recipe_id: u16,
-    /// Input inventory: four `(item_id, count)` stacks.
-    pub input: [(u16, u16); 4],
-    /// Output inventory: four `(item_id, count)` stacks.
-    pub output: [(u16, u16); 4],
+    /// Input inventory: four slots (item id, count, wear).
+    pub input: [SlotRecord; 4],
+    /// Output inventory: four slots (item id, count, wear).
+    pub output: [SlotRecord; 4],
     /// Miner target: raw item produced per cycle, 0 = no target.
     pub miner_target_item: u16,
     pub miner_ore_remaining: u32,
@@ -376,9 +392,10 @@ impl MachinesSection {
             w.write_u32(m.state)?;
             w.write_u32(m.progress)?;
             w.write_u16(m.recipe_id)?;
-            for &(item_id, cnt) in m.input.iter().chain(m.output.iter()) {
-                w.write_u16(item_id)?;
-                w.write_u16(cnt)?;
+            for &slot in m.input.iter().chain(m.output.iter()) {
+                w.write_u16(slot.item_id)?;
+                w.write_u16(slot.count)?;
+                w.write_u16(slot.wear)?;
             }
             w.write_u16(m.miner_target_item)?;
             w.write_u32(m.miner_ore_remaining)?;
@@ -406,12 +423,12 @@ impl MachinesSection {
             let state = r.read_u32()?;
             let progress = r.read_u32()?;
             let recipe_id = r.read_u16()?;
-            let mut input = [(0u16, 0u16); 4];
-            let mut output = [(0u16, 0u16); 4];
+            let mut input = [SlotRecord::default(); 4];
+            let mut output = [SlotRecord::default(); 4];
             for slot in input.iter_mut().chain(output.iter_mut()) {
-                let item_id = r.read_u16()?;
-                let cnt = r.read_u16()?;
-                *slot = (item_id, cnt);
+                slot.item_id = r.read_u16()?;
+                slot.count = r.read_u16()?;
+                slot.wear = r.read_u16()?;
             }
             let miner_target_item = r.read_u16()?;
             let miner_ore_remaining = r.read_u32()?;
@@ -432,6 +449,304 @@ impl MachinesSection {
             });
         }
         Ok(Self { machines })
+    }
+}
+
+// === Containers section (§4.3 section 10) ===================================
+//
+// The Rust-authoritative container content (inventory-rust-authority plan,
+// roadmap amendment A1): the lists and slots of every non-machine
+// `has_inventory` node (`factuanti:chest` and friends). The native
+// `NodeMetadata` inventories of these nodes are transport mirrors rebuilt
+// from this section — never a second authority.
+//
+// No data migration exists or is planned (development-stage worlds start
+// fresh): the section begins empty and containers are created when the node
+// is placed.
+
+/// Containers section format version (§4.3 section 10).
+pub const CONTAINERS_SECTION_VERSION: u32 = 1;
+
+/// One named list of a container in canonical wire form.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContainerListRecord {
+    pub name: String,
+    pub slots: Vec<SlotRecord>,
+}
+
+/// A container's durable state in canonical wire form (§4.3 section 10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerRecord {
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+    pub lists: Vec<ContainerListRecord>,
+}
+
+/// The containers section (§4.3 section 10): every container's authoritative
+/// content, canonically ordered by position.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContainersSection {
+    pub containers: Vec<ContainerRecord>,
+}
+
+impl ContainersSection {
+    /// Canonical per-container fixed bytes: position (3×i16) + list count.
+    const MIN_CONTAINER_BYTES: usize = 6 + 4;
+    /// Canonical per-list fixed bytes: name length + slot count.
+    const MIN_LIST_BYTES: usize = 4 + 4;
+    /// Canonical per-slot bytes: item id + count + wear (shared with the
+    /// machines section v2).
+    const SLOT_BYTES: usize = 6;
+
+    /// Encode the containers section (§4.3 section 10), position-sorted.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PersistenceError> {
+        let mut containers = self.containers.clone();
+        containers.sort_by_key(|c| (c.x, c.y, c.z));
+
+        let count = u32::try_from(containers.len()).map_err(|_| PersistenceError::BadCount)?;
+        // Exact bound: every variable part is known from the data.
+        let mut bound: usize = 8; // version(4) + count(4)
+        for c in &containers {
+            bound = bound
+                .checked_add(Self::MIN_CONTAINER_BYTES)
+                .ok_or(PersistenceError::Overflow)?;
+            for l in &c.lists {
+                let name_len =
+                    u32::try_from(l.name.len()).map_err(|_| PersistenceError::Overflow)?;
+                bound = bound
+                    .checked_add(Self::MIN_LIST_BYTES)
+                    .and_then(|n| n.checked_add(name_len as usize))
+                    .and_then(|n| n.checked_add(l.slots.len().checked_mul(Self::SLOT_BYTES)?))
+                    .ok_or(PersistenceError::Overflow)?;
+            }
+        }
+        let mut w = LeWriter::new(bound);
+        w.write_u32(CONTAINERS_SECTION_VERSION)?;
+        w.write_u32(count)?;
+        for c in &containers {
+            w.write_i16(c.x)?;
+            w.write_i16(c.y)?;
+            w.write_i16(c.z)?;
+            let list_count =
+                u32::try_from(c.lists.len()).map_err(|_| PersistenceError::BadCount)?;
+            w.write_u32(list_count)?;
+            for l in &c.lists {
+                let name_len =
+                    u32::try_from(l.name.len()).map_err(|_| PersistenceError::Overflow)?;
+                w.write_u32(name_len)?;
+                w.write_bytes(l.name.as_bytes())?;
+                let slot_count =
+                    u32::try_from(l.slots.len()).map_err(|_| PersistenceError::BadCount)?;
+                w.write_u32(slot_count)?;
+                for s in &l.slots {
+                    w.write_u16(s.item_id)?;
+                    w.write_u16(s.count)?;
+                    w.write_u16(s.wear)?;
+                }
+            }
+        }
+        Ok(w.into_inner())
+    }
+
+    /// Decode + validate the containers section (§4.3 section 10). Every
+    /// variable count is prevalidated against the remaining buffer before
+    /// allocation (an absurd value is a `BadCount`, never an OOM).
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PersistenceError> {
+        let mut r = LeReader::new(bytes);
+        let version = r.read_u32()?;
+        if version != CONTAINERS_SECTION_VERSION {
+            return Err(PersistenceError::BadVersion);
+        }
+        let container_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+        prevalidate_count(container_count, Self::MIN_CONTAINER_BYTES, r.remaining())?;
+        let mut containers = Vec::with_capacity(container_count);
+        for _ in 0..container_count {
+            let x = r.read_i16()?;
+            let y = r.read_i16()?;
+            let z = r.read_i16()?;
+            let list_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+            prevalidate_count(list_count, Self::MIN_LIST_BYTES, r.remaining())?;
+            let mut lists = Vec::with_capacity(list_count);
+            for _ in 0..list_count {
+                let name_len = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+                if name_len > r.remaining() {
+                    return Err(PersistenceError::BadCount);
+                }
+                let name = String::from_utf8(r.read_bytes(name_len)?.to_vec())
+                    .map_err(|_| PersistenceError::BadString)?;
+                let slot_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+                prevalidate_count(slot_count, Self::SLOT_BYTES, r.remaining())?;
+                let mut slots = Vec::with_capacity(slot_count);
+                for _ in 0..slot_count {
+                    let item_id = r.read_u16()?;
+                    let count = r.read_u16()?;
+                    let wear = r.read_u16()?;
+                    slots.push(SlotRecord {
+                        item_id,
+                        count,
+                        wear,
+                    });
+                }
+                lists.push(ContainerListRecord { name, slots });
+            }
+            containers.push(ContainerRecord { x, y, z, lists });
+        }
+        Ok(Self { containers })
+    }
+}
+
+// === Player inventories section (§4.3 section 11) ============================
+//
+// The Rust-authoritative player inventories (inventory-rust-authority plan,
+// Increment 2 / roadmap amendment A2): every player's lists and slots in the
+// `factuanti.db` simulation store (Q3 default home). The engine's
+// `RemotePlayer::inventory` is the transport mirror — `SendInventory`
+// serializes from it and the SAO/Lua surface reads/writes it through the
+// adapter FFI; this section is what survives the restart.
+//
+// No data migration exists or is planned (development-stage worlds start
+// fresh): the section begins empty and the 2b load-path hook seeds a player's
+// store from the native inventory once (bootstrap — the create entry refuses
+// to overwrite an existing store).
+
+/// Player inventories section format version (§4.3 section 11).
+pub const PLAYER_INVENTORIES_SECTION_VERSION: u32 = 1;
+
+/// One named list of a player inventory in canonical wire form.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlayerListRecord {
+    pub name: String,
+    pub slots: Vec<SlotRecord>,
+}
+
+/// A player's durable inventory state in canonical wire form (§4.3 section
+/// 11). The player key is the canonical player name (the same scheme the
+/// guidance/ownership FFI keys on).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerInventoryRecord {
+    pub player_key: String,
+    pub lists: Vec<PlayerListRecord>,
+}
+
+/// The player inventories section (§4.3 section 11): every player's
+/// authoritative content, canonically ordered by player key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlayerInventoriesSection {
+    pub players: Vec<PlayerInventoryRecord>,
+}
+
+impl PlayerInventoriesSection {
+    /// Canonical per-player fixed bytes: key length + list count.
+    const MIN_PLAYER_BYTES: usize = 4 + 4;
+    /// Canonical per-list fixed bytes: name length + slot count.
+    const MIN_LIST_BYTES: usize = 4 + 4;
+    /// Canonical per-slot bytes: item id + count + wear (shared with the
+    /// machines and containers sections).
+    const SLOT_BYTES: usize = 6;
+
+    /// Encode the player inventories section (§4.3 section 11), sorted by
+    /// player key.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PersistenceError> {
+        let mut players = self.players.clone();
+        players.sort_by(|a, b| a.player_key.cmp(&b.player_key));
+
+        let count = u32::try_from(players.len()).map_err(|_| PersistenceError::BadCount)?;
+        // Exact bound: every variable part is known from the data.
+        let mut bound: usize = 8; // version(4) + count(4)
+        for p in &players {
+            let key_len =
+                u32::try_from(p.player_key.len()).map_err(|_| PersistenceError::Overflow)?;
+            bound = bound
+                .checked_add(Self::MIN_PLAYER_BYTES)
+                .and_then(|n| n.checked_add(key_len as usize))
+                .ok_or(PersistenceError::Overflow)?;
+            for l in &p.lists {
+                let name_len =
+                    u32::try_from(l.name.len()).map_err(|_| PersistenceError::Overflow)?;
+                bound = bound
+                    .checked_add(Self::MIN_LIST_BYTES)
+                    .and_then(|n| n.checked_add(name_len as usize))
+                    .and_then(|n| n.checked_add(l.slots.len().checked_mul(Self::SLOT_BYTES)?))
+                    .ok_or(PersistenceError::Overflow)?;
+            }
+        }
+        let mut w = LeWriter::new(bound);
+        w.write_u32(PLAYER_INVENTORIES_SECTION_VERSION)?;
+        w.write_u32(count)?;
+        for p in &players {
+            let key_len =
+                u32::try_from(p.player_key.len()).map_err(|_| PersistenceError::Overflow)?;
+            w.write_u32(key_len)?;
+            w.write_bytes(p.player_key.as_bytes())?;
+            let list_count =
+                u32::try_from(p.lists.len()).map_err(|_| PersistenceError::BadCount)?;
+            w.write_u32(list_count)?;
+            for l in &p.lists {
+                let name_len =
+                    u32::try_from(l.name.len()).map_err(|_| PersistenceError::Overflow)?;
+                w.write_u32(name_len)?;
+                w.write_bytes(l.name.as_bytes())?;
+                let slot_count =
+                    u32::try_from(l.slots.len()).map_err(|_| PersistenceError::BadCount)?;
+                w.write_u32(slot_count)?;
+                for s in &l.slots {
+                    w.write_u16(s.item_id)?;
+                    w.write_u16(s.count)?;
+                    w.write_u16(s.wear)?;
+                }
+            }
+        }
+        Ok(w.into_inner())
+    }
+
+    /// Decode + validate the player inventories section (§4.3 section 11).
+    /// Every variable count is prevalidated against the remaining buffer
+    /// before allocation (an absurd value is a `BadCount`, never an OOM).
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PersistenceError> {
+        let mut r = LeReader::new(bytes);
+        let version = r.read_u32()?;
+        if version != PLAYER_INVENTORIES_SECTION_VERSION {
+            return Err(PersistenceError::BadVersion);
+        }
+        let player_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+        prevalidate_count(player_count, Self::MIN_PLAYER_BYTES, r.remaining())?;
+        let mut players = Vec::with_capacity(player_count);
+        for _ in 0..player_count {
+            let key_len = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+            if key_len > r.remaining() {
+                return Err(PersistenceError::BadCount);
+            }
+            let player_key = String::from_utf8(r.read_bytes(key_len)?.to_vec())
+                .map_err(|_| PersistenceError::BadString)?;
+            let list_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+            prevalidate_count(list_count, Self::MIN_LIST_BYTES, r.remaining())?;
+            let mut lists = Vec::with_capacity(list_count);
+            for _ in 0..list_count {
+                let name_len = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+                if name_len > r.remaining() {
+                    return Err(PersistenceError::BadCount);
+                }
+                let name = String::from_utf8(r.read_bytes(name_len)?.to_vec())
+                    .map_err(|_| PersistenceError::BadString)?;
+                let slot_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
+                prevalidate_count(slot_count, Self::SLOT_BYTES, r.remaining())?;
+                let mut slots = Vec::with_capacity(slot_count);
+                for _ in 0..slot_count {
+                    let item_id = r.read_u16()?;
+                    let cnt = r.read_u16()?;
+                    let wear = r.read_u16()?;
+                    slots.push(SlotRecord {
+                        item_id,
+                        count: cnt,
+                        wear,
+                    });
+                }
+                lists.push(PlayerListRecord { name, slots });
+            }
+            players.push(PlayerInventoryRecord { player_key, lists });
+        }
+        Ok(Self { players })
     }
 }
 
@@ -1058,8 +1373,26 @@ mod tests {
             state: 1,        // Running
             progress: 30,
             recipe_id: 0,
-            input: [(10, 99), (0, 0), (0, 0), (0, 0)],
-            output: [(20, 5), (0, 0), (0, 0), (0, 0)],
+            input: [
+                SlotRecord {
+                    item_id: 10,
+                    count: 99,
+                    wear: 0,
+                },
+                SlotRecord::default(),
+                SlotRecord::default(),
+                SlotRecord::default(),
+            ],
+            output: [
+                SlotRecord {
+                    item_id: 20,
+                    count: 5,
+                    wear: 7,
+                },
+                SlotRecord::default(),
+                SlotRecord::default(),
+                SlotRecord::default(),
+            ],
             miner_target_item: 0,
             miner_ore_remaining: 0,
             miner_ore_purity: 0,
@@ -1083,8 +1416,23 @@ mod tests {
         assert_eq!(decoded.machines[2].x, 5);
         // Durable fields survive (inventories, progress, miner target).
         assert_eq!(decoded.machines[2].progress, 30);
-        assert_eq!(decoded.machines[2].input[0], (10, 99));
-        assert_eq!(decoded.machines[2].output[0], (20, 5));
+        assert_eq!(
+            decoded.machines[2].input[0],
+            SlotRecord {
+                item_id: 10,
+                count: 99,
+                wear: 0
+            }
+        );
+        // Wear survives the round-trip (MACHINES section v2).
+        assert_eq!(
+            decoded.machines[2].output[0],
+            SlotRecord {
+                item_id: 20,
+                count: 5,
+                wear: 7
+            }
+        );
         // Re-encoding is byte-identical (canonical).
         assert_eq!(decoded.canonical_bytes().unwrap(), bytes);
     }
@@ -1126,6 +1474,262 @@ mod tests {
         let bytes = section.canonical_bytes().unwrap();
         let truncated = &bytes[..bytes.len() - 2];
         assert!(MachinesSection::from_canonical_bytes(truncated).is_err());
+    }
+
+    fn container_record(x: i16, y: i16, z: i16) -> ContainerRecord {
+        ContainerRecord {
+            x,
+            y,
+            z,
+            lists: vec![
+                ContainerListRecord {
+                    name: "input".to_string(),
+                    slots: vec![
+                        SlotRecord {
+                            item_id: 2,
+                            count: 99,
+                            wear: 0,
+                        },
+                        SlotRecord::default(),
+                    ],
+                },
+                ContainerListRecord {
+                    name: "output".to_string(),
+                    slots: vec![SlotRecord {
+                        item_id: 3,
+                        count: 1,
+                        wear: 300,
+                    }],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn containers_round_trip_and_position_sorting() {
+        let section = ContainersSection {
+            containers: vec![
+                container_record(5, 10, -20),
+                container_record(0, 0, 0),
+                container_record(-3, 64, 7),
+            ],
+        };
+        let bytes = section.canonical_bytes().unwrap();
+        let decoded = ContainersSection::from_canonical_bytes(&bytes).unwrap();
+        // Canonical position order.
+        assert_eq!(decoded.containers[0].x, -3);
+        assert_eq!(decoded.containers[1].x, 0);
+        assert_eq!(decoded.containers[2].x, 5);
+        // List names, order and slot content survive (wear included).
+        assert_eq!(decoded.containers[2].lists.len(), 2);
+        assert_eq!(decoded.containers[2].lists[0].name, "input");
+        assert_eq!(
+            decoded.containers[2].lists[0].slots[0],
+            SlotRecord {
+                item_id: 2,
+                count: 99,
+                wear: 0
+            }
+        );
+        assert_eq!(decoded.containers[2].lists[1].name, "output");
+        assert_eq!(
+            decoded.containers[2].lists[1].slots[0],
+            SlotRecord {
+                item_id: 3,
+                count: 1,
+                wear: 300
+            }
+        );
+        // Re-encoding is byte-identical (canonical).
+        assert_eq!(decoded.canonical_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn containers_empty_round_trips() {
+        let section = ContainersSection::default();
+        let bytes = section.canonical_bytes().unwrap();
+        let decoded = ContainersSection::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(decoded, section);
+    }
+
+    #[test]
+    fn containers_rejects_bad_version() {
+        let mut bytes = ContainersSection::default().canonical_bytes().unwrap();
+        bytes[0..4].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(
+            ContainersSection::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadVersion)
+        );
+    }
+
+    #[test]
+    fn containers_rejects_absurd_count() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&CONTAINERS_SECTION_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&1_000_000u32.to_le_bytes());
+        assert_eq!(
+            ContainersSection::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadCount)
+        );
+    }
+
+    #[test]
+    fn containers_rejects_truncated() {
+        let section = ContainersSection {
+            containers: vec![container_record(1, 2, 3)],
+        };
+        let bytes = section.canonical_bytes().unwrap();
+        let truncated = &bytes[..bytes.len() - 2];
+        assert!(ContainersSection::from_canonical_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn containers_rejects_invalid_utf8_name() {
+        // Encode a record, then corrupt the stored list name to invalid
+        // UTF-8 (layout-independent: scan for the name bytes).
+        let section = ContainersSection {
+            containers: vec![container_record(1, 2, 3)],
+        };
+        let mut bytes = section.canonical_bytes().unwrap();
+        let pos = bytes
+            .windows(5)
+            .position(|w| w == b"input")
+            .expect("name present");
+        bytes[pos] = 0xFF;
+        assert_eq!(
+            ContainersSection::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadString)
+        );
+    }
+
+    fn player_record(key: &str) -> PlayerInventoryRecord {
+        PlayerInventoryRecord {
+            player_key: key.to_string(),
+            lists: vec![
+                PlayerListRecord {
+                    name: "main".to_string(),
+                    slots: vec![
+                        SlotRecord {
+                            item_id: 2,
+                            count: 3,
+                            wear: 0,
+                        },
+                        SlotRecord {
+                            item_id: 0,
+                            count: 0,
+                            wear: 7,
+                        },
+                    ],
+                },
+                PlayerListRecord {
+                    name: "craft".to_string(),
+                    slots: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn player_inventories_round_trip_and_key_sorting() {
+        let section = PlayerInventoriesSection {
+            players: vec![
+                player_record("zoe"),
+                player_record("alice"),
+                player_record("bob"),
+            ],
+        };
+        let bytes = section.canonical_bytes().unwrap();
+        let decoded = PlayerInventoriesSection::from_canonical_bytes(&bytes).unwrap();
+        // Canonical player-key order.
+        assert_eq!(decoded.players[0].player_key, "alice");
+        assert_eq!(decoded.players[1].player_key, "bob");
+        assert_eq!(decoded.players[2].player_key, "zoe");
+        // List names, order and slot content survive (wear included — the
+        // second slot is empty with a stale wear value preserved verbatim).
+        let alice = &decoded.players[0];
+        assert_eq!(alice.lists.len(), 2);
+        assert_eq!(alice.lists[0].name, "main");
+        assert_eq!(alice.lists[0].slots.len(), 2);
+        assert_eq!(
+            alice.lists[0].slots[0],
+            SlotRecord {
+                item_id: 2,
+                count: 3,
+                wear: 0
+            }
+        );
+        assert_eq!(
+            alice.lists[0].slots[1],
+            SlotRecord {
+                item_id: 0,
+                count: 0,
+                wear: 7
+            }
+        );
+        assert_eq!(alice.lists[1].name, "craft");
+        assert_eq!(alice.lists[1].slots.len(), 0);
+        // Re-encoding is byte-identical (canonical).
+        assert_eq!(decoded.canonical_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn player_inventories_empty_round_trips() {
+        let section = PlayerInventoriesSection::default();
+        let bytes = section.canonical_bytes().unwrap();
+        let decoded = PlayerInventoriesSection::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(decoded, section);
+    }
+
+    #[test]
+    fn player_inventories_rejects_bad_version() {
+        let mut bytes = PlayerInventoriesSection::default()
+            .canonical_bytes()
+            .unwrap();
+        bytes[0..4].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(
+            PlayerInventoriesSection::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadVersion)
+        );
+    }
+
+    #[test]
+    fn player_inventories_rejects_absurd_count() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&PLAYER_INVENTORIES_SECTION_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&1_000_000u32.to_le_bytes());
+        assert_eq!(
+            PlayerInventoriesSection::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadCount)
+        );
+    }
+
+    #[test]
+    fn player_inventories_rejects_truncated() {
+        let section = PlayerInventoriesSection {
+            players: vec![player_record("alice")],
+        };
+        let bytes = section.canonical_bytes().unwrap();
+        let truncated = &bytes[..bytes.len() - 2];
+        assert!(PlayerInventoriesSection::from_canonical_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn player_inventories_rejects_invalid_utf8_key() {
+        // Encode a record, then corrupt the stored player key to invalid
+        // UTF-8 (layout-independent: scan for the key bytes).
+        let section = PlayerInventoriesSection {
+            players: vec![player_record("alice")],
+        };
+        let mut bytes = section.canonical_bytes().unwrap();
+        let pos = bytes
+            .windows(5)
+            .position(|w| w == b"alice")
+            .expect("key present");
+        bytes[pos] = 0xFF;
+        assert_eq!(
+            PlayerInventoriesSection::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadString)
+        );
     }
 
     fn belt_item(id: u16, count: u16, progress: u8) -> BeltItemRecord {

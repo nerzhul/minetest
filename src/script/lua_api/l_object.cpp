@@ -9,7 +9,6 @@
 #include "AnimSpec.h"
 #include "irrTypes.h"
 #include "lua_api/l_internal.h"
-#include "lua_api/l_inventory.h"
 #include "lua_api/l_item.h"
 #include "lua_api/l_playermeta.h"
 #include "common/c_converter.h"
@@ -282,89 +281,6 @@ int ObjectRef::l_get_hp(lua_State *L)
 	int hp = sao->getHP();
 
 	lua_pushnumber(L, hp);
-	return 1;
-}
-
-// get_inventory(self)
-int ObjectRef::l_get_inventory(lua_State *L)
-{
-	NO_MAP_LOCK_REQUIRED;
-	ObjectRef *ref = checkObject<ObjectRef>(L, 1);
-	ServerActiveObject *sao = getobject(ref);
-	if (sao == nullptr)
-		return 0;
-
-	InventoryLocation loc = sao->getInventoryLocation();
-	if (getServerInventoryMgr(L)->getInventory(loc) != nullptr)
-		InvRef::create(L, loc);
-	else
-		lua_pushnil(L); // An object may have no inventory (nil)
-	return 1;
-}
-
-// get_wield_list(self)
-int ObjectRef::l_get_wield_list(lua_State *L)
-{
-	NO_MAP_LOCK_REQUIRED;
-	ObjectRef *ref = checkObject<ObjectRef>(L, 1);
-	ServerActiveObject *sao = getobject(ref);
-	if (sao == nullptr)
-		return 0;
-
-	lua_pushstring(L, sao->getWieldList().c_str());
-	return 1;
-}
-
-// get_wield_index(self)
-int ObjectRef::l_get_wield_index(lua_State *L)
-{
-	NO_MAP_LOCK_REQUIRED;
-	ObjectRef *ref = checkObject<ObjectRef>(L, 1);
-	ServerActiveObject *sao = getobject(ref);
-	if (sao == nullptr)
-		return 0;
-
-	lua_pushinteger(L, sao->getWieldIndex() + 1);
-	return 1;
-}
-
-// get_wielded_item(self)
-int ObjectRef::l_get_wielded_item(lua_State *L)
-{
-	NO_MAP_LOCK_REQUIRED;
-	ObjectRef *ref = checkObject<ObjectRef>(L, 1);
-	ServerActiveObject *sao = getobject(ref);
-	if (sao == nullptr) {
-		// Empty ItemStack
-		LuaItemStack::create(L, ItemStack());
-		return 1;
-	}
-
-	ItemStack selected_item;
-	sao->getWieldedItem(&selected_item, nullptr);
-	LuaItemStack::create(L, selected_item);
-	return 1;
-}
-
-// set_wielded_item(self, item, skip_anim)
-int ObjectRef::l_set_wielded_item(lua_State *L)
-{
-	NO_MAP_LOCK_REQUIRED;
-	ObjectRef *ref = checkObject<ObjectRef>(L, 1);
-	ServerActiveObject *sao = getobject(ref);
-	if (sao == nullptr)
-		return 0;
-
-	ItemStack item = read_item(L, 2, getGameDef(L)->idef());
-	bool success = sao->setWieldedItem(item);
-
-	if (success && sao->getType() == ACTIVEOBJECT_TYPE_PLAYER) {
-		bool skip_anim = readParam<bool>(L, 3, false);
-		RemotePlayer *player = dynamic_cast<PlayerSAO*>(sao)->getPlayer();
-
-		getServer(L)->SendInventory(player, true, skip_anim);
-	}
-	lua_pushboolean(L, success);
 	return 1;
 }
 
@@ -3109,11 +3025,6 @@ luaL_Reg ObjectRef::methods[] = {
 	luamethod(ObjectRef, right_click),
 	luamethod(ObjectRef, set_hp),
 	luamethod(ObjectRef, get_hp),
-	luamethod(ObjectRef, get_inventory),
-	luamethod(ObjectRef, get_wield_list),
-	luamethod(ObjectRef, get_wield_index),
-	luamethod(ObjectRef, get_wielded_item),
-	luamethod(ObjectRef, set_wielded_item),
 	luamethod(ObjectRef, set_armor_groups),
 	luamethod(ObjectRef, get_armor_groups),
 

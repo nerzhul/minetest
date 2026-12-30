@@ -258,6 +258,19 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 		if (!name || !name[0])
 			break;
 		applyNodeChangeDelta(map, env->getGameDef(), pos, name);
+		// Container lifecycle (inventory-rust-authority Increment 1d): a
+		// delta-placed non-machine container node gets its Rust-
+		// authoritative store like a player-placed one — the map-event
+		// hooks are suppressed while the deltas apply. Machines keep
+		// their inventories in the sim `Machine` arrays (the method
+		// skips them: no registration inventory signal).
+		if (m_handle) {
+			const NodeRegInfoPod reginfo =
+					factory_node_registration_info(name);
+			if (reginfo.has_inventory && reginfo.machine_type == 255) {
+				onContainerNodePlaced(pos, name);
+			}
+		}
 		break;
 	}
 	// F04 step 11: DTP_INVENTORY_PUT/TAKE are no longer emitted — every
@@ -878,6 +891,17 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 				digger->setWieldedItem(selected_item);
 		}
 	};
+	// Write-through (inventory-rust-authority Increment 2b, amendment A2):
+	// a successful dig mutated the player's native inventory (the batch
+	// player yield, the dig drops, the tool wear) — push the player's
+	// lists into the Rust store so the authority never goes stale behind
+	// the native write (no-op when the player has no store).
+	auto write_through_player = [&]() {
+		if (bridge && bridge->isInitialized()) {
+			factuanti::pushPlayerListsToStore(bridge->getHandle(),
+					digger->getInventory(), digger->getGUID());
+		}
+	};
 
 	// --- Ore deposits: the locked drained batch is the single authority -----
 	// F07: the manual dig routes through `factory_batch_prepare_locked` /
@@ -934,6 +958,7 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 			if (committed) {
 				// The pickaxe wore down on this dig (forest & tools wave).
 				apply_tool_wear();
+				write_through_player();
 				return FactuantiDigResult::OreExtracted;
 			}
 			break; // planned but not committed: fail closed, node kept.
@@ -1002,6 +1027,7 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 
 	// The dig succeeded: the wielded tool wore down (pickaxe durability).
 	apply_tool_wear();
+	write_through_player();
 
 	return FactuantiDigResult::Dug;
 }
@@ -1044,14 +1070,162 @@ bool FactoryBridge::submitFormspecFields(v3s16 pos,
 			fields.c_str());
 }
 
-bool FactoryBridge::syncMachineInventories(v3s16 pos,
-		const SimItemStackPod *input, uint32_t n_in,
-		const SimItemStackPod *output, uint32_t n_out) const
+// === Container content FFI (inventory-rust-authority Increment 1c) ==========
+//
+// Thin wrappers over the guarded container entries — the Rust store is the
+// sole authority for container content (roadmap amendment A1); the native
+// NodeMetadata inventories are transport mirrors rebuilt from these reads.
+
+bool FactoryBridge::containerInfo(v3s16 pos, FactoryContainerInfoPod &out) const
 {
 	if (!m_handle)
 		return false;
-	return factory_sync_machine_inventories(m_handle, pos.X, pos.Y, pos.Z,
-			input, n_in, output, n_out);
+	return factory_container_info(m_handle, pos.X, pos.Y, pos.Z, &out);
+}
+
+bool FactoryBridge::containerCreate(v3s16 pos,
+		const FactoryContainerListSpecPod *specs, uint32_t n_lists) const
+{
+	if (!m_handle)
+		return false;
+	return factory_container_create(m_handle, pos.X, pos.Y, pos.Z, n_lists,
+			specs);
+}
+
+bool FactoryBridge::containerRemove(v3s16 pos) const
+{
+	if (!m_handle)
+		return false;
+	return factory_container_remove(m_handle, pos.X, pos.Y, pos.Z);
+}
+
+bool FactoryBridge::containerAt(v3s16 pos) const
+{
+	if (!m_handle)
+		return false;
+	return factory_container_at(m_handle, pos.X, pos.Y, pos.Z);
+}
+
+uint32_t FactoryBridge::readContainerLocked(v3s16 pos, uint32_t list_index,
+		FactoryContainerSlotPod *out_slots, uint32_t cap) const
+{
+	if (!m_handle)
+		return UINT32_MAX;
+	return factory_read_container_locked(m_handle, pos.X, pos.Y, pos.Z,
+			list_index, out_slots, cap);
+}
+
+bool FactoryBridge::applyContainerPlayerActionLocked(v3s16 pos,
+		const char *player_key, const FactoryContainerActionPod &action,
+		FactoryContainerActionResultPod &out) const
+{
+	if (!m_handle)
+		return false;
+	return factory_apply_container_player_action_locked(m_handle, player_key,
+			pos.X, pos.Y, pos.Z, &action, &out);
+}
+
+// === Player inventory FFI (inventory-rust-authority Increment 2a) ==========
+
+bool FactoryBridge::playerInventoryAt(const std::string &player_key) const
+{
+	if (!m_handle)
+		return false;
+	return factory_player_inventory_at(m_handle, player_key.c_str());
+}
+
+bool FactoryBridge::playerInventoryCreate(const std::string &player_key,
+		const FactoryPlayerListSpecPod *specs, uint32_t n_lists) const
+{
+	if (!m_handle)
+		return false;
+	return factory_player_inventory_create(m_handle, player_key.c_str(),
+			n_lists, specs);
+}
+
+bool FactoryBridge::playerInventorySeed(const std::string &player_key,
+		const std::string &list_name, const FactoryContainerSlotPod *slots,
+		uint32_t n_slots) const
+{
+	if (!m_handle)
+		return false;
+	return factory_player_inventory_seed(m_handle, player_key.c_str(),
+			list_name.c_str(), slots, n_slots);
+}
+
+uint32_t FactoryBridge::readPlayerInventoryLocked(
+		const std::string &player_key, const std::string &list_name,
+		FactoryContainerSlotPod *out_slots, uint32_t cap) const
+{
+	if (!m_handle)
+		return UINT32_MAX;
+	return factory_player_inventory_read_locked(m_handle,
+			player_key.c_str(), list_name.c_str(), out_slots, cap);
+}
+
+bool FactoryBridge::applyPlayerInventoryActionLocked(
+		const std::string &player_key, const FactoryPlayerActionPod &action,
+		FactoryPlayerActionResultPod &out) const
+{
+	if (!m_handle)
+		return false;
+	return factory_player_inventory_action_locked(m_handle,
+			player_key.c_str(), &action, &out);
+}
+
+bool FactoryBridge::craftPredictLocked(const std::string &player_key,
+		FactoryPlayerCraftResultPod &out) const
+{
+	if (!m_handle)
+		return false;
+	return factory_player_craft_predict_locked(m_handle, player_key.c_str(),
+			&out);
+}
+
+bool FactoryBridge::craftApplyLocked(const std::string &player_key,
+		FactoryPlayerCraftResultPod &out) const
+{
+	if (!m_handle)
+		return false;
+	return factory_player_craft_apply_locked(m_handle, player_key.c_str(),
+			&out);
+}
+
+// === Container node lifecycle (inventory-rust-authority Increment 1d) =======
+
+void FactoryBridge::onContainerNodePlaced(v3s16 pos,
+		const std::string &nodename)
+{
+	if (!m_handle)
+		return;
+	// The list sizes come from the node registration infos — the same
+	// source `createMachineMetadata` reads (the registry-driven sizes).
+	const NodeFactuantiInfo *info = getNodeFactuantiInfo(nodename);
+	if (!info || !info->has_inventory)
+		return;
+	FactoryContainerListSpecPod specs[2];
+	uint32_t n = 0;
+	if (info->inventory_input_size > 0 && info->inventory_input_size <= UINT16_MAX) {
+		specs[n].list_index = 0;
+		specs[n].size = info->inventory_input_size;
+		++n;
+	}
+	if (info->inventory_output_size > 0 &&
+			info->inventory_output_size <= UINT16_MAX) {
+		specs[n].list_index = 1;
+		specs[n].size = info->inventory_output_size;
+		++n;
+	}
+	if (n == 0)
+		return;
+	factory_container_create(m_handle, pos.X, pos.Y, pos.Z, n, specs);
+}
+
+void FactoryBridge::onContainerNodeRemoved(v3s16 pos)
+{
+	if (!m_handle)
+		return;
+	factory_container_remove(m_handle, pos.X, pos.Y, pos.Z);
 }
 
 // === Phase 5c : transport de commandes générique (F02) =====================
@@ -1089,6 +1263,55 @@ std::string FactoryBridge::commandRequiredPriv(const std::string &command) const
 	buf[0] = '\0';
 	factory_command_required_priv(command.c_str(), buf, sizeof(buf));
 	return std::string(buf);
+}
+
+// Increment 3a: the mutating-command trampoline — the base response fields
+// plus the mutation report. Increment 3b-i adds the two-phase /give report
+// (awaiting_target_bootstrap + affected_player_chat).
+static void commandResponseMutTrampoline(void *user_data, const char *chat,
+		const char *formspec, const char *formname, uint8_t inventory_mutated,
+		const char *affected_player, uint8_t awaiting_target_bootstrap,
+		const char *affected_player_chat)
+{
+	auto *result = static_cast<CommandResult *>(user_data);
+	if (chat)
+		result->chat = chat;
+	if (formspec)
+		result->formspec = formspec;
+	if (formname)
+		result->formname = formname;
+	result->inventory_mutated = inventory_mutated != 0;
+	if (affected_player)
+		result->affected_player = affected_player;
+	result->awaiting_target_bootstrap = awaiting_target_bootstrap != 0;
+	if (affected_player_chat)
+		result->affected_player_chat = affected_player_chat;
+}
+
+bool FactoryBridge::dispatchCommandMut(const std::string &command,
+		const std::string &args, const std::string &player_key,
+		uint32_t peer_id, uint32_t wield_index, CommandResult &out) const
+{
+	if (!m_handle)
+		return false;
+	out = CommandResult();
+	return factory_dispatch_command_mut_locked(m_handle, command.c_str(),
+			args.c_str(), player_key.c_str(), peer_id, wield_index, &out,
+			commandResponseMutTrampoline);
+}
+
+bool FactoryBridge::commandIsRegistered(const std::string &command) const
+{
+	if (!m_handle)
+		return false;
+	return factory_command_is_registered(command.c_str());
+}
+
+bool FactoryBridge::commandMutates(const std::string &command) const
+{
+	if (!m_handle)
+		return false;
+	return factory_command_mutates(command.c_str());
 }
 
 uint64_t FactoryBridge::nextSessionNonce()

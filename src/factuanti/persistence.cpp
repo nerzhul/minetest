@@ -14,6 +14,7 @@
 
 #include "factuanti/factory_bridge.h"
 #include "factuanti/factory_persistence.h"
+#include "factuanti/machine_inventory.h"
 
 #include "exceptions.h"
 #include "gamedef.h"
@@ -797,9 +798,13 @@ bool NativePersistenceAdapter::runDrainedBatch(
 		return false;
 	}
 
-	// 3. Apply the approved native writes (field-scoped, full slot values):
-	//    machine inventories, the F07 deposit counter metadata and the F07
-	//    manual-dig PLAYER inventory yield.
+	// 3. Apply the approved native writes. Amendment A1 retired the
+	//    container writes: the batch plans NO native container writes (the
+	//    poststate rides the delta sections and the post-commit mirror
+	//    rebuild), so `out.writes` stays empty for the current op kinds —
+	//    the mechanism remains for ABI stability and future non-container
+	//    native stores. The F07 deposit counter metadata and the manual-dig
+	//    PLAYER inventory yield are still applied here.
 	applyWrites(out.writes, out.write_count);
 	applyMetaWrites(out.meta_writes, out.meta_write_count);
 	applyPlayerWrites(out.player_writes, out.player_write_count);
@@ -877,6 +882,13 @@ bool NativePersistenceAdapter::runDrainedBatch(
 				}
 			}
 		}
+		// Inventory-rust-authority Increment 1d (amendment A1): rebuild the
+		// transport mirrors of the batch-touched container positions from
+		// the Rust-authoritative store — the native lists are transport for
+		// the dig drops, the persistence and the batch preimages, never the
+		// authority. Runs inside the still-open write transaction (the RAII
+		// guard closes on the function return).
+		rebuildTouchedContainerMirrors(hints);
 	}
 	if (outcome) {
 		outcome->committed = committed;
@@ -1122,6 +1134,40 @@ uint32_t NativePersistenceAdapter::applyPlayerWrites(
 		}
 	}
 	return applied;
+}
+
+void NativePersistenceAdapter::rebuildTouchedContainerMirrors(
+		const std::vector<FactoryBatchOpPod> &hints)
+{
+	if (!m_env || !m_handle)
+		return;
+	ServerMap &map = m_env->getServerMap();
+	const IItemDefManager *itemdef =
+			m_env->getGameDef()->getItemDefManager();
+	// The touched positions: every drained op carries its node position, and
+	// a transfer's destination (to_x/to_y/to_z) is a container endpoint too —
+	// both ride the same post-commit rebuild (amendment A1: the native
+	// lists are rebuilt mirrors; the batch plans no container writes).
+	// Rebuilding a position without a Rust store is a silent no-op (the
+	// mirror rebuild fails closed on the info query), so the union of op
+	// positions is safe for every op kind.
+	std::vector<v3s16> positions;
+	positions.reserve(hints.size() * 2);
+	for (const FactoryBatchOpPod &op : hints) {
+		const v3s16 pos(op.x, op.y, op.z);
+		if (std::find(positions.begin(), positions.end(), pos) ==
+				positions.end())
+			positions.push_back(pos);
+		if (op.kind == 4 /* OP_KIND_TRANSFER */) {
+			const v3s16 dst(op.to_x, op.to_y, op.to_z);
+			if (dst != pos &&
+					std::find(positions.begin(), positions.end(), dst) ==
+							positions.end())
+				positions.push_back(dst);
+		}
+	}
+	for (const v3s16 &pos : positions)
+		factuanti::rebuildContainerMirror(m_handle, map, pos, itemdef);
 }
 
 bool NativePersistenceAdapter::verifyStoreHash(uint32_t store_class,

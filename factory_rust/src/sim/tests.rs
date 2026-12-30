@@ -168,18 +168,21 @@ fn put_input_merge_semantics() {
     let ore = ItemStack {
         item_id: ITEM_IRON_ORE,
         count: 10,
+        wear: 0,
     };
     assert!(sim.machine_put_input(p, ore, 0));
     // Merge: same item -> addition
     let ore2 = ItemStack {
         item_id: ITEM_IRON_ORE,
         count: 5,
+        wear: 0,
     };
     assert!(sim.machine_put_input(p, ore2, 0));
     // Slot occupied by a different item -> refused
     let ingot = ItemStack {
         item_id: ITEM_IRON_INGOT,
         count: 1,
+        wear: 0,
     };
     assert!(!sim.machine_put_input(p, ingot, 0));
     // Slot out of bounds -> refused
@@ -209,6 +212,7 @@ fn take_output_partial() {
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 1,
+            wear: 0,
         },
     );
     let taken = sim.machine_take_output(p, 10);
@@ -238,6 +242,7 @@ fn furnace_completes_cycle() {
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 99,
+            wear: 0,
         },
         0,
     );
@@ -292,6 +297,7 @@ fn hint_only_worker_defers_cycle_mutation_to_commit() {
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 1,
+            wear: 0,
         },
         0,
     );
@@ -362,6 +368,7 @@ fn furnace_emits_cycle_complete_delta() {
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 10,
+            wear: 0,
         },
         0,
     );
@@ -529,6 +536,7 @@ fn miner_extract_output_full_holds_the_deposit() {
         *slot = ItemStack {
             item_id: ITEM_IRON_ORE,
             count: limit as u16,
+            wear: 0,
         };
     }
     let run = sim.dry_run_miner_extract(p, "factuanti:ore_iron", &iron_deposit_native("100"));
@@ -795,6 +803,7 @@ fn furnace_output_full_state() {
             ItemStack {
                 item_id: ITEM_IRON_INGOT,
                 count: ingot_limit,
+                wear: 0,
             },
         );
     }
@@ -802,7 +811,8 @@ fn furnace_output_full_state() {
         p,
         ItemStack {
             item_id: ITEM_IRON_ORE,
-            count: 99
+            count: 99,
+            wear: 0
         },
         0
     ));
@@ -856,6 +866,7 @@ fn purifier_count_aware_no_truncation() {
         ItemStack {
             item_id: ITEM_COAL,
             count: 500,
+            wear: 0,
         },
     );
     for slot in 1..4 {
@@ -865,6 +876,7 @@ fn purifier_count_aware_no_truncation() {
             ItemStack {
                 item_id: ITEM_GANGUE,
                 count: (gangue_limit - 2) as u16,
+                wear: 0,
             },
         );
     }
@@ -872,7 +884,8 @@ fn purifier_count_aware_no_truncation() {
         p,
         ItemStack {
             item_id: ITEM_RAW_COAL_IMPURE,
-            count: 4
+            count: 4,
+            wear: 0
         },
         0
     ));
@@ -950,7 +963,8 @@ fn machine_put_input_rejects_unknown_id() {
         p,
         ItemStack {
             item_id: unknown,
-            count: 5
+            count: 5,
+            wear: 0
         },
         0
     ));
@@ -973,6 +987,7 @@ fn belt_merge_uses_registry_limit_not_hardcoded_99() {
         *slot = ItemStack {
             item_id: ITEM_RAW_COAL_IMPURE,
             count: 95,
+            wear: 0,
         };
     }
     // Merging 10 more -> 105 in the first slot: allowed under the 999 registry
@@ -1037,6 +1052,7 @@ fn delta_sequence_is_ordered() {
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 99,
+            wear: 0,
         },
         0,
     );
@@ -1141,7 +1157,8 @@ fn stale_results_and_deltas_dropped_together() {
         p,
         ItemStack {
             item_id: ITEM_IRON_ORE,
-            count: 1
+            count: 1,
+            wear: 0
         },
         0
     ));
@@ -1186,7 +1203,8 @@ fn same_generation_publishes_exactly_once() {
         p,
         ItemStack {
             item_id: ITEM_IRON_ORE,
-            count: 1
+            count: 1,
+            wear: 0
         },
         0
     ));
@@ -1424,6 +1442,7 @@ fn machine_ejects_output_to_adjacent_belt() {
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 1,
+            wear: 0,
         },
     );
     for _ in 0..5 {
@@ -1485,7 +1504,8 @@ fn backpressure_item_not_lost_when_target_full() {
             bp(2, 0, 0),
             ItemStack {
                 item_id: ITEM_IRON_INGOT,
-                count: 99
+                count: 99,
+                wear: 0
             },
             slot,
         ));
@@ -1754,6 +1774,7 @@ fn machine_without_power_goes_nopower() {
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 10,
+            wear: 0,
         },
         0,
     );
@@ -1795,6 +1816,7 @@ fn powered_machine_ticks_normally() {
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 1,
+            wear: 0,
         },
         0,
     );
@@ -1962,6 +1984,7 @@ fn generator_powers_adjacent_machines() {
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 1,
+            wear: 0,
         },
         0,
     );
@@ -2042,6 +2065,7 @@ fn fluid_boiler_converts_water_to_steam() {
         ItemStack {
             item_id: ITEM_COAL,
             count: 99,
+            wear: 0,
         },
         0,
     );
@@ -2095,10 +2119,10 @@ fn fluid_turbine_produces_eu() {
 #[test]
 fn fluid_steam_chain_end_to_end() {
     // The steam slice's live geometry (increment-0 spike): pump → pipe →
-    // boiler → pipe → turbine, the boiler fuelled through the SAME sync
-    // path the C++ formspec refresh uses (sync_machine_inventories — not
-    // machine_put_input). The chain must deliver: water equalisation →
-    // boil → steam → turbine EU, with the coal actually consumed.
+    // boiler → pipe → turbine, the boiler fuelled through the sim seed path
+    // (seed_machine_inventories — not machine_put_input). The chain must
+    // deliver: water equalisation → boil → steam → turbine EU, with the
+    // coal actually consumed.
     let mut sim = sim_with_threads();
     let pump = bp(0, 0, 0);
     let pipe1 = bp(1, 0, 0);
@@ -2116,8 +2140,9 @@ fn fluid_steam_chain_end_to_end() {
     let coal_stack = ItemStack {
         item_id: ITEM_COAL,
         count: 20,
+        wear: 0,
     };
-    sim.sync_machine_inventories(boiler, &[coal_stack, ItemStack::EMPTY], &[]);
+    sim.seed_machine_inventories(boiler, &[coal_stack, ItemStack::EMPTY], &[]);
     assert_eq!(
         sim.machines.get(&boiler).unwrap().input[0].count,
         20,
@@ -2197,6 +2222,7 @@ fn fluid_chain_pump_boiler_turbine() {
         ItemStack {
             item_id: ITEM_COAL,
             count: 99,
+            wear: 0,
         },
         0,
     );
@@ -2758,6 +2784,7 @@ fn milestone_produce_power_fires() {
         ItemStack {
             item_id: ITEM_COAL,
             count: 200,
+            wear: 0,
         },
         0,
     );
@@ -2855,6 +2882,7 @@ fn coal_generator_fueled_produces_and_consumes() {
         ItemStack {
             item_id: ITEM_COAL,
             count: 10,
+            wear: 0,
         },
         0,
     );
@@ -3056,6 +3084,7 @@ fn electric_furnace_smelts_faster() {
         ItemStack {
             item_id: ITEM_IRON_ORE,
             count: 10,
+            wear: 0,
         },
         0,
     );
@@ -3081,6 +3110,7 @@ fn boiler_consumes_coal_per_boil() {
         ItemStack {
             item_id: ITEM_COAL,
             count: 10,
+            wear: 0,
         },
         0,
     );
@@ -3137,6 +3167,7 @@ fn boiler_boil_hint_reaches_poll_output() {
         ItemStack {
             item_id: ITEM_COAL,
             count: 10,
+            wear: 0,
         },
         0,
     );
@@ -3176,11 +3207,12 @@ fn sync_noop_does_not_bump_generation() {
     let coal = ItemStack {
         item_id: ITEM_COAL,
         count: 20,
+        wear: 0,
     };
 
     // First sync: lands the fuel (the mirror was empty) → a real divergence.
     let g0 = sim.current_generation();
-    assert!(sim.sync_machine_inventories(pos, &[coal], &[]));
+    assert!(sim.seed_machine_inventories(pos, &[coal], &[]));
     assert!(
         sim.current_generation() > g0,
         "a real divergence bumps the generation"
@@ -3188,7 +3220,7 @@ fn sync_noop_does_not_bump_generation() {
 
     // Same native state: the reconciliation is a no-op → no bump.
     let g1 = sim.current_generation();
-    assert!(sim.sync_machine_inventories(pos, &[coal], &[]));
+    assert!(sim.seed_machine_inventories(pos, &[coal], &[]));
     assert_eq!(
         sim.current_generation(),
         g1,
@@ -3197,7 +3229,7 @@ fn sync_noop_does_not_bump_generation() {
 
     // A real divergence still bumps (native-wins invalidation).
     let g2 = sim.current_generation();
-    assert!(sim.sync_machine_inventories(pos, &[], &[]));
+    assert!(sim.seed_machine_inventories(pos, &[], &[]));
     assert!(sim.current_generation() > g2);
     assert_eq!(
         sim.machines.get(&pos).unwrap().input[0].count,
@@ -3226,6 +3258,7 @@ fn purifier_refines_raw_ore_into_concentrate_and_gangue() {
         ItemStack {
             item_id: ITEM_RAW_COAL_IMPURE,
             count: 4,
+            wear: 0,
         },
         0,
     );
@@ -3290,6 +3323,7 @@ fn purifier_output_full_preserves_input() {
             *slot = ItemStack {
                 item_id: ITEM_GANGUE,
                 count: 99,
+                wear: 0,
             };
         }
     }
@@ -3299,6 +3333,7 @@ fn purifier_output_full_preserves_input() {
         ItemStack {
             item_id: ITEM_RAW_COAL_IMPURE,
             count: 4,
+            wear: 0,
         },
         0,
     );
@@ -3355,6 +3390,7 @@ fn mixer_concrete_with_gangue() {
         ItemStack {
             item_id: ITEM_CEMENT,
             count: 1,
+            wear: 0,
         },
         0,
     );
@@ -3363,6 +3399,7 @@ fn mixer_concrete_with_gangue() {
         ItemStack {
             item_id: ITEM_GANGUE,
             count: 2,
+            wear: 0,
         },
         1,
     );
@@ -3426,6 +3463,7 @@ fn mixer_concrete_with_stone() {
         ItemStack {
             item_id: ITEM_CEMENT,
             count: 1,
+            wear: 0,
         },
         0,
     );
@@ -3434,6 +3472,7 @@ fn mixer_concrete_with_stone() {
         ItemStack {
             item_id: ITEM_STONE,
             count: 2,
+            wear: 0,
         },
         1,
     );
@@ -3505,6 +3544,7 @@ fn wood_burns_four_items_per_boil_same_heat_as_coal() {
     wood_machine.input[0] = ItemStack {
         item_id: ITEM_WOOD,
         count: 16,
+        wear: 0,
     };
     let wood_plan = super::energy_burn_plan(&wood_machine, BOIL_FUEL_HEAT);
     let wood_burned: u32 = wood_plan.iter().map(|&(_, _, c)| c as u32).sum();
@@ -3519,6 +3559,7 @@ fn wood_burns_four_items_per_boil_same_heat_as_coal() {
     coal_machine.input[0] = ItemStack {
         item_id: ITEM_COAL,
         count: 16,
+        wear: 0,
     };
     let coal_plan = super::energy_burn_plan(&coal_machine, BOIL_FUEL_HEAT);
     let coal_burned: u32 = coal_plan.iter().map(|&(_, _, c)| c as u32).sum();
@@ -3537,6 +3578,7 @@ fn wood_burns_four_items_per_boil_same_heat_as_coal() {
     charcoal_machine.input[0] = ItemStack {
         item_id: ITEM_CHARCOAL,
         count: 16,
+        wear: 0,
     };
     let charcoal_plan = super::energy_burn_plan(&charcoal_machine, BOIL_FUEL_HEAT);
     let charcoal_burned: u32 = charcoal_plan.iter().map(|&(_, _, c)| c as u32).sum();
@@ -3560,6 +3602,7 @@ fn boiler_boils_with_impure_coal() {
         ItemStack {
             item_id: ITEM_RAW_COAL_IMPURE,
             count: 4,
+            wear: 0,
         },
         0,
     );
@@ -3640,4 +3683,99 @@ fn power_fluid_registration_bumps_generation() {
         g4,
         "a no-op removal does not bump the generation"
     );
+}
+
+// === Container store (inventory-rust-authority Increment 1, amendment A1) ===
+
+#[test]
+fn container_lifecycle_and_generation() {
+    let mut sim = sim_with_threads();
+    let pos = BlockPos { x: 1, y: 2, z: 3 };
+    assert!(!sim.container_at(pos));
+    let g = sim.current_generation();
+    assert!(sim.create_container(pos, &[("input", 8), ("output", 8)]));
+    assert!(sim.current_generation() > g, "create_container bumps");
+    // Placement is once: a second create refuses.
+    assert!(!sim.create_container(pos, &[("input", 8)]));
+    assert_eq!(sim.get_container(pos).unwrap().lists.len(), 2);
+    let g2 = sim.current_generation();
+    assert!(sim.remove_container(pos));
+    assert!(sim.current_generation() > g2, "remove_container bumps");
+    assert!(!sim.remove_container(pos));
+    assert!(!sim.container_at(pos));
+}
+
+#[test]
+fn container_content_survives_capture_restore() {
+    let mut sim = sim_with_threads();
+    let pos = BlockPos { x: -4, y: 64, z: 7 };
+    assert!(sim.create_container(pos, &[("input", 8), ("output", 8)]));
+    {
+        let c = sim.get_container_mut(pos).unwrap();
+        c.add_item(
+            "input",
+            ItemStack {
+                item_id: ITEM_COAL,
+                count: 12,
+                wear: 0,
+            },
+        );
+        c.add_item(
+            "output",
+            ItemStack {
+                item_id: ITEM_IRON_INGOT,
+                count: 3,
+                wear: 250,
+            },
+        );
+    }
+    let sections = sim.capture_persistence_sections().expect("capture");
+    let found = sections
+        .iter()
+        .any(|s| s.section_id == crate::sim::persistence::snapshot_payload::SECTION_CONTAINERS);
+    assert!(found, "the containers section is captured");
+
+    let mut restored = sim_with_threads();
+    let report = restored
+        .restore_persistence_sections(&sections)
+        .expect("restore");
+    assert_eq!(report.containers_applied, 1);
+    let c = restored.get_container(pos).expect("container restored");
+    assert_eq!(c.get_list("input").unwrap().get(0).unwrap().count, 12);
+    assert_eq!(
+        c.get_list("output").unwrap().get(0).unwrap(),
+        ItemStack {
+            item_id: ITEM_IRON_INGOT,
+            count: 3,
+            wear: 250
+        }
+    );
+    // The full restore is idempotent: re-applying the same sections
+    // overwrites, never duplicates.
+    let report2 = restored
+        .restore_persistence_sections(&sections)
+        .expect("re-restore");
+    assert_eq!(report2.containers_applied, 1);
+    assert_eq!(restored.get_container(pos).unwrap().lists.len(), 2);
+}
+
+#[test]
+fn container_add_take_rules_use_registry_limits() {
+    let mut sim = sim_with_threads();
+    let pos = BlockPos { x: 0, y: 0, z: 0 };
+    assert!(sim.create_container(pos, &[("input", 2)]));
+    // Coal stack_max is 999 (content/items.rs): 2 slots hold 1998, the rest
+    // is refused leftover — never silently dropped (F03 §5).
+    let c = sim.get_container_mut(pos).unwrap();
+    let leftover = c.add_item(
+        "input",
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 2000,
+            wear: 0,
+        },
+    );
+    assert_eq!(leftover.count, 2);
+    let taken = c.take_item("input", 0, 999);
+    assert_eq!(taken.count, 999);
 }

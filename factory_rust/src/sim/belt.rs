@@ -250,7 +250,11 @@ pub fn insert_into_machine_input(machine: &mut Machine, item_id: u16, count: u16
     // Empty slot first
     for (idx, slot) in machine.input.iter().enumerate() {
         if slot.is_empty() {
-            machine.input[idx] = ItemStack { item_id, count };
+            machine.input[idx] = ItemStack {
+                item_id,
+                count,
+                wear: 0,
+            };
             return Some(idx as u8);
         }
     }

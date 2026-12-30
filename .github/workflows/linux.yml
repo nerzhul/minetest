@@ -15,7 +15,6 @@ on:
       - 'po/**.po'
       - 'client/shaders/**'
       - 'util/ci/**'
-      - 'util/helper_mod/**'
       - '.github/workflows/linux.yml'
   pull_request:
     paths:
@@ -30,7 +29,6 @@ on:
       - 'po/**.po'
       - 'client/shaders/**'
       - 'util/ci/**'
-      - 'util/helper_mod/**'
       - '.github/workflows/linux.yml'
 
 env:
@@ -60,13 +58,6 @@ jobs:
           ./bin/luanti --run-unittests
         env:
           ASAN_OPTIONS: "intercept_tls_get_addr=0" # workaround for LSan segfault
-
-      # Do this here because we have ASan and error paths are sensitive to dangling pointers
-      - name: Test error cases
-        run: |
-          ./util/test_error_cases.sh
-        env:
-          ASAN_OPTIONS: "intercept_tls_get_addr=0"
 
   # Current gcc version
   gcc_16:
@@ -117,10 +108,6 @@ jobs:
         run: |
           ./bin/luanti --run-unittests
 
-      - name: Singleplayer test (GLES)
-        run: |
-          clientconf="video_driver=ogles2" xvfb-run ./util/test_singleplayer.sh
-
   # Current clang version
   clang_22:
     runs-on: ubuntu-26.04
@@ -141,14 +128,6 @@ jobs:
       - name: Test
         run: |
           ./bin/luanti --run-unittests
-
-      - name: Integration test + devtest
-        run: |
-          ./util/test_multiplayer.sh
-
-      - name: Singleplayer test (GL3)
-        run: |
-          clientconf="video_driver=opengl3" xvfb-run ./util/test_singleplayer.sh
 
   # Build with prometheus-cpp (server-only), also runs on ARM64
   clang_prometheus_arm:

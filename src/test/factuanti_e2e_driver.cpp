@@ -179,6 +179,10 @@ public:
 			m_record_scenario = "f11-chains";
 			return runF11Chains();
 		}
+		if (m_opts.scenario == "drop_pickup") {
+			m_record_scenario = "drop-pickup";
+			return runDropPickup();
+		}
 		if (m_opts.scenario == "idle") {
 			m_record_scenario = "idle";
 			return runIdle();
@@ -188,7 +192,8 @@ public:
 				<< "'cycle', "
 				<< "'survival_bootstrap', "
 				<< "'survival_automation', "
-				<< "'steam_slice', 'f10_gates' and 'f11_chains')"
+				<< "'steam_slice', 'f10_gates', 'f11_chains' and "
+				<< "'drop_pickup')"
 				<< std::endl;
 		return 2;
 	}
@@ -515,6 +520,25 @@ private:
 				 << " " << from_i << " " << to_loc << " " << to_list << " "
 				 << to_i;
 		}
+		const std::string serialized = os.str();
+
+		NetworkPacket pkt(TOSERVER_INVENTORY_ACTION,
+				static_cast<u32>(serialized.size()));
+		pkt.putRawString(serialized.data(),
+				static_cast<u32>(serialized.size()));
+		send(TOSERVER_INVENTORY_ACTION, /*channel=*/0, /*reliable=*/true, pkt);
+	}
+
+	/// TOSERVER_INVENTORY_ACTION with a Drop action (IDropAction::
+	/// deSerialize reads "<count> <from_loc> <from_list> <from_i>" after
+	/// the action token — no destination: the builtin item drop callback
+	/// spawns the entity and the count decides the take).
+	void sendInventoryActionDrop(const std::string &from_loc,
+			const std::string &from_list, s16 from_i, u16 count)
+	{
+		std::ostringstream os(std::ios::binary);
+		os << "Drop " << count << " " << from_loc << " " << from_list
+			 << " " << from_i;
 		const std::string serialized = os.str();
 
 		NetworkPacket pkt(TOSERVER_INVENTORY_ACTION,
@@ -1616,6 +1640,28 @@ private:
 			pkt >> value;
 			break;
 		}
+		case TOCLIENT_ACTIVE_OBJECT_REMOVE_ADD: {
+			// Freshly in-range active objects (u16 removed count + ids,
+			// u16 added count, then per added object: u16 id + u8 send
+			// type + long-string init data). The drop-pickup row punches
+			// the dropped item entity by id.
+			u16 removed_count = 0;
+			pkt >> removed_count;
+			for (u16 i = 0; i < removed_count; i++) {
+				u16 id;
+				pkt >> id;
+			}
+			u16 added_count = 0;
+			pkt >> added_count;
+			for (u16 i = 0; i < added_count; i++) {
+				u16 id;
+				u8 send_type;
+				pkt >> id >> send_type;
+				pkt.readLongString(); // init data — not needed here
+				m_new_object_ids.push_back(id);
+			}
+			break;
+		}
 		default:
 			// All other commands are counted but not parsed: the spike asserts
 			// only the placement chain, and unknown-to-us packets must never
@@ -2335,6 +2381,83 @@ private:
 			srp_user_delete(static_cast<SRPUser *>(m_srp_user));
 		m_con->Disconnect();
 
+		std::cout << "driver: scenario " << m_record_scenario << " done in "
+				<< duration_ms << "ms" << std::endl;
+		return 0;
+	}
+
+	/// Increment 3e runtime row: the drop → item-entity → pickup loop
+	/// through the REAL builtin path. The harness dig goes direct-to-
+	/// inventory (no item entity), so this is the only stock-protocol
+	/// proof of the live Lua → Rust inventory bridge: the routed player
+	/// Drop reads the store, fires item_OnDrop (the builtin core.item_drop
+	/// spawns the entity and clears the stack), then applies the Rust TAKE;
+	/// the punch routes through the LuaEntity on_punch → core.item_pickup
+	/// → core.add_item_to_player → the Rust-backed adapter PUT.
+	int runDropPickup()
+	{
+		const auto t_start = std::chrono::steady_clock::now();
+
+		if (!connectAndJoin())
+			return 1;
+
+		const std::string item = "factuanti:coal";
+		if (!giveItem(item, 3))
+			return fail("giveme did not land");
+
+		const u32 before = mainItemCount(item);
+		const s16 slot = mainSlotOf(item);
+		if (slot < 0)
+			return fail("the given item has no main slot");
+
+		// 1. Drop one unit: the store decides (the mirror loses the unit).
+		//    The entity wait is scoped to the ids announced AFTER the
+		//    drop — the join may have announced other objects.
+		const size_t objs_before = m_new_object_ids.size();
+		sendInventoryActionDrop(playerLocation(), "main", slot, 1);
+		if (!waitFor([this, item, before] {
+				return mainItemCount(item) <= before - 1;
+			}, 10000, "drop: the main count decreased")) {
+			return fail("the drop did not remove the item from the main "
+					"list");
+		}
+
+		// 2. The drop entity: the server announces freshly in-range active
+		//    objects through TOCLIENT_ACTIVE_OBJECT_REMOVE_ADD.
+		u16 entity_id = 0;
+		if (!waitFor([this, objs_before, &entity_id] {
+				if (m_new_object_ids.size() <= objs_before)
+					return false;
+				entity_id = m_new_object_ids.back();
+				return true;
+			}, 10000, "drop entity announced")) {
+			return fail("the drop entity was never announced");
+		}
+
+		// 3. Punch it: INTERACT_START_DIGGING on the object — the server
+		//    routes it to the LuaEntity on_punch → core.item_pickup →
+		//    core.add_item_to_player → the Rust adapter PUT (merge).
+		PointedThing pointed(entity_id, v3f(), v3f(), v3f(), 0.f,
+				PointabilityType::POINTABLE_BLOCKING);
+		sendInteractDig(INTERACT_START_DIGGING, pointed);
+		if (!waitFor([this, item, before] {
+				return mainItemCount(item) >= before;
+			}, 10000, "pickup: the main count restored")) {
+			return fail("the punched entity did not return the item to "
+					"the main list");
+		}
+
+		std::ostringstream detail;
+		detail << "item=" << item << " entity_id=" << entity_id
+			 << " main_before=" << before;
+		record(true, elapsedMsSince(t_start), m_record_scenario,
+				detail.str());
+
+		if (m_srp_user)
+			srp_user_delete(static_cast<SRPUser *>(m_srp_user));
+		m_con->Disconnect();
+
+		const u64 duration_ms = elapsedMsSince(t_start);
 		std::cout << "driver: scenario " << m_record_scenario << " done in "
 				<< duration_ms << "ms" << std::endl;
 		return 0;
@@ -5994,13 +6117,18 @@ private:
 		// The engine rate-limits player chat (chat_message_limit_per_10sec,
 		// second-resolution allowance recovery): a burst of /giveme commands
 		// can drop one. Pace the messages and retry once the allowance has
-		// recovered — a give is idempotent for the scenarios (the counts are
-		// snapshot-based).
+		// recovered. The wait is delta-based: the player may already hold
+		// the item (a leftover from an earlier scenario on the same
+		// server), so the OBSERVED count must RISE by `count` — reaching
+		// it is not a signal that this give landed.
+		const u32 before = mainItemCount(item);
 		for (int attempt = 0; attempt < 3; attempt++) {
 			sendChat("/giveme " + item + " " + std::to_string(count));
-			if (waitFor([this, item, count] {
-					return mainItemCount(item) >= count;
+			if (waitFor([this, item, before, count] {
+					return mainItemCount(item) >= before + count;
 				}, 10000, "giveme " + item)) {
+				// Let any straggler update land before the caller
+				// snapshots the inventory.
 				std::this_thread::sleep_for(
 						std::chrono::milliseconds(1300));
 				return true;
@@ -6302,6 +6430,10 @@ private:
 	/// lands after its dig's settle window would otherwise escape the
 	/// per-phase accounting and falsely break a conservation identity.
 	std::map<std::string, u32> m_item_gain_totals;
+	/// Ids of the active objects the server announced as added
+	/// (TOCLIENT_ACTIVE_OBJECT_REMOVE_ADD) — the drop-pickup row takes the
+	/// dropped item entity's id from here.
+	std::vector<u16> m_new_object_ids;
 	/// Server-pushed HUD elements added so far (guidance plan G2).
 	u32 m_hud_add_count = 0;
 	/// The parsed server-pushed HUD elements (T0.3): server id -> element

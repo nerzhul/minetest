@@ -31,20 +31,11 @@ private:
 	// get_name(self) -> string
 	static int l_get_name(lua_State *L);
 
-	// set_name(self, name)
-	static int l_set_name(lua_State *L);
-
 	// get_count(self) -> number
 	static int l_get_count(lua_State *L);
 
-	// set_count(self, number)
-	static int l_set_count(lua_State *L);
-
 	// get_wear(self) -> number
 	static int l_get_wear(lua_State *L);
-
-	// set_wear(self, number)
-	static int l_set_wear(lua_State *L);
 
 	// get_meta(self) -> string
 	static int l_get_meta(lua_State *L);
@@ -52,10 +43,6 @@ private:
 	// DEPRECATED
 	// get_metadata(self) -> string
 	static int l_get_metadata(lua_State *L);
-
-	// DEPRECATED
-	// set_metadata(self, string)
-	static int l_set_metadata(lua_State *L);
 
 	// get_description(self)
 	static int l_get_description(lua_State *L);
@@ -65,9 +52,6 @@ private:
 
 	// clear(self) -> true
 	static int l_clear(lua_State *L);
-
-	// replace(self, itemstack or itemstring or table or nil) -> true
-	static int l_replace(lua_State *L);
 
 	// to_string(self) -> string
 	static int l_to_string(lua_State *L);
@@ -95,37 +79,15 @@ private:
 	// Returns those of the hand ("") if this item has none associated.
 	static int l_get_tool_capabilities(lua_State *L);
 
-	// add_wear(self, amount) -> true/false
-	// The range for "amount" is [0,65536]. Wear is only added if the item
-	// is a tool. Adding wear might destroy the item.
-	// Returns true if the item is (or was) a tool.
-	static int l_add_wear(lua_State *L);
-
-	// add_wear_by_uses(self, max_uses) -> true/false
-	// The range for "max_uses" is [0,65536].
-	// Adds wear to the item in such a way that, if
-	// only this function is called to add wear, the item
-	// will be destroyed exactly after `max_uses` times of calling it.
-	// No-op if `max_uses` is 0 or item is not a tool.
-	// Returns true if the item is (or was) a tool.
-	static int l_add_wear_by_uses(lua_State *L);
-
 	// get_wear_bar_params(self) -> table
 	// Returns the effective wear bar parameters.
 	// Returns nil if this item has none associated.
 	static int l_get_wear_bar_params(lua_State *L);
 
-	// add_item(self, itemstack or itemstring or table or nil) -> itemstack
-	// Returns leftover item stack
-	static int l_add_item(lua_State *L);
-
 	// item_fits(self, itemstack or itemstring or table or nil) -> true/false, itemstack
 	// First return value is true iff the new item fits fully into the stack
 	// Second return value is the would-be-left-over item stack
 	static int l_item_fits(lua_State *L);
-
-	// take_item(self, takecount=1) -> itemstack
-	static int l_take_item(lua_State *L);
 
 	// peek_item(self, peekcount=1) -> itemstack
 	static int l_peek_item(lua_State *L);

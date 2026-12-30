@@ -20,6 +20,7 @@
 #include "factuanti/factory_bridge.h"
 #include "factuanti/factory_persistence.h"
 #include "factuanti/formspec_bridge.h"
+#include "factuanti/machine_inventory.h"
 #include "factuanti/persistence.h"
 #include "factuanti_e2e_fixture.h"
 #include "inventory.h"
@@ -168,9 +169,9 @@ static bool seedFurnace(FactoryHandle *handle, const v3s16 &pos,
 		return false;
 	if (!factory_set_recipe(handle, pos.X, pos.Y, pos.Z, 0))
 		return false;
-	SimItemStackPod in_buf[1] = {{10, 1}};
-	SimItemStackPod out_buf[1] = {{0, 0}};
-	if (!factory_sync_machine_inventories(handle, pos.X, pos.Y, pos.Z,
+	SimItemStackPod in_buf[1] = {{10, 1, 0}};
+	SimItemStackPod out_buf[1] = {{0, 0, 0}};
+	if (!factory_seed_machine_inventories_test_only(handle, pos.X, pos.Y, pos.Z,
 			in_buf, 1, out_buf, 0))
 		return false;
 	store.setup(pos);
@@ -251,9 +252,17 @@ const ScenarioRow SCENARIO_MATRIX[] = {
 	{"F04", "generic container storage: chest 8+8 lists (Rust gate + "
 			"storage helper, delta path included)", "1",
 			true}, // executed: the chest/delta rows in test_factuanti.cpp
-	{"F04", "transfer batch: belt→chest native conservation + actual moved",
-			"1", true}, // executed: the FFI transfer_batch_* rows (real
-	                   // prepare/apply/commit + reporter)
+	{"F04", "transfer batch: belt→chest conservation (sim CONTAINERS delta, "
+			"amendment A1) + actual moved", "1", true}, // executed: the FFI
+		                   // transfer_batch_* rows (real prepare/apply/commit
+	                   // + reporter) — the native-write assertions became sim
+	                   // poststate assertions when the container writes retired
+	{"F04", "amendment A1: no native container writes — CONTAINERS/MACHINES "
+			"deltas + post-commit mirror rebuild", "1",
+			true}, // executed: the furnace→chest Tier-2 row below (real
+	               // adapter: prepare → CAS → grouped save → readback →
+	               // sole commit → rebuild; recipe-free, immune to the
+	               // content-wave drift that gates the cycle rows)
 	{"F04", "transfer batch: full-chest backpressure, partial capacity, "
 			"id rules (4/6), metadata skip, unknown item", "1",
 			true}, // executed: the FFI transfer_batch_* rows
@@ -283,7 +292,56 @@ const ScenarioRow SCENARIO_MATRIX[] = {
 	{"F08", "retention <= 80 MiB under churn", "1",
 			true}, // executed: the churn-driver row below (committed batches
 	               // + checkpoints, retention_bytes within the 80 MiB cap)
+	{"F08", "restart: container content survives via factuanti.db, not "
+			"node meta", "1",
+			true}, // executed: the restart-chest Tier-2 row below (PUT apply
+	               // → snapshot → fresh bridge → recovery reads the Rust store)
 };
+
+// Increment 1f rewiring (roadmap §7.1): the production native→sim pre-sync
+// was removed with the container routing — player container actions are now
+// decided by the Rust authority. Tests that seed the sim store for the BATCH
+// path pack the native lists (store-image probes) and seed the SIM via the
+// test-only seed entry here (the sync FFI family was retired in Increment
+// 1e Stage A).
+static bool syncNativeListsToMirror(factuanti::FactoryBridge *bridge,
+		ServerEnvironment *env, const v3s16 &pos)
+{
+	if (!bridge || !env)
+		return false;
+	NodeMetadata *meta = env->getServerMap().getNodeMetadata(pos);
+	if (!meta)
+		return false;
+	Inventory *inv = meta->getInventory();
+	if (!inv)
+		return false;
+
+	std::vector<SimItemStackPod> in_buf, out_buf;
+	auto pack = [&](InventoryList *list, std::vector<SimItemStackPod> &out) {
+		out.clear();
+		if (!list)
+			return;
+		const u32 size = list->getSize();
+		out.resize(size);
+		for (u32 i = 0; i < size; i++) {
+			const ItemStack &s = list->getItem(i);
+			out[i].item_id = s.empty() ? 0 : bridge->itemNameToId(s.name);
+			out[i].count = s.count;
+			out[i].wear = s.wear;
+		}
+	};
+	pack(inv->getList("input"), in_buf);
+	pack(inv->getList("output"), out_buf);
+
+	// The test-only seed entry (the sync family is retired — amendment A1):
+	// pack the native lists and seed the sim-authoritative machine state.
+	FactoryHandle *handle = bridge->getHandle();
+	return factory_seed_machine_inventories_test_only(handle, pos.X, pos.Y,
+			pos.Z, in_buf.empty() ? nullptr : in_buf.data(),
+			static_cast<uint32_t>(in_buf.size()),
+			out_buf.empty() ? nullptr : out_buf.data(),
+			static_cast<uint32_t>(out_buf.size()));
+}
 
 } // namespace
 
@@ -338,9 +396,9 @@ TEST_CASE("Factuanti: F09 Tier-1 — F08 fresh world + batch round trip "
 	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
 	// par la sync native→miroir.
 	{
-		SimItemStackPod in_buf[1] = {{10, 1}};
-		SimItemStackPod out_buf[1] = {{0, 0}};
-		CHECK(factory_sync_machine_inventories(handle, X, Y, Z, in_buf, 1,
+		SimItemStackPod in_buf[1] = {{10, 1, 0}};
+		SimItemStackPod out_buf[1] = {{0, 0, 0}};
+		CHECK(factory_seed_machine_inventories_test_only(handle, X, Y, Z, in_buf, 1,
 				out_buf, 0));
 	}
 
@@ -460,9 +518,9 @@ TEST_CASE("Factuanti: F09 Tier-1 — F04 CAS mismatch after prepared → "
 	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
 	// par la sync native→miroir.
 	{
-		SimItemStackPod in_buf[1] = {{10, 1}};
-		SimItemStackPod out_buf[1] = {{0, 0}};
-		CHECK(factory_sync_machine_inventories(handle, pos.X, pos.Y, pos.Z,
+		SimItemStackPod in_buf[1] = {{10, 1, 0}};
+		SimItemStackPod out_buf[1] = {{0, 0, 0}};
+		CHECK(factory_seed_machine_inventories_test_only(handle, pos.X, pos.Y, pos.Z,
 				in_buf, 1, out_buf, 0));
 	}
 	E2ESyntheticStore store;
@@ -554,9 +612,9 @@ TEST_CASE("Factuanti: F09 Tier-1 — F08 crash after prepared → recovery plans
 	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
 	// par la sync native→miroir.
 	{
-		SimItemStackPod in_buf[1] = {{10, 1}};
-		SimItemStackPod out_buf[1] = {{0, 0}};
-		CHECK(factory_sync_machine_inventories(handle, pos.X, pos.Y, pos.Z,
+		SimItemStackPod in_buf[1] = {{10, 1, 0}};
+		SimItemStackPod out_buf[1] = {{0, 0, 0}};
+		CHECK(factory_seed_machine_inventories_test_only(handle, pos.X, pos.Y, pos.Z,
 				in_buf, 1, out_buf, 0));
 	}
 	E2ESyntheticStore store;
@@ -815,8 +873,8 @@ TEST_CASE("Factuanti: F09 Tier-1 — F04 drained batch through the real "
 	// sync native → mirror (the F04 step 12 seed path: put_input is gone).
 	input->changeItem(0,
 			ItemStack("factuanti:iron_ore", 1, 0, fixture.itemdef()));
-	CHECK(factuanti::syncMachineInventories(fixture.bridge(),
-			fixture.env(), furnace_pos));
+	CHECK(syncNativeListsToMirror(fixture.bridge(), fixture.env(),
+			furnace_pos));
 
 	// Run the drained batch through the real adapter, under the env lock
 	// (the production tick path: hints → ONE adapter transaction).
@@ -854,6 +912,346 @@ TEST_CASE("Factuanti: F09 Tier-1 — F04 drained batch through the real "
 	CHECK(status.committed_through_batch >= 1);
 }
 
+TEST_CASE("Factuanti: F09 Tier-2 — furnace output → chest through the real "
+		"adapter: CONTAINERS delta + post-commit mirror rebuild "
+		"(Increment 1g, amendment A1)",
+		"[factuanti_e2e]")
+{
+	// Amendment A1 production-consistency line: the batch plans NO native
+	// container writes — the poststate rides the MACHINES + CONTAINERS delta
+	// sections and the post-commit hook rebuilds the native mirrors from the
+	// sim-authoritative store. Recipe-free by construction (the furnace
+	// output is seeded directly), so the line is immune to the content-wave
+	// drift that gates the cycle rows.
+	E2EWorld world("furnacechest");
+	FactuantiE2ETestServer fixture(world.path);
+	REQUIRE(fixture.server() != nullptr);
+	REQUIRE(fixture.bridge() != nullptr);
+	FactoryHandle *handle = fixture.bridge()->getHandle();
+	REQUIRE(handle != nullptr);
+
+	const v3s16 furnace_pos(13, 70, -19);
+	const v3s16 chest_pos(14, 70, -19);
+
+	// Place both nodes through the real map-event path: the placement hooks
+	// register the machine and create the chest's Rust-authoritative store
+	// (amendment A1) + the native mirror lists.
+	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
+	fixture.placeNode(chest_pos, "factuanti:chest");
+	CHECK(fixture.bridge()->containerAt(chest_pos));
+
+	// Seed the furnace OUTPUT through the test-only seed entry (the sim
+	// authoritative store): 3 iron ore in output slot 0.
+	const uint16_t ore_id =
+			fixture.bridge()->itemNameToId("factuanti:iron_ore");
+	REQUIRE(ore_id != 0);
+	SimItemStackPod out_seed;
+	out_seed.item_id = ore_id;
+	out_seed.count = 3;
+	out_seed.wear = 0;
+	CHECK(factory_seed_machine_inventories_test_only(handle,
+			furnace_pos.X, furnace_pos.Y, furnace_pos.Z, nullptr, 0,
+			&out_seed, 1));
+
+	// The drained-batch hint: OP_KIND_TRANSFER, furnace output → chest input.
+	std::vector<FactoryBatchOpPod> hints;
+	FactoryBatchOpPod op{};
+	op.kind = 4; // OP_KIND_TRANSFER
+	op.x = furnace_pos.X;
+	op.y = furnace_pos.Y;
+	op.z = furnace_pos.Z;
+	op.to_x = chest_pos.X;
+	op.to_y = chest_pos.Y;
+	op.to_z = chest_pos.Z;
+	op.from_slot = 0; // exact: the seeded output slot
+	op.to_slot = -1;  // first fitting chest input slot
+	op.item_id = ore_id;
+	op.count = 3;
+	op.from_list = 1; // "output"
+	op.to_list = 0;   // "input"
+	op.intent_id = ~0ULL; // TRANSFER_INTENT_UNASSIGNED: the batch allocates
+	hints.push_back(op);
+
+	Server::EnvAutoLock envlock(fixture.server());
+	factuanti::DrainedBatchOutcome outcome;
+	const bool committed =
+			fixture.persistence()->runDrainedBatch(hints, &outcome);
+	CHECK(committed);
+	CHECK(outcome.committed);
+	CHECK(outcome.prepare_status == 0);
+
+	// The post-commit hook rebuilt BOTH native mirrors from the sim store
+	// (the batch planned no native writes): the chest input list gained the
+	// stack, the furnace output slot emptied.
+	NodeMetadata *chest_meta =
+			fixture.env()->getServerMap().getNodeMetadata(chest_pos);
+	REQUIRE(chest_meta != nullptr);
+	InventoryList *chest_input = chest_meta->getInventory()->getList("input");
+	REQUIRE(chest_input != nullptr);
+	CHECK(chest_input->getItem(0).name == "factuanti:iron_ore");
+	CHECK(chest_input->getItem(0).count == 3);
+	NodeMetadata *furnace_meta =
+			fixture.env()->getServerMap().getNodeMetadata(furnace_pos);
+	REQUIRE(furnace_meta != nullptr);
+	InventoryList *furnace_output =
+			furnace_meta->getInventory()->getList("output");
+	REQUIRE(furnace_output != nullptr);
+	CHECK(furnace_output->getItem(0).empty());
+
+	// The SIM authoritative stores agree (the CONTAINERS + MACHINES deltas).
+	CHECK(factory_write_transaction_begin(handle));
+	FactoryContainerSlotPod chest_slots[8];
+	CHECK(factory_read_container_locked(handle, chest_pos.X, chest_pos.Y,
+			chest_pos.Z, 0, chest_slots, 8) == 8);
+	CHECK(chest_slots[0].item_id == ore_id);
+	CHECK(chest_slots[0].count == 3);
+	FactoryContainerSlotPod furnace_out[4];
+	CHECK(factory_read_container_locked(handle, furnace_pos.X, furnace_pos.Y,
+			furnace_pos.Z, 1, furnace_out, 4) == 4);
+	CHECK(furnace_out[0].item_id == 0);
+	CHECK(factory_write_transaction_end(handle));
+
+	// The journal records the batch as committed (the sole commit).
+	FactoryPersistenceStatusPod status;
+	std::memset(&status, 0, sizeof(status));
+	CHECK(factory_persistence_status(handle, &status) == 0);
+	CHECK(status.committed_through_batch >= 1);
+}
+
+TEST_CASE("Factuanti: F09 Tier-2 — container content survives restart via "
+		"factuanti.db, not node meta (Increment 1g, amendment A1)",
+		"[factuanti_e2e]")
+{
+	// The restart-survival line: a chest's content seeded through the Rust
+	// authority (the 1f apply path) is snapshotted into factuanti.db; a fresh
+	// bridge over the SAME world recovers it from the Rust store — the
+	// NodeMeta mirror is transport, never the poststate carrier.
+	E2EWorld world("restartchest");
+	FactuantiE2ETestServer fixture(world.path);
+	REQUIRE(fixture.server() != nullptr);
+	REQUIRE(fixture.bridge() != nullptr);
+	FactoryHandle *handle = fixture.bridge()->getHandle();
+	REQUIRE(handle != nullptr);
+
+	const v3s16 chest_pos(15, 70, -23);
+	fixture.placeNode(chest_pos, "factuanti:chest");
+	CHECK(fixture.bridge()->containerAt(chest_pos));
+
+	const uint16_t coal_id = fixture.bridge()->itemNameToId("factuanti:coal");
+	REQUIRE(coal_id != 0);
+
+	// Seed the chest through the authority: a PUT action (the 1f routing's
+	// apply entry — the player side stays native until Increment 2).
+	CHECK(factory_write_transaction_begin(handle));
+	FactoryContainerActionPod put = {};
+	put.action = FACTUANTI_CONTAINER_ACTION_PUT;
+	put.from_list = -1; // player-side source
+	put.from_slot = -1;
+	put.to_list = 0;    // "input"
+	put.to_slot = -1;   // merge/first-empty
+	put.item_id = coal_id;
+	put.count = 3;
+	put.wear = 0;
+	FactoryContainerActionResultPod res = {};
+	CHECK(fixture.bridge()->applyContainerPlayerActionLocked(chest_pos,
+			"tester", put, res));
+	CHECK(res.status == FACTUANTI_CONTAINER_STATUS_APPLIED);
+	CHECK(res.moved == 3);
+	CHECK(factory_write_transaction_end(handle));
+
+	// Snapshot the sim store, then restart through a FRESH bridge over the
+	// same world (the established re-init pattern).
+	uint64_t snapshot_id = 0;
+	CHECK(factory_persistence_save_snapshot(handle, &snapshot_id) == 0);
+
+	factuanti::FactoryBridge bridge2;
+	REQUIRE(bridge2.isInitialized());
+	FactoryHandle *handle2 = bridge2.getHandle();
+	REQUIRE(handle2 != nullptr);
+	CHECK(factory_persistence_init(handle2, world.path.c_str()) != 0);
+	FactoryRecoverOutPod rec;
+	std::memset(&rec, 0, sizeof(rec));
+	CHECK(factory_persistence_recover(handle2, 1, nullptr, nullptr, &rec) == 0);
+
+	// The content survived via factuanti.db — the Rust store is the source
+	// that comes back, and the chest store exists again.
+	CHECK(bridge2.containerAt(chest_pos));
+	CHECK(factory_write_transaction_begin(handle2));
+	FactoryContainerSlotPod slots[8];
+	CHECK(factory_read_container_locked(handle2, chest_pos.X, chest_pos.Y,
+			chest_pos.Z, 0, slots, 8) == 8);
+	CHECK(slots[0].item_id == coal_id);
+	CHECK(slots[0].count == 3);
+	CHECK(factory_write_transaction_end(handle2));
+}
+
+TEST_CASE("Factuanti: Increment 2b-iv — deferred load-path reconciliation "
+		"heals a crash-window diverged mirror (amendment A2)",
+		"[factuanti_e2e]")
+{
+	// The crash-window durability line: the Rust store (factuanti.db) may
+	// hold newer content than the world.sqlite player save a join just
+	// loaded. The join mark (StageTwoClientInit) + the deferred drain
+	// (ServerEnvironment::step) heal the native mirror from the
+	// authoritative store — before the player's first action can push the
+	// stale content into the store.
+	E2EWorld world("reconcile");
+	FactuantiE2ETestServer fixture(world.path);
+	REQUIRE(fixture.server() != nullptr);
+	REQUIRE(fixture.bridge() != nullptr);
+	FactoryHandle *handle = fixture.bridge()->getHandle();
+
+	// The production join flow (emergePlayer + loadPlayer: a fresh world,
+	// no player storage — the native inventory starts at the engine shape).
+	const session_t peer_id = 301;
+	PlayerSAO *sao = fixture.addTestPlayer("reconplayer", peer_id, {},
+			v3f(0, 0, 0));
+	REQUIRE(sao != nullptr);
+	RemotePlayer *player = sao->getPlayer();
+	REQUIRE(player != nullptr);
+	InventoryList *main = player->inventory.getList("main");
+	REQUIRE(main != nullptr);
+
+	// The authority is born from the native state and carries content A
+	// (42 iron ingots) through the routed-action apply entry; the mirror
+	// follows (native == store == A).
+	REQUIRE(factuanti::bootstrapPlayerStore(handle,
+			&player->inventory, "reconplayer"));
+	const uint16_t ingot_id =
+			fixture.bridge()->itemNameToId("factuanti:iron_ingot");
+	REQUIRE(ingot_id != 0);
+	CHECK(factory_write_transaction_begin(handle));
+	FactoryPlayerActionPod put = {};
+	put.action = FACTUANTI_PLAYER_ACTION_PUT;
+	put.to_slot = -1; // the merge/first-empty rule
+	put.item_id = ingot_id;
+	put.count = 42;
+	put.wear = 0;
+	std::memcpy(put.to_list, "main", 4); // "main\0" — NUL within 16
+	FactoryPlayerActionResultPod res = {};
+	CHECK(fixture.bridge()->applyPlayerInventoryActionLocked("reconplayer",
+			put, res));
+	CHECK(res.status == FACTUANTI_PLAYER_STATUS_APPLIED);
+	CHECK(res.moved == 42);
+	factuanti::rebuildPlayerMirror(handle, &player->inventory,
+			"reconplayer", fixture.itemdef());
+	CHECK(factory_write_transaction_end(handle));
+	CHECK(main->getItem(0).name == "factuanti:iron_ingot");
+	CHECK(main->getItem(0).count == 42);
+
+	// The crash window: the native save held STALE content B (coal x7)
+	// while the store advanced to A — simulate what a stale world.sqlite
+	// load would deliver on the mirror.
+	main->changeItem(0, ItemStack("factuanti:coal", 7, 0,
+			fixture.itemdef()));
+	CHECK(main->getItem(0).name == "factuanti:coal");
+
+	// The join mark (the fixture sets it — addTestPlayer bypasses
+	// StageTwoClientInit) + the deferred drain.
+	fixture.markPlayerForInventoryReconcile("reconplayer");
+	fixture.server()->reconcilePendingPlayerInventories();
+
+	// The mirror healed from the authoritative store: A is back, B gone.
+	CHECK(main->getItem(0).name == "factuanti:iron_ingot");
+	CHECK(main->getItem(0).count == 42);
+	// The mark never outlives one drain: a second drain is a no-op.
+	fixture.server()->reconcilePendingPlayerInventories();
+	CHECK(main->getItem(0).count == 42);
+}
+
+TEST_CASE("Factuanti: Increment 2 — player inventory store survives restart "
+		"via factuanti.db (Q3, amendment A2)", "[factuanti_e2e]")
+{
+	// The persistence line: a player store seeded through the authority is
+	// snapshotted into factuanti.db; a fresh bridge over the SAME world
+	// recovers it — the store is the source that comes back after a
+	// restart (the native mirror is transport).
+	E2EWorld world("restartplayer");
+	FactuantiE2ETestServer fixture(world.path);
+	REQUIRE(fixture.server() != nullptr);
+	REQUIRE(fixture.bridge() != nullptr);
+	FactoryHandle *handle = fixture.bridge()->getHandle();
+
+	const session_t peer_id = 302;
+	PlayerSAO *sao = fixture.addTestPlayer("persistplayer", peer_id, {},
+			v3f(0, 0, 0));
+	REQUIRE(sao != nullptr);
+	RemotePlayer *player = sao->getPlayer();
+	REQUIRE(player != nullptr);
+
+	REQUIRE(factuanti::bootstrapPlayerStore(handle,
+			&player->inventory, "persistplayer"));
+	const uint16_t ingot_id =
+			fixture.bridge()->itemNameToId("factuanti:iron_ingot");
+	const uint16_t coal_id = fixture.bridge()->itemNameToId("factuanti:coal");
+	REQUIRE((ingot_id != 0 && coal_id != 0));
+	CHECK(factory_write_transaction_begin(handle));
+	FactoryPlayerActionPod put = {};
+	put.action = FACTUANTI_PLAYER_ACTION_PUT;
+	put.to_slot = -1;
+	put.item_id = ingot_id;
+	put.count = 17;
+	put.wear = 0;
+	std::memcpy(put.to_list, "main", 4);
+	FactoryPlayerActionResultPod res = {};
+	CHECK(fixture.bridge()->applyPlayerInventoryActionLocked(
+			"persistplayer", put, res));
+	CHECK(res.status == FACTUANTI_PLAYER_STATUS_APPLIED);
+	// A second item (a different slot) + a worn tool (wear rides the POD).
+	put.item_id = coal_id;
+	put.count = 5;
+	FactoryPlayerActionResultPod res2 = {};
+	CHECK(fixture.bridge()->applyPlayerInventoryActionLocked(
+			"persistplayer", put, res2));
+	CHECK(res2.status == FACTUANTI_PLAYER_STATUS_APPLIED);
+	put.item_id = fixture.bridge()->itemNameToId("factuanti:pickaxe_iron");
+	put.count = 1;
+	put.wear = 4321;
+	FactoryPlayerActionResultPod res3 = {};
+	CHECK(fixture.bridge()->applyPlayerInventoryActionLocked(
+			"persistplayer", put, res3));
+	CHECK(res3.status == FACTUANTI_PLAYER_STATUS_APPLIED);
+	factuanti::rebuildPlayerMirror(handle, &player->inventory,
+			"persistplayer", fixture.itemdef());
+	CHECK(factory_write_transaction_end(handle));
+
+	// Snapshot the sim store, then restart through a FRESH bridge over the
+	// same world (the established re-init pattern).
+	uint64_t snapshot_id = 0;
+	CHECK(factory_persistence_save_snapshot(handle, &snapshot_id) == 0);
+
+	factuanti::FactoryBridge bridge2;
+	REQUIRE(bridge2.isInitialized());
+	FactoryHandle *handle2 = bridge2.getHandle();
+	CHECK(factory_persistence_init(handle2, world.path.c_str()) != 0);
+	FactoryRecoverOutPod rec;
+	std::memset(&rec, 0, sizeof(rec));
+	CHECK(factory_persistence_recover(handle2, 1, nullptr, nullptr, &rec) == 0);
+
+	// The store survived via factuanti.db — content, shape and wear.
+	CHECK(bridge2.playerInventoryAt("persistplayer"));
+	CHECK(factory_write_transaction_begin(handle2));
+	FactoryContainerSlotPod slots[32];
+	CHECK(factory_player_inventory_read_locked(handle2, "persistplayer",
+			"main", slots, 32) == 32);
+	u32 ingots = 0, coals = 0;
+	bool worn_pickaxe = false;
+	for (u32 i = 0; i < 32; i++) {
+		if (slots[i].item_id == ingot_id)
+			ingots += slots[i].count;
+		else if (slots[i].item_id == coal_id)
+			coals += slots[i].count;
+		else if (slots[i].item_id ==
+				bridge2.itemNameToId("factuanti:pickaxe_iron")) {
+			worn_pickaxe = slots[i].wear == 4321 && slots[i].count == 1;
+		}
+	}
+	CHECK(ingots == 17);
+	CHECK(coals == 5);
+	CHECK(worn_pickaxe);
+	CHECK(factory_write_transaction_end(handle2));
+}
+
 TEST_CASE("Factuanti: F09 Tier-1 — F08 grouped map-save failure aborts the "
 		"batch before commit (executed crash point)",
 		"[factuanti_e2e]")
@@ -889,8 +1287,8 @@ TEST_CASE("Factuanti: F09 Tier-1 — F08 grouped map-save failure aborts the "
 	// then touches the furnace block -> the grouped map save runs).
 	input->changeItem(0,
 			ItemStack("factuanti:iron_ore", 1, 0, fixture.itemdef()));
-	CHECK(factuanti::syncMachineInventories(fixture.bridge(),
-			fixture.env(), furnace_pos));
+	CHECK(syncNativeListsToMirror(fixture.bridge(), fixture.env(),
+			furnace_pos));
 
 	// Arm the fault: the grouped map save fails. The guard resets the
 	// process-global seam on every exit so it never leaks into another test.
@@ -1363,9 +1761,9 @@ TEST_CASE("Factuanti: F09 Tier-1 — F08 retention <= 80 MiB under churn "
 	for (uint32_t i = 0; i < 40; ++i) {
 		// Re-arm the cycle: restore the mirror input and the synthetic native
 		// store so every batch is a valid, committing cycle.
-		SimItemStackPod in_buf[1] = {{10, 1}};
-		SimItemStackPod out_buf[1] = {{0, 0}};
-		CHECK(factory_sync_machine_inventories(handle, pos.X, pos.Y,
+		SimItemStackPod in_buf[1] = {{10, 1, 0}};
+		SimItemStackPod out_buf[1] = {{0, 0, 0}};
+		CHECK(factory_seed_machine_inventories_test_only(handle, pos.X, pos.Y,
 				pos.Z, in_buf, 1, out_buf, 0));
 		store.input_count = 1;
 		store.rebuild();

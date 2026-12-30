@@ -704,6 +704,7 @@ mod tests {
             ItemStack {
                 item_id: 10,
                 count: 99,
+                wear: 0,
             },
             0,
         );
@@ -779,6 +780,7 @@ mod tests {
             ItemStack {
                 item_id: 2, // purified coal (4 heat -> 100 EU/tick)
                 count: 10,
+                wear: 0,
             },
             0,
         );
@@ -863,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_machine_inventories_replaces_state() {
+    fn seed_machine_inventories_replaces_state() {
         let mut sim = FactorySim::new(2);
         let pos = bp(0, 0, 0);
         sim.add_machine(pos, MachineType::Furnace);
@@ -872,12 +874,14 @@ mod tests {
         let input = [ItemStack {
             item_id: 1,
             count: 10,
+            wear: 0,
         }];
         let output = [ItemStack {
             item_id: 2,
             count: 3,
+            wear: 0,
         }];
-        assert!(sim.sync_machine_inventories(pos, &input, &output));
+        assert!(sim.seed_machine_inventories(pos, &input, &output));
         let m = sim.get_machine(pos).unwrap();
         assert_eq!(m.input[0].item_id, 1);
         assert_eq!(m.input[0].count, 10);
@@ -887,13 +891,13 @@ mod tests {
         assert!(m.input[1].is_empty());
 
         // Empty sync -> everything emptied
-        assert!(sim.sync_machine_inventories(pos, &[], &[]));
+        assert!(sim.seed_machine_inventories(pos, &[], &[]));
         let m = sim.get_machine(pos).unwrap();
         assert!(m.input.iter().all(|s| s.is_empty()));
         assert!(m.output.iter().all(|s| s.is_empty()));
 
         // Unknown machine -> false
-        assert!(!sim.sync_machine_inventories(bp(9, 9, 9), &input, &output));
+        assert!(!sim.seed_machine_inventories(bp(9, 9, 9), &input, &output));
     }
 
     #[test]

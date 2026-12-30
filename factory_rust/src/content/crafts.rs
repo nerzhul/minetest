@@ -16,6 +16,7 @@
 // the F03 unified item registry — never a second C++ name table.
 
 use crate::content::item_registry;
+use std::sync::OnceLock;
 
 /// Maximum total input slots a shapeless craft can use (3×3 grid).
 pub const MAX_CRAFT_INPUTS: u16 = 9;
@@ -298,6 +299,82 @@ pub fn validate_crafts(crafts: &[CraftDef]) -> Result<(), String> {
     Ok(())
 }
 
+/// The approved craft set, cached for the matcher (a packet-time lookup must
+/// not rebuild the definition vectors — with their String clones — on every
+/// call). `load_all_crafts` is pure, so the cache is immutable.
+fn all_crafts() -> &'static Vec<CraftDef> {
+    static CRAFTS: OnceLock<Vec<CraftDef>> = OnceLock::new();
+    CRAFTS.get_or_init(load_all_crafts)
+}
+
+/// One shapeless craft match: the output registry id + the per-craft output
+/// count (the output wear is always 0 — a fresh craft never carries wear).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CraftMatch {
+    pub output_id: u16,
+    pub output_count: u16,
+}
+
+/// Match a player craft grid against the approved shapeless set — the Rust
+/// mirror of the engine's `CraftDefinitionShapeless::check` +
+/// `CraftDefManager::getCraftResult` (Increment 2b-iii, amendment A2).
+///
+/// `grid_ids` are the item ids of the FILLED grid slots (a slot counts when
+/// `item_id != 0 && count != 0`; the stack COUNT is irrelevant to the match —
+/// the engine filters by `!name.empty()`, so each filled slot is ONE per-slot
+/// entry). The match rules, mirroring the engine exactly:
+/// - the number of filled slots must equal the recipe's expanded length
+///   (each `(name, count)` input pair contributes `count` per-slot entries)
+///   and the multisets must be equal;
+/// - registrations are walked BACK to FRONT — the engine walks a hash bucket's
+///   collisions back-to-front so a later definition wins a tie. The Factuanti
+///   set has unique input multisets (the tuned counts above), so the walk
+///   order is tie-break insurance, not a correctness dependency;
+/// - a recipe whose output (or an input) does not resolve in the registry is
+///   skipped — the engine warns "crafting non-existent item, ignoring recipe"
+///   and continues.
+///
+/// The engine's group bipartite matching (`group:` recipe entries) has nothing
+/// to do here: the Factuanti set contains no group entries (verified), so
+/// plain name-multiset equality is complete.
+pub fn match_shapeless(grid_ids: &[u16]) -> Option<CraftMatch> {
+    let items = item_registry();
+    let mut filled: Vec<u16> = grid_ids.to_vec();
+    filled.sort_unstable();
+    if filled.is_empty() {
+        return None; // an empty grid never matches
+    }
+    for craft in all_crafts().iter().rev() {
+        // Expand the recipe to per-slot entry ids (name × count).
+        let mut recipe_ids: Vec<u16> = Vec::new();
+        let mut valid = true;
+        for (name, count) in &craft.inputs {
+            let id = items.name_to_id(name);
+            if id == 0 {
+                valid = false; // unresolvable input — the engine ignores it
+                break;
+            }
+            recipe_ids.resize(recipe_ids.len() + *count as usize, id);
+        }
+        if !valid || recipe_ids.len() != filled.len() {
+            continue;
+        }
+        recipe_ids.sort_unstable();
+        if recipe_ids != filled {
+            continue;
+        }
+        let output_id = items.name_to_id(&craft.output);
+        if output_id == 0 {
+            continue; // unresolvable output — the engine ignores the recipe
+        }
+        return Some(CraftMatch {
+            output_id,
+            output_count: craft.output_count,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +419,39 @@ mod tests {
             }
             seen.push((sig, c.output.clone()));
         }
+    }
+
+    #[test]
+    fn match_shapeless_mirrors_the_engine_rules() {
+        let items = item_registry();
+        let wood = items.name_to_id("factuanti:wood");
+        let stone = items.name_to_id("factuanti:stone");
+        let iron = items.name_to_id("factuanti:iron_ingot");
+        let pickaxe_wood = items.name_to_id("factuanti:pickaxe_wood");
+        let pickaxe_stone = items.name_to_id("factuanti:pickaxe_stone");
+        assert_ne!(wood, 0);
+        assert_ne!(stone, 0);
+        assert_ne!(iron, 0);
+
+        // 3 wood → the wooden pickaxe (single-input ×3), order-independent.
+        let m = match_shapeless(&[wood, wood, wood]).expect("3 wood crafts the wooden pickaxe");
+        assert_eq!(m.output_id, pickaxe_wood);
+        assert_eq!(m.output_count, 1);
+
+        // 3 stone + 2 wood → the stone pickaxe (multi-input), any order.
+        let m = match_shapeless(&[stone, stone, wood, stone, wood])
+            .expect("3 stone + 2 wood crafts the stone pickaxe");
+        assert_eq!(m.output_id, pickaxe_stone);
+        assert_eq!(m.output_count, 1);
+
+        // A wrong slot COUNT never matches (the engine requires the filled
+        // slot count to equal the recipe length exactly).
+        assert!(match_shapeless(&[wood, wood]).is_none());
+        assert!(match_shapeless(&[wood]).is_none());
+        assert!(match_shapeless(&[]).is_none());
+        // A 4th unrelated id breaks the 3-wood match (no 4-entry recipe owns
+        // this multiset).
+        assert!(match_shapeless(&[wood, wood, wood, iron]).is_none());
     }
 
     #[test]

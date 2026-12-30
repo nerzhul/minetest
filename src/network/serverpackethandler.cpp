@@ -8,7 +8,9 @@
 #ifdef BUILD_FACTUANTI_RUST
 #include "factuanti/factory_bridge.h"
 #include "factuanti/formspec_bridge.h"
+#include "factuanti/machine_inventory.h"
 #include "factuanti/node_registration.h"
+#include "factuanti/persistence.h"
 #include "factuanti/placement.h"
 #endif
 #include "log.h"
@@ -18,6 +20,7 @@
 #include "modchannels.h"
 #include "nodedef.h"
 #include "porting.h" // strcasecmp
+#include <algorithm>
 #include "remoteplayer.h"
 #include "rollback_interface.h"
 #include "scripting_server.h"
@@ -39,6 +42,7 @@
 #include "clientdynamicinfo.h"
 
 #include <algorithm>
+#include <cstring>
 
 static constexpr std::size_t MAX_CLIENT_MOD_CHANNELS = 128;
 
@@ -826,8 +830,19 @@ void Server::handleCommand_InventoryAction(NetworkPacket* pkt)
 		}
 	}
 
-	// Do the action
-	a->apply(m_inventory_mgr.get(), playersao, this);
+	// Do the action — Increment 1f + 2b (inventory-rust-authority
+	// amendments A1/A2): player actions touching Factuanti container
+	// positions OR player-side surfaces are decided by the Rust authority
+	// (stores + rebuilt transport mirrors); the native apply runs only for
+	// the engine-owned surface, and the write-through safety net below
+	// syncs the store after a non-routed apply that touched a PLAYER
+	// location.
+	bool action_handled = false;
+#ifdef BUILD_FACTUANTI_RUST
+	action_handled = routedInventoryAction(a.get(), player, playersao);
+#endif
+	if (!action_handled)
+		a->apply(m_inventory_mgr.get(), playersao, this);
 
 	if (a->getType() == IAction::Move && m_factory_bridge) {
 		IMoveAction *ma = (IMoveAction *) a.get();
@@ -859,7 +874,1124 @@ void Server::handleCommand_InventoryAction(NetworkPacket* pkt)
 			}
 		}
 	}
+
+#ifdef BUILD_FACTUANTI_RUST
+	// Write-through safety net (Increment 2b, amendment A2): a NON-routed
+	// apply that touched a PLAYER location mutated the native mirror
+	// directly — push the player's lists into the Rust store so the authority
+	// never goes stale behind a native write. The craft is ROUTED at 2b-iii
+	// (no longer a native exception), so this net now covers the craft
+	// guard/bootstrap fallback (an unrepresentable player stays engine-owned
+	// → the native craft apply → this syncs it), detached mixes and exotic
+	// lists. Routed actions already rebuilt their mirrors; engine-owned-only
+	// actions never touch the store.
+	if (!action_handled && m_factory_bridge &&
+			m_factory_bridge->isInitialized()) {
+		bool touched_player = false;
+		if (a->getType() == IAction::Move) {
+			IMoveAction *ma = (IMoveAction *) a.get();
+			touched_player =
+					ma->from_inv.type == InventoryLocation::PLAYER ||
+					ma->to_inv.type == InventoryLocation::PLAYER;
+		} else if (a->getType() == IAction::Drop) {
+			IDropAction *da = (IDropAction *) a.get();
+			touched_player =
+					da->from_inv.type == InventoryLocation::PLAYER;
+		} else if (a->getType() == IAction::Craft) {
+			ICraftAction *ca = (ICraftAction *) a.get();
+			touched_player =
+					ca->craft_inv.type == InventoryLocation::PLAYER;
+		}
+		if (touched_player)
+			syncPlayerInventoryToStore(player->getName());
+	}
+#endif
 }
+
+#ifdef BUILD_FACTUANTI_RUST
+
+// === Increment 1f + 2b (inventory-rust-authority amendments A1/A2): action
+// routing ===
+//
+// Player actions on Factuanti container positions AND player-side surfaces
+// are decided by the Rust authority: the stores are mutated and the native
+// lists — the transport mirrors for the dig drops, the persistence and the
+// batch preimages (containers) and `SendInventory` (players) — are rebuilt
+// from them idempotently. The engine-owned surface (detached inventories,
+// exotic lists, non-Factuanti nodemeta) keeps the native apply; the
+// write-through safety net at the end of `handleCommand_InventoryAction`
+// syncs the player store after any non-routed apply that touched a PLAYER
+// location (the craft grid, detached mixes), so the authority never goes
+// stale behind a native write.
+//
+// Lock/transaction discipline: the packet handlers run under the ambient
+// env lock (Server::ProcessData) — the routing opens SimWriteTransaction
+// scopes (env first, Rust second) for the store reads/writes and the mirror
+// rebuilds. The Lua drop callbacks (item_OnDrop spawns the drop entity) and
+// the post-hoc notifications run OUTSIDE those scopes — the same context as
+// the native apply.
+//
+// Known v1 deviations (recorded in the plan §12):
+// - the exact-slot swap (dragging a full stack onto an incompatible slot)
+//   is honored for PLAYER↔PLAYER moves (the Rust MOVE mirrors the engine's
+//   swap rule); a cross-store swap (player↔container) is still refused —
+//   the container apply carries no swap semantics;
+// - cross-position container→container moves are refused (unreachable from
+//   a single formspec context; fail closed, no native fallback);
+// - detached inventories stay engine-owned (their moves run native; the
+//   safety net syncs the player side afterwards);
+// - the container-side Lua inventory callbacks (nodemeta allow/notify) are
+//   not fired — Lua is idle for the Factuanti surface (roadmap §2.3); the
+//   item-level on_drop IS honored (it spawns the drop entity); the
+//   player-side on_* notifications fire post-hoc (Q5: the allow_* gating
+//   dies at 2b, the API dies at 3c);
+// - rollback actions are not recorded for routed operations.
+
+namespace {
+
+/// List name → FFI list index (native convention: 0 = "input",
+/// 1 = "output"). Any other list name is outside the routed domain.
+int32_t factuantiContainerListIndex(const std::string &list)
+{
+	if (list == "input")
+		return 0;
+	if (list == "output")
+		return 1;
+	return -1;
+}
+
+/// Copy a list name into the 16-byte FFI buffer (NUL-terminated). False when
+/// the name is outside the buffer domain — the caller fails closed (the
+/// store validation would refuse the action anyway; never truncate).
+bool factuantiPodName(uint8_t *dst, const std::string &name)
+{
+	if (name.size() > 15)
+		return false;
+	std::memcpy(dst, name.data(), name.size());
+	dst[name.size()] = 0;
+	return true;
+}
+
+/// Read one authoritative player slot: the list is read with the NATIVE size
+/// as the cap (the FFI fills min(cap, list_len)) and the slot indexed at the
+/// native position. False on a read failure or an out-of-range slot (fail
+/// closed, never guessed).
+bool factuantiReadPlayerSlot(FactoryHandle *handle,
+		const std::string &player_key, InventoryList *native_list,
+		s32 slot, FactoryContainerSlotPod &out)
+{
+	if (!native_list || slot < 0 || (u32) slot >= native_list->getSize())
+		return false;
+	const u32 cap = native_list->getSize();
+	std::vector<FactoryContainerSlotPod> slots(cap);
+	const uint32_t n = factory_player_inventory_read_locked(handle,
+			player_key.c_str(), native_list->getName().c_str(),
+			slots.data(), cap);
+	if (n != cap)
+		return false;
+	out = slots[slot];
+	return true;
+}
+
+} // namespace
+
+bool Server::routedInventoryAction(InventoryAction *action,
+		RemotePlayer *player, PlayerSAO *playersao)
+{
+	if (!m_factory_bridge || !m_factory_bridge->isInitialized() || !action)
+		return false;
+	FactoryHandle *handle = m_factory_bridge->getHandle();
+
+	// Container-surface detection: a NODEMETA position owning a
+	// Rust-authoritative store (machine arrays or the container store) with
+	// a list in the native input/output convention.
+	auto surfaces = [handle](const InventoryLocation &loc,
+			const std::string &list) -> bool {
+		if (loc.type != InventoryLocation::NODEMETA)
+			return false;
+		if (factuantiContainerListIndex(list) < 0)
+			return false;
+		return factory_machine_exists(handle, loc.p.X, loc.p.Y, loc.p.Z) != 0 ||
+				factory_container_at(handle, loc.p.X, loc.p.Y, loc.p.Z);
+	};
+	// Player-surface detection (Increment 2b): a PLAYER location — the
+	// access check already ran (check_inv_access), so it is the sender's
+	// own inventory. Detached locations stay engine-owned (2b-ii).
+	auto player_side = [](const InventoryLocation &loc) -> bool {
+		return loc.type == InventoryLocation::PLAYER;
+	};
+
+	if (action->getType() == IAction::Move) {
+		IMoveAction *ma = static_cast<IMoveAction *>(action);
+		const bool from_c = surfaces(ma->from_inv, ma->from_list);
+		const bool to_c = surfaces(ma->to_inv, ma->to_list);
+		const bool from_p = player_side(ma->from_inv);
+		const bool to_p = player_side(ma->to_inv);
+		if (ma->from_inv.type == InventoryLocation::DETACHED ||
+				ma->to_inv.type == InventoryLocation::DETACHED) {
+			// Detached inventories stay engine-owned (2b-ii): the native
+			// apply runs; the safety net syncs the player side afterwards.
+			return false;
+		}
+		if (!from_c && !to_c && !from_p && !to_p)
+			return false; // engine-owned surface
+		if (from_c && to_c && ma->from_inv != ma->to_inv) {
+			// Cross-position container→container: unreachable from a single
+			// formspec context; fail closed — a native fallback would make
+			// native a second decider on the container surface.
+			infostream << "TOSERVER_INVENTORY_ACTION: cross-position "
+					"container move refused (Increment 1f routing)"
+					<< std::endl;
+			SendInventory(player, true);
+			return true;
+		}
+		return routedMoveAction(*ma, from_c, to_c, from_p, to_p, player,
+				playersao);
+	}
+	if (action->getType() == IAction::Drop) {
+		IDropAction *da = static_cast<IDropAction *>(action);
+		if (surfaces(da->from_inv, da->from_list))
+			return routedDropAction(*da, player, playersao);
+		if (da->from_inv.type == InventoryLocation::PLAYER)
+			return routedPlayerDropAction(*da, player, playersao);
+		// Detached drops stay engine-owned (2b-ii).
+		return false;
+	}
+	if (action->getType() == IAction::Craft) {
+		ICraftAction *ca = static_cast<ICraftAction *>(action);
+		// The craft grid is the player's (craft_inv resolved to PLAYER by
+		// applyCurrentPlayer upstream); the F10 unlock gate (vetoCraftAction)
+		// already ran. Increment 2b-iii routes the craft through the Rust
+		// matcher; a guard/bootstrap failure falls back to the engine-owned
+		// native apply (the write-through safety net then syncs the store).
+		if (ca->craft_inv.type == InventoryLocation::PLAYER)
+			return routedCraftAction(*ca, player, playersao);
+		return false;
+	}
+	// Future types: engine-owned.
+	return false;
+}
+
+bool Server::routedMoveAction(IMoveAction &ma, bool from_c, bool to_c,
+		bool from_p, bool to_p, RemotePlayer *player, PlayerSAO *playersao)
+{
+	FactoryHandle *handle = m_factory_bridge->getHandle();
+	const std::string player_key = player->getName();
+
+	// Refusal path: repair the client prediction; never fall through to the
+	// native apply (it would be a second decider on the routed surface).
+	auto refuse = [this, player](const char *why) {
+		infostream << "TOSERVER_INVENTORY_ACTION: routed move refused: "
+				<< why << std::endl;
+		SendInventory(player, true);
+	};
+
+	// The routed domain guard: every side must be player-side or a container
+	// surface. An engine-owned side (a non-Factuanti nodemeta container, an
+	// exotic list) paired with a routed side is outside the routing — fail
+	// closed: never bootstrapping a store from a foreign inventory, and the
+	// native fallback would make native a second decider on the container
+	// surface. (Unreachable on the Factuanti-native game — the inventory
+	// surface is the player + the Factuanti containers.)
+	if ((!from_p && !from_c) || (!to_p && !to_c)) {
+		refuse("source or destination surface is engine-owned");
+		return true;
+	}
+
+	// The destination slot addressing: moveSomewhere resolves inside the
+	// store rules (to_slot -1 = merge/first-empty — the engine's
+	// moveSomewhere distribution, never a swap); an exact slot is exact.
+	const s16 to_slot = ma.move_somewhere ? -1 : ma.to_i;
+
+	if (from_p && to_p) {
+		// === PLAYER <-> PLAYER (Increment 2b) =============================
+		// One authoritative MOVE (the Rust rules mirror the engine: the
+		// partial fit, the merge/first-empty distribution and the exact-slot
+		// swap); the native mirror is rebuilt from the store afterwards.
+		Inventory *inv = m_inventory_mgr->getInventory(ma.from_inv);
+		if (!inv) {
+			refuse("source inventory missing");
+			return true;
+		}
+		// The store may only be trusted when it can represent the whole
+		// inventory: an unrepresentable item would make the write-through
+		// skip the list and a routed read trust a stale slot (the craft-fill
+		// stall). Fail safe to the engine-owned native apply.
+		if (!factuanti::playerInventoryRepresentable(inv))
+			return false;
+		FactoryPlayerActionResultPod res = {};
+		ItemStack swap_item;
+		{
+			factuanti::SimWriteTransaction tx(handle);
+			if (!tx.isOpen()) {
+				refuse("write transaction refused");
+				return true;
+			}
+			// The lazy bootstrap: the store is born from the CURRENT native
+			// state (native == store at birth). A bootstrap failure (a
+			// registry-unknown item) leaves the player engine-owned: the
+			// native apply runs (false — the caller does not skip it).
+			if (!factuanti::bootstrapPlayerStore(handle, inv, player_key)) {
+				infostream << "TOSERVER_INVENTORY_ACTION: player '"
+						<< player_key << "' stays engine-owned "
+						"(bootstrap refused)" << std::endl;
+				return false;
+			}
+			InventoryList *src_list = inv->getList(ma.from_list);
+			InventoryList *dst_list = inv->getList(ma.to_list);
+			if (!src_list || !dst_list) {
+				refuse("source or destination list missing");
+				return true;
+			}
+			// The authoritative source slot.
+			FactoryContainerSlotPod src = {};
+			if (!factuantiReadPlayerSlot(handle, player_key, src_list,
+					ma.from_i, src)) {
+				refuse("source slot unreadable");
+				return true;
+			}
+			if (src.item_id == 0 || src.count == 0) {
+				// Empty source: the engine no-ops silently (parity).
+				return true;
+			}
+			const u16 src_count = (u16) src.count;
+			const u16 want = ma.count
+					? (ma.count < src_count ? ma.count : src_count)
+					: src_count;
+			FactoryPlayerActionPod pod = {};
+			pod.action = FACTUANTI_PLAYER_ACTION_MOVE;
+			if (!factuantiPodName(pod.from_list, ma.from_list) ||
+					!factuantiPodName(pod.to_list, ma.to_list)) {
+				refuse("list name outside the FFI buffer");
+				return true;
+			}
+			pod.from_slot = ma.from_i;
+			pod.to_slot = to_slot;
+			pod.count = want;
+			const bool applied =
+					m_factory_bridge->applyPlayerInventoryActionLocked(
+							player_key.c_str(), pod, res) &&
+					res.status == FACTUANTI_PLAYER_STATUS_APPLIED;
+			if (applied)
+				factuanti::rebuildPlayerMirror(handle, inv, player_key,
+						m_itemdef);
+			if (!applied) {
+				refuse("player store refused the move");
+				return true;
+			}
+			if (res.swapped) {
+				// The engine re-reads the source slot after the exchange
+				// (it now holds the exchanged stack) for the notification.
+				FactoryContainerSlotPod dst_slot = {};
+				if (factuantiReadPlayerSlot(handle, player_key, src_list,
+						ma.from_i, dst_slot) &&
+						dst_slot.item_id != 0 && dst_slot.count != 0 &&
+						dst_slot.item_id <= UINT16_MAX &&
+						dst_slot.wear <= UINT16_MAX) {
+					const char *name = factory_item_name(
+							(uint16_t) dst_slot.item_id);
+					if (name)
+						swap_item = ItemStack(name, (u16) dst_slot.count,
+								(u16) dst_slot.wear, m_itemdef);
+				}
+			}
+		}
+		// Post-hoc notification (Q5: the allow_* gating dies at 2b; the
+		// on_* reports stay until Increment 3). The same-inventory move
+		// reports the moved count — and the exchanged stack for a swap. A
+		// zero-count move reports nothing (the engine's parity: a fully
+		// disallowed move never reaches the notifications).
+		if (res.moved > 0) {
+			ma.onMove((int) res.moved, playersao);
+			if (res.swapped && !swap_item.empty())
+				ma.onMove((int) swap_item.count, playersao);
+		}
+		if (res.swapped) {
+			// The client cannot predict the swap (its clientApply carries
+			// no swap semantics) — repair the prediction.
+			SendInventory(player, true);
+		}
+		return true;
+	}
+
+	if (!from_c && to_c) {
+		// === PUT: player -> container =====================================
+		// The container decides first (rejection-safe order: the container
+		// PUT clamps to its own capacity, then the player store gives
+		// exactly what the container took — no compensation needed).
+		Inventory *src_inv = m_inventory_mgr->getInventory(ma.from_inv);
+		if (!src_inv) {
+			refuse("source inventory missing");
+			return true;
+		}
+		// The player side must be representable for the store to stay in
+		// sync; the container side stays authoritative, but a native fallback
+		// here would make native a second decider on the container surface —
+		// fail closed (refuse + repair).
+		if (!factuanti::playerInventoryRepresentable(src_inv)) {
+			refuse("player inventory holds unrepresentable items");
+			return true;
+		}
+		const int32_t to_li = factuantiContainerListIndex(ma.to_list);
+		FactoryContainerActionResultPod cres = {};
+		bool capplied = false;
+		{
+			factuanti::SimWriteTransaction tx(handle);
+			if (!tx.isOpen()) {
+				refuse("write transaction refused");
+				return true;
+			}
+			if (!factuanti::bootstrapPlayerStore(handle, src_inv,
+					player_key)) {
+				infostream << "TOSERVER_INVENTORY_ACTION: player '"
+						<< player_key << "' stays engine-owned "
+						"(bootstrap refused)" << std::endl;
+				return false;
+			}
+			InventoryList *src_list = src_inv->getList(ma.from_list);
+			if (!src_list) {
+				refuse("source list missing");
+				return true;
+			}
+			// The authoritative source slot (the store carries the registry
+			// identity — no name round-trip).
+			FactoryContainerSlotPod src = {};
+			if (!factuantiReadPlayerSlot(handle, player_key, src_list,
+					ma.from_i, src)) {
+				refuse("source slot unreadable");
+				return true;
+			}
+			if (src.item_id == 0 || src.count == 0) {
+				// Empty source: the engine no-ops silently (parity).
+				return true;
+			}
+			const u16 src_count = (u16) src.count;
+			const u16 want = ma.count
+					? (ma.count < src_count ? ma.count : src_count)
+					: src_count;
+			FactoryContainerActionPod cpod = {};
+			cpod.action = FACTUANTI_CONTAINER_ACTION_PUT;
+			cpod.from_list = -1; // player-side source (the store supplies it)
+			cpod.from_slot = -1;
+			cpod.to_list = to_li;
+			cpod.to_slot = ma.move_somewhere ? -1 : ma.to_i;
+			cpod.item_id = src.item_id;
+			cpod.count = want;
+			cpod.wear = src.wear;
+			capplied = m_factory_bridge->applyContainerPlayerActionLocked(
+					ma.to_inv.p, player_key.c_str(), cpod, cres) &&
+					cres.status == FACTUANTI_CONTAINER_STATUS_APPLIED;
+			if (capplied)
+				factuanti::rebuildContainerMirror(handle, m_env->getMap(),
+						ma.to_inv.p, m_itemdef);
+			if (!capplied) {
+				refuse("container refused the put (capacity/compatibility)");
+				return true;
+			}
+			if (cres.moved == 0) {
+				// The container placed nothing (incompatible exact slot):
+				// the player keeps the stack — clean refusal, repair.
+				refuse("container refused the put");
+				return true;
+			}
+			// The player store gives exactly what the container took.
+			FactoryPlayerActionPod ppod = {};
+			ppod.action = FACTUANTI_PLAYER_ACTION_TAKE;
+			if (!factuantiPodName(ppod.from_list, ma.from_list)) {
+				refuse("list name outside the FFI buffer");
+				return true;
+			}
+			ppod.from_slot = ma.from_i;
+			ppod.count = cres.moved;
+			FactoryPlayerActionResultPod pres = {};
+			const bool pplied =
+					m_factory_bridge->applyPlayerInventoryActionLocked(
+							player_key.c_str(), ppod, pres) &&
+					pres.status == FACTUANTI_PLAYER_STATUS_APPLIED;
+			if (!pplied || pres.moved != cres.moved) {
+				// Unreachable under the shared rules (the slot holds at
+				// least `cres.moved`): a divergence would DUPLICATE items —
+				// logged loudly, never silently kept.
+				errorstream << "Factuanti: routed put divergence ("
+						<< pres.moved << " taken vs " << cres.moved
+						<< " placed)" << std::endl;
+			}
+			factuanti::rebuildPlayerMirror(handle, src_inv, player_key,
+					m_itemdef);
+		}
+		// Post-hoc notification (player side; the container-side nodemeta
+		// callbacks stay unfired — Lua is idle for the Factuanti surface).
+		{
+			ItemStack taken;
+			if (cres.moved_item_id <= UINT16_MAX &&
+					cres.moved_wear <= UINT16_MAX) {
+				const char *name =
+						factory_item_name((uint16_t) cres.moved_item_id);
+				if (name)
+					taken = ItemStack(name, (u16) cres.moved,
+							(u16) cres.moved_wear, m_itemdef);
+			}
+			if (!taken.empty())
+				ma.onTake(taken, playersao);
+		}
+		if (cres.leftover > 0) {
+			// Partial fit: the client predicted the whole drag — repair.
+			SendInventory(player, true);
+		}
+		return true;
+	}
+
+	if (from_c && !to_c) {
+		// === TAKE: container -> player ====================================
+		// The container gives, the player store accepts what fits, and any
+		// remainder goes BACK to the container source slot (identical
+		// item+wear — the merge rule accepts it; the slot held it a moment
+		// ago). One transaction: the cross-store move is atomic.
+		Inventory *dst_inv = m_inventory_mgr->getInventory(ma.to_inv);
+		if (!dst_inv) {
+			refuse("destination inventory missing");
+			return true;
+		}
+		// The player side must be representable for the store to stay in
+		// sync; the container side stays authoritative, but a native fallback
+		// here would make native a second decider on the container surface —
+		// fail closed (refuse + repair).
+		if (!factuanti::playerInventoryRepresentable(dst_inv)) {
+			refuse("player inventory holds unrepresentable items");
+			return true;
+		}
+		// Destination bounds BEFORE any mutation (the engine checks the
+		// destination slot up front — a malformed out-of-range slot must
+		// not leave the container's take applied with the player never
+		// receiving it).
+		InventoryList *dst_list = dst_inv->getList(ma.to_list);
+		if (!dst_list || (ma.to_i >= 0 &&
+				(u32) ma.to_i >= dst_list->getSize())) {
+			refuse("destination list/slot missing");
+			return true;
+		}
+		const int32_t from_li = factuantiContainerListIndex(ma.from_list);
+		// The authoritative source slot, read from the Rust store.
+		FactoryContainerInfoPod info = {};
+		FactoryContainerSlotPod src = {};
+		bool have_source = false;
+		ItemStack placed;
+		{
+			factuanti::SimWriteTransaction tx(handle);
+			if (!tx.isOpen()) {
+				refuse("write transaction refused");
+				return true;
+			}
+			if (!factory_container_info(handle, ma.from_inv.p.X,
+					ma.from_inv.p.Y, ma.from_inv.p.Z, &info) ||
+					from_li < 0 || (u32) from_li >= info.list_count) {
+				refuse("source list outside the store");
+				return true;
+			}
+			if (ma.from_i < 0 || (u32) ma.from_i >= info.sizes[from_li]) {
+				refuse("source slot out of range");
+				return true;
+			}
+			const uint32_t n = factory_read_container_locked(handle,
+					ma.from_inv.p.X, ma.from_inv.p.Y, ma.from_inv.p.Z,
+					from_li, &src, 1);
+			if (n != 1) {
+				refuse("source slot unreadable");
+				return true;
+			}
+			have_source = (src.item_id != 0 && src.count != 0);
+			if (!have_source) {
+				// Empty source: the engine no-ops silently (parity).
+				return true;
+			}
+			const u32 src_count = src.count;
+			const u32 want = ma.count
+					? (ma.count < src_count ? ma.count : src_count)
+					: src_count;
+			// The container decides first.
+			FactoryContainerActionPod cpod = {};
+			cpod.action = FACTUANTI_CONTAINER_ACTION_TAKE;
+			cpod.from_list = from_li;
+			cpod.from_slot = ma.from_i;
+			cpod.to_list = -1;
+			cpod.to_slot = -1;
+			cpod.count = want;
+			FactoryContainerActionResultPod cres = {};
+			const bool capplied =
+					m_factory_bridge->applyContainerPlayerActionLocked(
+							ma.from_inv.p, player_key.c_str(), cpod, cres) &&
+					cres.status == FACTUANTI_CONTAINER_STATUS_APPLIED;
+			if (!capplied || cres.moved == 0) {
+				refuse("container refused the take");
+				return true;
+			}
+			factuanti::rebuildContainerMirror(handle, m_env->getMap(),
+					ma.from_inv.p, m_itemdef);
+			// The player store accepts what fits.
+			FactoryPlayerActionPod ppod = {};
+			ppod.action = FACTUANTI_PLAYER_ACTION_PUT;
+			if (!factuantiPodName(ppod.to_list, ma.to_list)) {
+				refuse("list name outside the FFI buffer");
+				return true;
+			}
+			ppod.to_slot = to_slot;
+			ppod.item_id = cres.moved_item_id;
+			ppod.count = cres.moved;
+			ppod.wear = cres.moved_wear;
+			FactoryPlayerActionResultPod pres = {};
+			const bool pplied =
+					m_factory_bridge->applyPlayerInventoryActionLocked(
+							player_key.c_str(), ppod, pres) &&
+					pres.status == FACTUANTI_PLAYER_STATUS_APPLIED;
+			if (!pplied) {
+				// The player store refused: undo the container's take (the
+				// items go back to the source slot — the exact-slot merge
+				// accepts the identical item+wear, the capacity is
+				// guaranteed) — never limbo.
+				FactoryContainerActionPod upod = {};
+				upod.action = FACTUANTI_CONTAINER_ACTION_PUT;
+				upod.from_list = -1;
+				upod.from_slot = -1;
+				upod.to_list = from_li;
+				upod.to_slot = ma.from_i;
+				upod.item_id = cres.moved_item_id;
+				upod.count = cres.moved;
+				upod.wear = cres.moved_wear;
+				FactoryContainerActionResultPod ures = {};
+				if (!m_factory_bridge->applyContainerPlayerActionLocked(
+						ma.from_inv.p, player_key.c_str(), upod, ures) ||
+						ures.status != FACTUANTI_CONTAINER_STATUS_APPLIED) {
+					errorstream << "Factuanti: routed take undo failed — "
+							"divergence, investigate" << std::endl;
+				}
+				factuanti::rebuildContainerMirror(handle, m_env->getMap(),
+						ma.from_inv.p, m_itemdef);
+				refuse("player store refused the put");
+				return true;
+			}
+			if (pres.leftover > 0) {
+				// The player could not take all: the remainder goes back to
+				// the container source slot (the exact-slot merge accepts
+				// the identical item+wear; the capacity is guaranteed — the
+				// slot held the stack a moment ago).
+				FactoryContainerActionPod bpod = {};
+				bpod.action = FACTUANTI_CONTAINER_ACTION_PUT;
+				bpod.from_list = -1;
+				bpod.from_slot = -1;
+				bpod.to_list = from_li;
+				bpod.to_slot = ma.from_i;
+				bpod.item_id = cres.moved_item_id;
+				bpod.count = pres.leftover;
+				bpod.wear = cres.moved_wear;
+				FactoryContainerActionResultPod Bres = {};
+				const bool bplied =
+						m_factory_bridge->applyContainerPlayerActionLocked(
+								ma.from_inv.p, player_key.c_str(), bpod,
+								Bres) &&
+						Bres.status == FACTUANTI_CONTAINER_STATUS_APPLIED;
+				if (!bplied || Bres.moved != pres.leftover) {
+					errorstream << "Factuanti: routed take put-back "
+							"divergence (" << Bres.moved << " vs "
+							<< pres.leftover << ")" << std::endl;
+				}
+			}
+			factuanti::rebuildPlayerMirror(handle, dst_inv, player_key,
+					m_itemdef);
+			// The placed stack identity for the notification (fired OUTSIDE
+			// the transaction scope — the Lua discipline).
+			if (pres.moved > 0 && pres.moved_item_id <= UINT16_MAX &&
+					pres.moved_wear <= UINT16_MAX) {
+				const char *name =
+						factory_item_name((uint16_t) pres.moved_item_id);
+				if (name)
+					placed = ItemStack(name, (u16) pres.moved,
+							(u16) pres.moved_wear, m_itemdef);
+			}
+		}
+		if (!placed.empty())
+			ma.onPut(placed, playersao);
+		return true;
+	}
+
+	// === MOVE: container -> container, same position ======================
+	const int32_t from_li = factuantiContainerListIndex(ma.from_list);
+	bool applied = false;
+	{
+		factuanti::SimWriteTransaction tx(handle);
+		if (!tx.isOpen()) {
+			refuse("write transaction refused");
+			return true;
+		}
+		// "count=0 means everything": resolve the source slot from the
+		// store before building the op.
+		FactoryContainerInfoPod info = {};
+		if (!factory_container_info(handle, ma.from_inv.p.X, ma.from_inv.p.Y,
+				ma.from_inv.p.Z, &info) ||
+				from_li < 0 || (u32) from_li >= info.list_count ||
+				ma.from_i < 0 || (u32) ma.from_i >= info.sizes[from_li]) {
+			refuse("source addressing outside the store");
+			return true;
+		}
+		FactoryContainerSlotPod slotpod = {};
+		if (factory_read_container_locked(handle, ma.from_inv.p.X,
+				ma.from_inv.p.Y, ma.from_inv.p.Z, from_li, &slotpod,
+				1) != 1) {
+			refuse("source slot unreadable");
+			return true;
+		}
+		if (slotpod.count == 0) {
+			// Empty source: the engine no-ops silently (parity).
+			return true;
+		}
+		const u32 want = ma.count
+				? (ma.count < slotpod.count ? ma.count : slotpod.count)
+				: slotpod.count;
+		FactoryContainerActionPod pod = {};
+		pod.action = FACTUANTI_CONTAINER_ACTION_MOVE;
+		pod.from_list = from_li;
+		pod.from_slot = ma.from_i;
+		pod.to_list = factuantiContainerListIndex(ma.to_list);
+		pod.to_slot = ma.move_somewhere ? -1 : ma.to_i;
+		pod.count = want;
+		FactoryContainerActionResultPod res = {};
+		applied = m_factory_bridge->applyContainerPlayerActionLocked(
+				ma.from_inv.p, player_key.c_str(), pod, res) &&
+				res.status == FACTUANTI_CONTAINER_STATUS_APPLIED;
+		if (applied)
+			factuanti::rebuildContainerMirror(handle, m_env->getMap(),
+					ma.from_inv.p, m_itemdef);
+	}
+	if (!applied) {
+		refuse("container refused the move");
+		return true;
+	}
+	return true;
+}
+
+bool Server::routedDropAction(IDropAction &da, RemotePlayer *player,
+		PlayerSAO *playersao)
+{
+	FactoryHandle *handle = m_factory_bridge->getHandle();
+	const v3s16 pos = da.from_inv.p;
+	const int32_t list_index = factuantiContainerListIndex(da.from_list);
+
+	// Drop refusals are silent on a nodemeta source (the native apply
+	// reverts the prediction only for PLAYER sources) — log, stay handled.
+
+	// The authoritative source slot (scope 1).
+	FactoryContainerInfoPod info = {};
+	ItemStack src_stack;
+	{
+		factuanti::SimWriteTransaction tx(handle);
+		if (!tx.isOpen()) {
+			errorstream << "Factuanti: routed drop: write transaction "
+					"refused" << std::endl;
+			return true;
+		}
+		if (!factory_container_info(handle, pos.X, pos.Y, pos.Z, &info) ||
+				list_index < 0 || (u32) list_index >= info.list_count ||
+				da.from_i < 0 || (u32) da.from_i >= info.sizes[list_index]) {
+			infostream << "Factuanti: routed drop: source addressing "
+					"outside the store" << std::endl;
+			return true;
+		}
+		FactoryContainerSlotPod slotpod = {};
+		if (factory_read_container_locked(handle, pos.X, pos.Y, pos.Z,
+				list_index, &slotpod, 1) != 1) {
+			infostream << "Factuanti: routed drop: source slot unreadable"
+					<< std::endl;
+			return true;
+		}
+		if (slotpod.item_id != 0 && slotpod.count != 0 &&
+				slotpod.item_id <= UINT16_MAX && slotpod.wear <= UINT16_MAX) {
+			const char *name = factory_item_name((uint16_t) slotpod.item_id);
+			if (name)
+				src_stack = ItemStack(name, slotpod.count,
+						(u16) slotpod.wear, m_itemdef);
+		}
+	}
+	if (src_stack.empty()) {
+		infostream << "Factuanti: routed drop: source item not found"
+				<< std::endl;
+		return true;
+	}
+
+	// The native callback sequence (OUTSIDE the transaction scopes — the
+	// ambient env lock matches the native apply context). The callbacks go
+	// through the SAME script interface the native apply uses (the
+	// PLAYER_TO_SA pattern: getEnv()->getScriptIface()). The item-level
+	// on_drop spawns the drop entity (builtin core.item_drop) and returns
+	// the count remaining in the drop stack.
+	u16 take_count = da.count
+			? (da.count < src_stack.count ? da.count : src_stack.count)
+			: src_stack.count;
+	const int src_can_take = playersao->getEnv()->getScriptIface()
+			->nodemeta_inventory_AllowTake(da, src_stack, playersao);
+	if (src_can_take != -1 && (u32) src_can_take < take_count)
+		take_count = (u16) src_can_take;
+	if (take_count == 0) {
+		infostream << "Factuanti: routed drop: no take allowed" << std::endl;
+		return true;
+	}
+	ItemStack item1 = src_stack;
+	item1.count = take_count;
+	item1.count = playersao->getEnv()->getScriptIface()
+			->item_OnDrop(item1, playersao, playersao->getBasePosition());
+	const int actually_dropped =
+			std::max(0, (int) take_count - (int) item1.count);
+	if (actually_dropped == 0) {
+		infostream << "Factuanti: routed drop: actually dropped no items"
+				<< std::endl;
+		return true;
+	}
+
+	// The authoritative removal (scope 2) + mirror rebuild.
+	{
+		factuanti::SimWriteTransaction tx(handle);
+		if (!tx.isOpen()) {
+			errorstream << "Factuanti: routed drop: write transaction "
+					"refused — the drop entity was already spawned; "
+					"divergence, investigate" << std::endl;
+			return true;
+		}
+		FactoryContainerActionPod pod = {};
+		pod.action = FACTUANTI_CONTAINER_ACTION_TAKE;
+		pod.from_list = list_index;
+		pod.from_slot = da.from_i;
+		pod.to_list = -1;
+		pod.to_slot = -1;
+		pod.count = (u16) actually_dropped;
+		FactoryContainerActionResultPod res = {};
+		const bool ok =
+				m_factory_bridge->applyContainerPlayerActionLocked(pos,
+						player->getName().c_str(), pod, res) &&
+				res.status == FACTUANTI_CONTAINER_STATUS_APPLIED;
+		if (!ok) {
+			errorstream << "Factuanti: routed drop: container refused the "
+					"removal — divergence, investigate" << std::endl;
+		} else if (res.moved != (u32) actually_dropped) {
+			errorstream << "Factuanti: routed drop removal divergence ("
+					<< res.moved << " moved vs " << actually_dropped
+					<< " expected)" << std::endl;
+		}
+		factuanti::rebuildContainerMirror(handle, m_env->getMap(), pos,
+				m_itemdef);
+	}
+	// nodemeta_inventory_OnTake: skipped — Lua is idle for the Factuanti
+	// container surface (roadmap §2.3; Increment 3 removes the Lua surface
+	// entirely). Rollback recording: skipped (v1 limitation — rollback does
+	// not cover Rust-owned container content until the rollback
+	// integration).
+	return true;
+}
+
+bool Server::routedPlayerDropAction(IDropAction &da, RemotePlayer *player,
+		PlayerSAO *playersao)
+{
+	FactoryHandle *handle = m_factory_bridge->getHandle();
+	const std::string player_key = player->getName();
+	Inventory *inv = m_inventory_mgr->getInventory(da.from_inv);
+	if (!inv)
+		return false; // no inventory: the native apply would fail too
+	// The store may only be trusted when it can represent the whole
+	// inventory (an unrepresentable item would stale the list); fail safe
+	// to the native drop apply.
+	if (!factuanti::playerInventoryRepresentable(inv))
+		return false;
+
+	// The authoritative source slot (scope 1) + the lazy bootstrap. A
+	// bootstrap failure (registry-unknown items) leaves the player
+	// engine-owned: the native apply runs (false — the caller does not
+	// skip it).
+	ItemStack src_stack;
+	{
+		factuanti::SimWriteTransaction tx(handle);
+		if (!tx.isOpen()) {
+			errorstream << "Factuanti: routed player drop: write "
+					"transaction refused" << std::endl;
+			return true;
+		}
+		if (!factuanti::bootstrapPlayerStore(handle, inv, player_key)) {
+			infostream << "Factuanti: routed player drop: player '"
+					<< player_key << "' stays engine-owned "
+					"(bootstrap refused)" << std::endl;
+			return false;
+		}
+		InventoryList *list = inv->getList(da.from_list);
+		FactoryContainerSlotPod slotpod = {};
+		if (!list || !factuantiReadPlayerSlot(handle, player_key, list,
+				da.from_i, slotpod)) {
+			infostream << "Factuanti: routed player drop: source slot "
+					"unreadable" << std::endl;
+			return true;
+		}
+		if (slotpod.item_id != 0 && slotpod.count != 0 &&
+				slotpod.item_id <= UINT16_MAX && slotpod.wear <= UINT16_MAX) {
+			const char *name = factory_item_name((uint16_t) slotpod.item_id);
+			if (name)
+				src_stack = ItemStack(name, (u16) slotpod.count,
+						(u16) slotpod.wear, m_itemdef);
+		}
+	}
+	if (src_stack.empty()) {
+		// Empty source: the engine no-ops silently (parity).
+		infostream << "Factuanti: routed player drop: source item not found"
+				<< std::endl;
+		return true;
+	}
+
+	// The native callback sequence (OUTSIDE the transaction scopes — the
+	// ambient env lock matches the native apply context). The player
+	// allow_* gating is DEAD per Q5 (the Lua callbacks lose gating
+	// authority at 2b); the item-level on_drop IS honored — it spawns the
+	// drop entity (builtin core.item_drop) and returns the count remaining
+	// in the drop stack.
+	u16 take_count = da.count
+			? (da.count < src_stack.count ? da.count : src_stack.count)
+			: src_stack.count;
+	ItemStack item1 = src_stack;
+	item1.count = take_count;
+	item1.count = playersao->getEnv()->getScriptIface()
+			->item_OnDrop(item1, playersao, playersao->getBasePosition());
+	const int actually_dropped =
+			std::max(0, (int) take_count - (int) item1.count);
+	if (actually_dropped == 0) {
+		// Spawn failure: nothing removed (fail-closed). The native apply
+		// reverts the prediction for PLAYER sources — repair the client.
+		infostream << "Factuanti: routed player drop: actually dropped no "
+				"items" << std::endl;
+		SendInventory(player, true);
+		return true;
+	}
+
+	// The authoritative removal (scope 2) + mirror rebuild.
+	{
+		factuanti::SimWriteTransaction tx(handle);
+		if (!tx.isOpen()) {
+			errorstream << "Factuanti: routed player drop: write "
+					"transaction refused — the drop entity was already "
+					"spawned; divergence, investigate" << std::endl;
+			return true;
+		}
+		FactoryPlayerActionPod pod = {};
+		pod.action = FACTUANTI_PLAYER_ACTION_TAKE;
+		if (!factuantiPodName(pod.from_list, da.from_list)) {
+			errorstream << "Factuanti: routed player drop: list name "
+					"outside the FFI buffer — divergence, investigate"
+					<< std::endl;
+			return true;
+		}
+		pod.from_slot = da.from_i;
+		pod.count = (u32) actually_dropped;
+		FactoryPlayerActionResultPod res = {};
+		const bool ok =
+				m_factory_bridge->applyPlayerInventoryActionLocked(
+						player_key.c_str(), pod, res) &&
+				res.status == FACTUANTI_PLAYER_STATUS_APPLIED;
+		if (!ok) {
+			errorstream << "Factuanti: routed player drop: store refused "
+					"the removal — divergence, investigate" << std::endl;
+		} else if (res.moved != (u32) actually_dropped) {
+			errorstream << "Factuanti: routed player drop removal "
+					"divergence (" << res.moved << " moved vs "
+					<< actually_dropped << " expected)" << std::endl;
+		}
+		factuanti::rebuildPlayerMirror(handle, inv, player_key, m_itemdef);
+	}
+
+	return true;
+}
+
+bool Server::routedCraftAction(ICraftAction &ca, RemotePlayer *player,
+		PlayerSAO *playersao)
+{
+	FactoryHandle *handle = m_factory_bridge->getHandle();
+	const std::string player_key = player->getName();
+	Inventory *inv = m_inventory_mgr->getInventory(ca.craft_inv);
+	if (!inv)
+		return false; // no inventory: the native apply would fail too
+
+	// The store may only be trusted when it can represent the whole
+	// inventory (an unrepresentable item would stale the grid/result lists
+	// the craft mutates); fail safe to the engine-owned native apply.
+	if (!factuanti::playerInventoryRepresentable(inv))
+		return false;
+
+	InventoryList *grid = inv->getList("craft");
+	InventoryList *result = inv->getList("craftresult");
+	if (!grid || !result || result->getSize() < 1)
+		return false; // native parity: ICraftAction::apply FAILs the same way
+
+	// The lazy bootstrap (first routed touch): the store is born from the
+	// CURRENT native state (native == store at birth). A bootstrap failure
+	// leaves the player engine-owned: the native apply runs.
+	{
+		factuanti::SimWriteTransaction tx(handle);
+		if (!tx.isOpen()) {
+			errorstream << "Factuanti: routed craft: write transaction "
+					"refused" << std::endl;
+			return true;
+		}
+		if (!factuanti::bootstrapPlayerStore(handle, inv, player_key)) {
+			infostream << "Factuanti: routed craft: player '" << player_key
+					<< "' stays engine-owned (bootstrap refused)"
+					<< std::endl;
+			return false;
+		}
+	}
+
+	// The craft loop — the engine's ICraftAction::apply ordering, per craft:
+	// predict (read-only) → item_CraftPredict → the pre-consume grid snapshot
+	// → apply (re-match + the craftresult[0] full-fit gate + consume + add) →
+	// item_OnCraft (with the snapshot) → the actionstream log. count=0 means
+	// "craft as much as possible" (the engine's parity: count_remaining never
+	// reaches its break). The Lua callbacks run OUTSIDE the transaction
+	// scopes (the ambient env lock matches the native apply context).
+	u32 crafted_total = 0;
+	const u32 limit = ca.count;
+	while (limit == 0 || crafted_total < limit) {
+		// Scope A: the read-only predict.
+		FactoryPlayerCraftResultPod pred = {};
+		bool matched = false;
+		{
+			factuanti::SimWriteTransaction tx(handle);
+			if (!tx.isOpen()) {
+				errorstream << "Factuanti: routed craft: write "
+						"transaction refused — stopping the loop"
+						<< std::endl;
+				break;
+			}
+			matched = m_factory_bridge->craftPredictLocked(player_key, pred) &&
+					pred.status == FACTUANTI_CRAFT_STATUS_MATCHED;
+		}
+		if (!matched)
+			break; // no recipe (or the grid emptied) — the loop ends
+
+		// The predicted output identity → the item_CraftPredict callback.
+		ItemStack predicted;
+		if (pred.output_item_id <= UINT16_MAX &&
+				pred.output_count <= UINT16_MAX &&
+				pred.output_wear <= UINT16_MAX) {
+			const char *name =
+					factory_item_name((uint16_t) pred.output_item_id);
+			if (name)
+				predicted = ItemStack(name, (u16) pred.output_count,
+						(u16) pred.output_wear, m_itemdef);
+		}
+		if (predicted.empty()) {
+			errorstream << "Factuanti: routed craft: the predicted output "
+					"id " << pred.output_item_id << " does not resolve — "
+					"stopping" << std::endl;
+			break;
+		}
+		playersao->getEnv()->getScriptIface()->item_CraftPredict(
+				predicted, playersao, grid);
+
+		// The pre-consume grid snapshot (the engine's saved_craft_list —
+		// taken after CraftPredict, before the consume).
+		InventoryList saved_craft_list = *grid;
+
+		// Scope B: the apply (re-match + fit gate + consume + add) + the
+		// mirror rebuild.
+		FactoryPlayerCraftResultPod res = {};
+		bool applied = false;
+		{
+			factuanti::SimWriteTransaction tx(handle);
+			if (!tx.isOpen()) {
+				errorstream << "Factuanti: routed craft: write "
+						"transaction refused — stopping the loop"
+						<< std::endl;
+				break;
+			}
+			applied = m_factory_bridge->craftApplyLocked(player_key, res) &&
+					res.status == FACTUANTI_CRAFT_STATUS_APPLIED;
+			if (applied)
+				factuanti::rebuildPlayerMirror(handle, inv, player_key,
+						m_itemdef);
+		}
+		if (!applied) {
+			// The result slot is full (or the re-match diverged): the engine
+			// breaks here (the fit gate precedes the consume).
+			break;
+		}
+		if (res.replacement_count > 0) {
+			// The Factuanti registry defines no replacement items — a
+			// non-zero count is a content bug; the engine's replacement →
+			// main → drop path is not carried (logged, never guessed).
+			errorstream << "Factuanti: routed craft: unexpected "
+					"replacement_count " << res.replacement_count
+					<< " — investigate" << std::endl;
+		}
+
+		// The crafted output identity (the APPLY's re-match — what was
+		// actually consumed/added) → item_OnCraft + the log.
+		ItemStack crafted;
+		if (res.output_item_id <= UINT16_MAX &&
+				res.output_count <= UINT16_MAX &&
+				res.output_wear <= UINT16_MAX) {
+			const char *name =
+					factory_item_name((uint16_t) res.output_item_id);
+			if (name)
+				crafted = ItemStack(name, (u16) res.output_count,
+						(u16) res.output_wear, m_itemdef);
+		}
+		if (crafted.empty())
+			crafted = predicted; // defensive: the apply matched the predict
+
+		playersao->getEnv()->getScriptIface()->item_OnCraft(
+				crafted, playersao, &saved_craft_list);
+
+		actionstream << playersao->getDescription() << " crafts "
+				<< crafted.getItemString() << std::endl;
+
+		crafted_total++;
+	}
+	// No explicit SendInventory: the native craft relies on the same
+	// mechanism — the pre-apply setInventoryModified (handleCommand
+	// _InventoryAction) + the rebuild's changeItem dirtying make
+	// ServerEnvironment::step send the incremental update. The client does
+	// not predict the craft (ICraftAction::clientApply is empty), so a
+	// no-craft (no match / result full) leaves it consistent without a send.
+	return true;
+}
+
+void Server::syncPlayerInventoryToStore(const std::string &player_name)
+{
+	if (!m_factory_bridge || !m_factory_bridge->isInitialized())
+		return;
+	FactoryHandle *handle = m_factory_bridge->getHandle();
+	if (!factory_player_inventory_at(handle, player_name.c_str()))
+		return; // the bootstrap has not run — nothing to sync
+	RemotePlayer *player = m_env->getPlayer(player_name);
+	if (!player)
+		return;
+	factuanti::pushPlayerListsToStore(handle, &player->inventory,
+			player_name);
+}
+
+// === Rust-decided add adapter for the builtin pickup bridge (Increment 2c) ===
+//
+// Thin wrapper resolving the player + the bridge handle; the decision logic
+// lives in the factuanti namespace adapter (machine_inventory.cpp — the
+// testable unit). True = the store applied the operation (the mirror is
+// rebuilt from it — the caller must NOT run the engine path); false = fall
+// back to the engine path + the write-through sync.
+
+bool Server::adapterAddItem(const std::string &player_name,
+		const std::string &listname, const ItemStack &item,
+		ItemStack &leftover_out)
+{
+	if (!m_factory_bridge || !m_factory_bridge->isInitialized())
+		return false;
+	RemotePlayer *player = m_env->getPlayer(player_name);
+	if (!player)
+		return false;
+	return factuanti::routePlayerAddItem(m_factory_bridge->getHandle(),
+			&player->inventory, player_name, listname, item, m_itemdef,
+			leftover_out);
+}
+
+#endif // BUILD_FACTUANTI_RUST
 
 void Server::handleCommand_ChatMessage(NetworkPacket* pkt)
 {
@@ -1251,8 +2383,15 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 		// Callback may have changed item, so get it again
 		playersao->getWieldedItem(&selected_item);
 		bool changed = selected_item.addWear(wear, m_itemdef);
-		if (changed)
+		if (changed) {
 			playersao->setWieldedItem(selected_item);
+#ifdef BUILD_FACTUANTI_RUST
+			// Write-through (Increment 2b): the worn stack is a native
+			// main-list write — push it into the Rust store (no-op when
+			// the player has no store).
+			syncPlayerInventoryToStore(player->getName());
+#endif
+		}
 
 		return;
 	} // action == INTERACT_START_DIGGING
@@ -1453,8 +2592,14 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 
 			// Do stuff
 			if (m_script->item_OnSecondaryUse(selected_item, playersao, pointed)) {
-				if (selected_item.has_value() && playersao->setWieldedItem(*selected_item))
+				if (selected_item.has_value() && playersao->setWieldedItem(*selected_item)) {
+#ifdef BUILD_FACTUANTI_RUST
+					// Write-through (Increment 2b): the returned stack is
+					// a native main-list write — push it into the store.
+					syncPlayerInventoryToStore(player->getName());
+#endif
 					SendInventory(player, true);
+				}
 			}
 
 			// on_secondary_use might have removed the object
@@ -1511,8 +2656,15 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 								*selected_item);
 				if (outcome.attempted) {
 					if (outcome.success) {
-						if (playersao->setWieldedItem(*selected_item))
+						if (playersao->setWieldedItem(*selected_item)) {
+#ifdef BUILD_FACTUANTI_RUST
+							// Write-through (Increment 2b): the consumed
+							// stack is a native main-list write — push it
+							// into the store.
+							syncPlayerInventoryToStore(player->getName());
+#endif
 							SendInventory(player, true);
+						}
 						// Guidance plan §6-ter: the placer becomes the
 						// machine owner (retried until the Rust record
 						// exists).
@@ -1603,8 +2755,14 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 
 		if (m_script->item_OnSecondaryUse(selected_item, playersao, pointed)) {
 			// Apply returned ItemStack
-			if (selected_item.has_value() && playersao->setWieldedItem(*selected_item))
+			if (selected_item.has_value() && playersao->setWieldedItem(*selected_item)) {
+#ifdef BUILD_FACTUANTI_RUST
+				// Write-through (Increment 2b): the returned stack is a
+				// native main-list write — push it into the store.
+				syncPlayerInventoryToStore(player->getName());
+#endif
 				SendInventory(player, true);
+			}
 		}
 
 		return;

@@ -145,88 +145,50 @@ void IMoveAction::swapDirections()
 	std::swap(from_i, to_i);
 }
 
+// Increment 3c: the Lua inventory surface is removed (amendment A2/A3) —
+// player and detached locations have no gating or notification callbacks
+// left; node-meta containers keep the engine-generic nodemeta dispatch.
+
 void IMoveAction::onTake(const ItemStack &src_item, ServerActiveObject *player) const
 {
-	ServerScripting *sa = PLAYER_TO_SA(player);
-	if (from_inv.type == InventoryLocation::DETACHED)
-		sa->detached_inventory_OnTake(*this, src_item, player);
-	else if (from_inv.type == InventoryLocation::NODEMETA)
-		sa->nodemeta_inventory_OnTake(*this, src_item, player);
-	else if (from_inv.type == InventoryLocation::PLAYER)
-		sa->player_inventory_OnTake(*this, src_item, player);
-	else
-		assert(false);
+	if (from_inv.type != InventoryLocation::NODEMETA)
+		return;
+	PLAYER_TO_SA(player)->nodemeta_inventory_OnTake(*this, src_item, player);
 }
 
 void IMoveAction::onPut(const ItemStack &src_item, ServerActiveObject *player) const
 {
-	ServerScripting *sa = PLAYER_TO_SA(player);
-	if (to_inv.type == InventoryLocation::DETACHED)
-		sa->detached_inventory_OnPut(*this, src_item, player);
-	else if (to_inv.type == InventoryLocation::NODEMETA)
-		sa->nodemeta_inventory_OnPut(*this, src_item, player);
-	else if (to_inv.type == InventoryLocation::PLAYER)
-		sa->player_inventory_OnPut(*this, src_item, player);
-	else
-		assert(false);
+	if (to_inv.type != InventoryLocation::NODEMETA)
+		return;
+	PLAYER_TO_SA(player)->nodemeta_inventory_OnPut(*this, src_item, player);
 }
 
 void IMoveAction::onMove(int count, ServerActiveObject *player) const
 {
-	ServerScripting *sa = PLAYER_TO_SA(player);
-	if (from_inv.type == InventoryLocation::DETACHED)
-		sa->detached_inventory_OnMove(*this, count, player);
-	else if (from_inv.type == InventoryLocation::NODEMETA)
-		sa->nodemeta_inventory_OnMove(*this, count, player);
-	else if (from_inv.type == InventoryLocation::PLAYER)
-		sa->player_inventory_OnMove(*this, count, player);
-	else
-		assert(false);
+	if (from_inv.type != InventoryLocation::NODEMETA)
+		return;
+	PLAYER_TO_SA(player)->nodemeta_inventory_OnMove(*this, count, player);
 }
 
 int IMoveAction::allowPut(const ItemStack &dst_item, ServerActiveObject *player) const
 {
-	ServerScripting *sa = PLAYER_TO_SA(player);
-	int dst_can_put_count = 0xffff;
-	if (to_inv.type == InventoryLocation::DETACHED)
-		dst_can_put_count = sa->detached_inventory_AllowPut(*this, dst_item, player);
-	else if (to_inv.type == InventoryLocation::NODEMETA)
-		dst_can_put_count = sa->nodemeta_inventory_AllowPut(*this, dst_item, player);
-	else if (to_inv.type == InventoryLocation::PLAYER)
-		dst_can_put_count = sa->player_inventory_AllowPut(*this, dst_item, player);
-	else
-		assert(false);
-	return dst_can_put_count;
+	if (to_inv.type != InventoryLocation::NODEMETA)
+		return 0xffff;
+	return PLAYER_TO_SA(player)->nodemeta_inventory_AllowPut(*this, dst_item, player);
 }
 
 int IMoveAction::allowTake(const ItemStack &src_item, ServerActiveObject *player) const
 {
-	ServerScripting *sa = PLAYER_TO_SA(player);
-	int src_can_take_count = 0xffff;
-	if (from_inv.type == InventoryLocation::DETACHED)
-		src_can_take_count = sa->detached_inventory_AllowTake(*this, src_item, player);
-	else if (from_inv.type == InventoryLocation::NODEMETA)
-		src_can_take_count = sa->nodemeta_inventory_AllowTake(*this, src_item, player);
-	else if (from_inv.type == InventoryLocation::PLAYER)
-		src_can_take_count = sa->player_inventory_AllowTake(*this, src_item, player);
-	else
-		assert(false);
-	return src_can_take_count;
+	if (from_inv.type != InventoryLocation::NODEMETA)
+		return 0xffff;
+	return PLAYER_TO_SA(player)->nodemeta_inventory_AllowTake(*this, src_item, player);
 }
 
 int IMoveAction::allowMove(int try_take_count, ServerActiveObject *player) const
 {
-	ServerScripting *sa = PLAYER_TO_SA(player);
-	int src_can_take_count = 0xffff;
-	if (from_inv.type == InventoryLocation::DETACHED)
-		src_can_take_count = sa->detached_inventory_AllowMove(*this, try_take_count, player);
-	else if (from_inv.type == InventoryLocation::NODEMETA)
-		src_can_take_count = sa->nodemeta_inventory_AllowMove(*this, try_take_count, player);
-	else if (from_inv.type == InventoryLocation::PLAYER)
-		src_can_take_count = sa->player_inventory_AllowMove(*this, try_take_count, player);
-	else
-		assert(false);
-	return src_can_take_count;
+	if (from_inv.type != InventoryLocation::NODEMETA)
+		return 0xffff;
+	return PLAYER_TO_SA(player)->nodemeta_inventory_AllowMove(*this, try_take_count, player);
 }
 
 void IMoveAction::apply(InventoryManager *mgr, ServerActiveObject *player, IGameDef *gamedef)
@@ -720,23 +682,12 @@ void IDropAction::apply(InventoryManager *mgr, ServerActiveObject *player, IGame
 
 	src_item.count = take_count;
 
-	// Run callbacks depending on source inventory
-	switch (from_inv.type) {
-	case InventoryLocation::DETACHED:
-		src_can_take_count = PLAYER_TO_SA(player)->detached_inventory_AllowTake(
-			*this, src_item, player);
-		break;
-	case InventoryLocation::NODEMETA:
+	// Run callbacks depending on source inventory (Increment 3c: only
+	// node-meta containers keep a Lua callback; player and detached
+	// locations are ungated — the Lua inventory surface is removed).
+	if (from_inv.type == InventoryLocation::NODEMETA)
 		src_can_take_count = PLAYER_TO_SA(player)->nodemeta_inventory_AllowTake(
 			*this, src_item, player);
-		break;
-	case InventoryLocation::PLAYER:
-		src_can_take_count = PLAYER_TO_SA(player)->player_inventory_AllowTake(
-			*this, src_item, player);
-		break;
-	default:
-		break;
-	}
 
 	// Update item due executed callbacks
 	src_item = list_from->getItem(from_i);
@@ -787,28 +738,16 @@ void IDropAction::apply(InventoryManager *mgr, ServerActiveObject *player, IGame
 
 
 	/*
-		Report drop to endpoints
+		Report drop to endpoints (Increment 3c: only node-meta containers
+		keep a Lua callback; player and detached locations report nothing)
 	*/
 	list_from_lock.reset();
 
 	src_item.count = actually_dropped_count;
 
-	switch (from_inv.type) {
-	case InventoryLocation::DETACHED:
-		PLAYER_TO_SA(player)->detached_inventory_OnTake(
-			*this, src_item, player);
-		break;
-	case InventoryLocation::NODEMETA:
+	if (from_inv.type == InventoryLocation::NODEMETA)
 		PLAYER_TO_SA(player)->nodemeta_inventory_OnTake(
 			*this, src_item, player);
-		break;
-	case InventoryLocation::PLAYER:
-		PLAYER_TO_SA(player)->player_inventory_OnTake(
-			*this, src_item, player);
-		break;
-	default:
-		break;
-	}
 
 	/*
 		Record rollback information
@@ -919,7 +858,7 @@ void ICraftAction::apply(InventoryManager *mgr,
 	int count_remaining = count;
 	std::vector<ItemStack> output_replacements;
 	getCraftingResult(inv_craft, crafted, output_replacements, false, gamedef);
-	PLAYER_TO_SA(player)->item_CraftPredict(crafted, player, list_craft, craft_inv);
+	PLAYER_TO_SA(player)->item_CraftPredict(crafted, player, list_craft);
 	bool found = !crafted.empty();
 
 	while (found && list_craftresult->itemFits(0, crafted)) {
@@ -928,7 +867,7 @@ void ICraftAction::apply(InventoryManager *mgr,
 		std::vector<ItemStack> temp;
 		// Decrement input and add crafting output
 		getCraftingResult(inv_craft, crafted, temp, true, gamedef);
-		PLAYER_TO_SA(player)->item_OnCraft(crafted, player, &saved_craft_list, craft_inv);
+		PLAYER_TO_SA(player)->item_OnCraft(crafted, player, &saved_craft_list);
 		list_craftresult->addItem(0, crafted);
 		mgr->setInventoryModified(craft_inv);
 
@@ -959,7 +898,7 @@ void ICraftAction::apply(InventoryManager *mgr,
 
 		// Get next crafting result
 		getCraftingResult(inv_craft, crafted, temp, false, gamedef);
-		PLAYER_TO_SA(player)->item_CraftPredict(crafted, player, list_craft, craft_inv);
+		PLAYER_TO_SA(player)->item_CraftPredict(crafted, player, list_craft);
 		found = !crafted.empty();
 	}
 

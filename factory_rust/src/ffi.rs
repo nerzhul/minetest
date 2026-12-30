@@ -13,8 +13,9 @@
 use crate::content;
 use crate::sim::delta::SimDelta;
 use crate::sim::{
-    BlockPos, FactorySim, ItemStack, MachineType, ManualDigPoststate, MinerExtractPoststate,
-    NativeDepositState,
+    container_list_at, BlockPos, ContainerAction, FactorySim, ItemStack, MachineType,
+    ManualDigPoststate, MinerExtractPoststate, NativeDepositState, PlayerInventoryAction,
+    CONTAINER_LIST_NAMES,
 };
 use std::os::raw::c_char;
 use std::os::raw::c_void;
@@ -915,6 +916,7 @@ pub extern "C" fn factory_benchmark_machines(count: u32, ticks: u32) -> f64 {
                 ItemStack {
                     item_id: 1, // iron_ore_item
                     count: 99,
+                    wear: 0,
                 },
                 0,
             );
@@ -1603,23 +1605,31 @@ fn apply_logistics_config_change(
     }
 }
 
-/// Synchronises a machine's inventories from the C++ view (node metadata
-/// -> Rust). The input/output arrays are buffers of ItemStack (repr(C) — ABI
-/// identical to SimItemStackPod on the C++ side; item_id=0 -> empty slot).
+/// Test-only seed entry — replaces the retired
+/// `factory_seed_machine_inventories_test_only` family (the native→sim sync direction
+/// died with the Increment 1f routing: the Rust store is the sole authority
+/// for container content and the native lists are transport mirrors rebuilt
+/// from it — roadmap amendment A1). This writes the given slots DIRECTLY
+/// into the sim-authoritative machine inventories; production code never
+/// calls it (container content is decided by the Rust authority — routed
+/// player actions and drained batches). The C++ tests use it to seed
+/// machine state for the batch runs, following the seed-helper pattern of
+/// the retired family.
 ///
-/// A null or zero-length buffer is an EMPTY slice, never a rejection: a
-/// machine without a native list on one side (the coal generator owns the
-/// fuel "input" list only — no "output" list) syncs the side it owns and
-/// empties the mirror of the absent side (native-wins: the missing list has
-/// no slots, so the derived mirror carries none). Rejecting the whole sync
-/// on an empty side would starve the machine that owns the other side (the
-/// generator's fuel would never reach the mirror).
+/// The input/output arrays are buffers of ItemStack (repr(C) — ABI identical
+/// to SimItemStackPod on the C++ side; item_id=0 -> empty slot). A null or
+/// zero-length buffer is an EMPTY slice, never a rejection: a machine
+/// without a list on one side (the coal generator owns the fuel "input"
+/// list only — no "output" list) seeds the side it owns and leaves the
+/// absent side empty. Rejecting the whole seed on an empty side would
+/// starve the machine that owns the other side.
 ///
 /// # Safety
-/// `handle` valid; `input`/`output` point to buffers of `n_in`/`n_out`
-/// valid elements (null + 0 = empty).
+/// `handle` from `factory_init`; `input`/`output` point to buffers of
+/// `n_in`/`n_out` valid elements (null + 0 = empty). Non-locked — seeding
+/// follows the placement-lifecycle discipline (`factory_add_machine`).
 #[no_mangle]
-pub unsafe extern "C" fn factory_sync_machine_inventories(
+pub unsafe extern "C" fn factory_seed_machine_inventories_test_only(
     handle: *mut FactoryHandle,
     x: i16,
     y: i16,
@@ -1647,42 +1657,636 @@ pub unsafe extern "C" fn factory_sync_machine_inventories(
         std::slice::from_raw_parts(output, n_out as usize)
     };
     catch_unwind(AssertUnwindSafe(|| {
-        sim.sync_machine_inventories(pos, in_slice, out_slice)
+        sim.seed_machine_inventories(pos, in_slice, out_slice)
     }))
     .unwrap_or(false)
 }
 
-/// F04 step 12 (11a §0.3:88): the canonical GUARDED mirror reconciliation —
-/// synchronise a machine's derived Rust mirrors from the ACTUAL native
-/// inventories inside the same batch scope (the commit path). It is never a
-/// second game-rules authority and never an independent generation bump: the
-/// native values win, the mirrors are derived. Per the F04 guard discipline it
-/// requires the active `SimWriteTransaction` owned by the calling thread and
-/// fails fast (false) otherwise.
+// === Container content FFI (inventory-rust-authority Increment 1c) ==========
+//
+// The Rust store is the SOLE authority for container content (roadmap
+// amendment A1): the machine input/output lists and the non-machine
+// `has_inventory` nodes (`factuanti:chest`). Lifecycle entries mirror the
+// machine lifecycle guards (non-locked, like `factory_add_machine`); the
+// read and the player-action apply follow the `_locked` discipline (fail
+// fast without an active `SimWriteTransaction`). The native NodeMetadata
+// inventories are transport mirrors rebuilt from `factory_read_container_*`.
+
+/// Container list layout at `pos` (non-locked read — the placement path
+/// queries it outside any write scope). A machine reads as its fixed sim-side
+/// lists (2 × 4 slots); a container reports its actual lists (domain: at most
+/// two — the registry's input/output sizes). False on an invalid handle or
+/// when no store owns the position.
 ///
 /// # Safety
-/// `handle` from `factory_init`; `input`/`output` point to buffers of
-/// `n_in`/`n_out` valid elements (null + 0 = empty, the same contract as
-/// `factory_sync_machine_inventories`); called inside the active write
-/// transaction.
+/// `handle` from `factory_init`; `out_info` writable for one
+/// `FactoryContainerInfoPod`.
 #[no_mangle]
-pub unsafe extern "C" fn factory_sync_machine_inventories_locked(
+pub unsafe extern "C" fn factory_container_info(
     handle: *mut FactoryHandle,
     x: i16,
     y: i16,
     z: i16,
-    input: *const ItemStack,
-    n_in: u32,
-    output: *const ItemStack,
-    n_out: u32,
+    out_info: *mut FactoryContainerInfoPod,
 ) -> bool {
+    if handle.is_null() || out_info.is_null() {
+        return false;
+    }
+    let Some(sim) = sim_lock(handle) else {
+        return false;
+    };
     catch_unwind(AssertUnwindSafe(|| {
-        // F04 guard discipline: a locked mutation requires the active
-        // SimWriteTransaction owned by the calling thread (fail fast).
-        if !write_transaction_active(handle) {
+        let pos = BlockPos { x, y, z };
+        if sim.machines.contains_key(&pos) {
+            (*out_info).list_count = 2;
+            (*out_info).sizes = [4, 4];
+            return true;
+        }
+        let Some(container) = sim.get_container(pos) else {
+            return false;
+        };
+        let count = container.lists.len();
+        if count > CONTAINER_LIST_NAMES.len() {
+            // Outside the registry domain: refuse rather than truncate.
             return false;
         }
-        factory_sync_machine_inventories(handle, x, y, z, input, n_in, output, n_out)
+        (*out_info).list_count = count as u32;
+        for (i, list) in container.lists.iter().enumerate() {
+            (*out_info).sizes[i] = list.slots.len() as u32;
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Create the authoritative container for a placed non-machine
+/// `has_inventory` node (the chest lifecycle; machines use
+/// `factory_add_machine` and a machine position refuses here — fail closed,
+/// never double-stored). `specs` carries the registry sizes in the native
+/// convention (index 0 = "input", 1 = "output"): indices unique within
+/// {0, 1}, sizes 1..=65535, at least one list. False on any violation, on
+/// an existing container at `pos`, or on a machine at `pos`.
+///
+/// # Safety
+/// `handle` from `factory_init`; `specs` valid for `n_lists` elements.
+/// Non-locked (placement lifecycle, like `factory_add_machine`); the caller
+/// holds the engine `EnvAutoLock`.
+#[no_mangle]
+pub unsafe extern "C" fn factory_container_create(
+    handle: *mut FactoryHandle,
+    x: i16,
+    y: i16,
+    z: i16,
+    n_lists: u32,
+    specs: *const FactoryContainerListSpecPod,
+) -> bool {
+    if handle.is_null()
+        || n_lists == 0
+        || n_lists > CONTAINER_LIST_NAMES.len() as u32
+        || specs.is_null()
+    {
+        return false;
+    }
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let src = std::slice::from_raw_parts(specs, n_lists as usize);
+        // Canonical order + uniqueness + domain validation.
+        let mut ordered: Vec<(usize, u32)> = Vec::with_capacity(src.len());
+        for spec in src {
+            if spec.list_index >= CONTAINER_LIST_NAMES.len() as u32
+                || spec.size == 0
+                || spec.size > u16::MAX as u32
+            {
+                return false;
+            }
+            if ordered.iter().any(|(i, _)| *i == spec.list_index as usize) {
+                return false;
+            }
+            ordered.push((spec.list_index as usize, spec.size));
+        }
+        ordered.sort_by_key(|(i, _)| *i);
+        let lists: Vec<(&str, usize)> = ordered
+            .iter()
+            .map(|(i, size)| (CONTAINER_LIST_NAMES[*i], *size as usize))
+            .collect();
+        sim.create_container(BlockPos { x, y, z }, &lists)
+    }))
+    .unwrap_or(false)
+}
+
+/// Remove the authoritative container (the node was dug or replaced). False
+/// when no container exists at `pos` (machines use `factory_remove_machine`).
+///
+/// # Safety
+/// `handle` from `factory_init`. Non-locked (lifecycle); the caller holds
+/// the engine `EnvAutoLock`.
+#[no_mangle]
+pub unsafe extern "C" fn factory_container_remove(
+    handle: *mut FactoryHandle,
+    x: i16,
+    y: i16,
+    z: i16,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        sim.remove_container(BlockPos { x, y, z })
+    }))
+    .unwrap_or(false)
+}
+
+/// True when an authoritative container (the non-machine store) exists at
+/// `pos`. Machine existence is observed through the recipe FFI (the
+/// per-machine count FFI was deleted with the family).
+///
+/// # Safety
+/// `handle` from `factory_init` (or null → false).
+#[no_mangle]
+pub unsafe extern "C" fn factory_container_at(
+    handle: *mut FactoryHandle,
+    x: i16,
+    y: i16,
+    z: i16,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let Some(sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| sim.container_at(BlockPos { x, y, z }))).unwrap_or(false)
+}
+
+/// Read one list of the authoritative store at `pos` into `out_slots`.
+/// Lists are addressed by the native convention (0 = "input", 1 = "output"):
+/// a machine reads its fixed `[ItemStack; 4]` arrays; a container its lists.
+/// Fills `min(cap, list_len)` slots and returns the filled count — the mirror
+/// rebuild reads with the NATIVE list size. `u32::MAX`: failure (null
+/// handle, no write transaction, unknown position, list index outside 0/1).
+///
+/// # Safety
+/// `handle` from `factory_init`; called inside the active
+/// `SimWriteTransaction`; `out_slots` writable for `cap` elements.
+#[no_mangle]
+pub unsafe extern "C" fn factory_read_container_locked(
+    handle: *mut FactoryHandle,
+    x: i16,
+    y: i16,
+    z: i16,
+    list_index: u32,
+    out_slots: *mut FactoryContainerSlotPod,
+    cap: u32,
+) -> u32 {
+    if !write_transaction_active(handle) || out_slots.is_null() || list_index > 1 {
+        return u32::MAX;
+    }
+    let Some(sim) = sim_lock(handle) else {
+        return u32::MAX;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let pos = BlockPos { x, y, z };
+        let fill = |slots: &[ItemStack]| -> u32 {
+            let n = (cap as usize).min(slots.len());
+            let dst = std::slice::from_raw_parts_mut(out_slots, n);
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = FactoryContainerSlotPod {
+                    item_id: slots[i].item_id as u32,
+                    count: slots[i].count as u32,
+                    wear: slots[i].wear as u32,
+                };
+            }
+            n as u32
+        };
+        if let Some(machine) = sim.machines.get(&pos) {
+            let list = if list_index == 0 {
+                &machine.input
+            } else {
+                &machine.output
+            };
+            return fill(list);
+        }
+        if let Some(container) = sim.get_container(pos) {
+            if let Some(list) = container_list_at(container, list_index as i32) {
+                return fill(&list.slots);
+            }
+            return u32::MAX;
+        }
+        u32::MAX
+    }))
+    .unwrap_or(u32::MAX)
+}
+
+/// Player action against the authoritative container content (Increment
+/// 1f): ONE guarded call validates and applies — the sim method owns the
+/// rules (container.rs, the single source). Returns false on
+/// guard/handle/lock failure; true means the action EXECUTED and
+/// `out_result` carries the outcome (APPLIED with a possibly partial
+/// `moved`, REFUSED, or INVALID).
+///
+/// `player_key` (NUL-terminated canonical key) is reserved for the ownership
+/// gating the 1f routing folds in; the content authority does not consult it.
+///
+/// # Safety
+/// `handle` from `factory_init`; called inside the active
+/// `SimWriteTransaction` (the C++ caller holds the engine `EnvAutoLock`
+/// first — `persistence.h:47` lock order); `action`/`out_result` valid
+/// pointers; `player_key` null or a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_apply_container_player_action_locked(
+    handle: *mut FactoryHandle,
+    player_key: *const c_char,
+    x: i16,
+    y: i16,
+    z: i16,
+    action: *const FactoryContainerActionPod,
+    out_result: *mut FactoryContainerActionResultPod,
+) -> bool {
+    if !write_transaction_active(handle) || action.is_null() || out_result.is_null() {
+        return false;
+    }
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    // Reserved for the 1f ownership gating (see doc) — not consumed here.
+    let _ = player_key;
+    catch_unwind(AssertUnwindSafe(|| {
+        let pod = &*action;
+        let act = ContainerAction {
+            action: pod.action,
+            from_list: pod.from_list,
+            from_slot: pod.from_slot,
+            to_list: pod.to_list,
+            to_slot: pod.to_slot,
+            item_id: pod.item_id,
+            count: pod.count,
+            wear: pod.wear,
+        };
+        let result = sim.apply_container_action(BlockPos { x, y, z }, &act);
+        *out_result = FactoryContainerActionResultPod {
+            status: result.status,
+            moved: result.moved,
+            moved_item_id: result.moved_item_id,
+            moved_wear: result.moved_wear,
+            leftover: result.leftover,
+        };
+        true
+    }))
+    .unwrap_or(false)
+}
+
+// === Player inventory FFI (inventory-rust-authority Increment 2a) ==========
+//
+// The Rust store is the SOLE authority for player inventory content (roadmap
+// amendment A2): the engine's `RemotePlayer::inventory` is the transport
+// mirror. The 2b load-path hook bootstraps a store from the native lists once
+// (create + seed — never overwriting an existing store), the routed actions
+// apply against the store, and the mirror is rebuilt from it. Lifecycle/
+// bootstrap entries are non-locked (mirroring the machine and container
+// lifecycle guards); the read and the action apply follow the `_locked`
+// discipline (fail fast without an active `SimWriteTransaction`).
+
+/// Convert a NUL-terminated name buffer; `None` when the buffer is not
+/// NUL-terminated within its length or the bytes are not valid UTF-8
+/// (malformed addressing — the callers fail closed).
+fn pod_name(buf: &[u8; 16]) -> Option<String> {
+    let end = buf.iter().position(|&b| b == 0)?;
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+/// True when a player inventory store exists for `player_key` (NUL-terminated
+/// canonical key — the player name, the same scheme the guidance/ownership
+/// FFI keys on). Non-locked (lifecycle query).
+///
+/// # Safety
+/// `handle` from `factory_init` (or null → false); `player_key` null or a
+/// valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn factory_player_inventory_at(
+    handle: *mut FactoryHandle,
+    player_key: *const c_char,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let key = ffi_cstr_to_string(player_key);
+    if key.is_empty() {
+        return false;
+    }
+    let Some(sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| sim.player_inventory_at(&key))).unwrap_or(false)
+}
+
+/// Create the authoritative inventory for a player (bootstrap / 2b load
+/// hook): the lists are created with their engine shapes (`main` 32, `craft`
+/// 9, `craftpreview` 1, `craftresult` 1 + detached lists). False when a store
+/// already exists — the authority is never replaced after the first touch —
+/// or on any invalid input (empty key, zero or >64 lists, name buffer not
+/// NUL-terminated or empty, size outside 1..=65535, duplicate name).
+/// Non-locked (placement-lifecycle discipline, mirroring
+/// `factory_container_create`).
+///
+/// # Safety
+/// `handle` from `factory_init`; `player_key` null or a valid NUL-terminated
+/// string; `specs` valid for `n_lists` elements.
+#[no_mangle]
+pub unsafe extern "C" fn factory_player_inventory_create(
+    handle: *mut FactoryHandle,
+    player_key: *const c_char,
+    n_lists: u32,
+    specs: *const FactoryPlayerListSpecPod,
+) -> bool {
+    if handle.is_null() || n_lists == 0 || n_lists > 64 || specs.is_null() {
+        return false;
+    }
+    let key = ffi_cstr_to_string(player_key);
+    if key.is_empty() {
+        return false;
+    }
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let src = std::slice::from_raw_parts(specs, n_lists as usize);
+        // Canonical validation: names unique, non-empty, NUL-terminated,
+        // sizes in 1..=65535.
+        let mut names: Vec<String> = Vec::with_capacity(src.len());
+        let mut sizes: Vec<usize> = Vec::with_capacity(src.len());
+        for spec in src {
+            let Some(name) = pod_name(&spec.name) else {
+                return false;
+            };
+            if name.is_empty() || spec.size == 0 || spec.size > u16::MAX as u32 {
+                return false;
+            }
+            if names.contains(&name) {
+                return false;
+            }
+            names.push(name);
+            sizes.push(spec.size as usize);
+        }
+        let lists: Vec<(&str, usize)> = names
+            .iter()
+            .zip(sizes.iter())
+            .map(|(n, s)| (n.as_str(), *s))
+            .collect();
+        sim.create_player_inventory(&key, &lists)
+    }))
+    .unwrap_or(false)
+}
+
+/// Seed one list's slots — the bootstrap: the C++ adapter pushes the native
+/// contents ONCE (before any authority touch). Overwrites the given slots of
+/// an existing list; false when the store or list is absent or the count
+/// mismatches the list shape (fail closed, never resize). Slot POD fields
+/// outside 0..=65535 refuse the whole seed (fail closed). Non-locked
+/// (bootstrap discipline).
+///
+/// # Safety
+/// `handle` from `factory_init`; `player_key`/`list_name` null or valid
+/// NUL-terminated strings; `slots` valid for `n_slots` elements.
+#[no_mangle]
+pub unsafe extern "C" fn factory_player_inventory_seed(
+    handle: *mut FactoryHandle,
+    player_key: *const c_char,
+    list_name: *const c_char,
+    slots: *const FactoryContainerSlotPod,
+    n_slots: u32,
+) -> bool {
+    if handle.is_null() || list_name.is_null() || slots.is_null() {
+        return false;
+    }
+    let key = ffi_cstr_to_string(player_key);
+    let name = ffi_cstr_to_string(list_name);
+    if key.is_empty() || name.is_empty() {
+        return false;
+    }
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let src = std::slice::from_raw_parts(slots, n_slots as usize);
+        let mut stacks = Vec::with_capacity(src.len());
+        for slot in src {
+            if slot.item_id > u16::MAX as u32
+                || slot.count > u16::MAX as u32
+                || slot.wear > u16::MAX as u32
+            {
+                return false;
+            }
+            stacks.push(ItemStack {
+                item_id: slot.item_id as u16,
+                count: slot.count as u16,
+                wear: slot.wear as u16,
+            });
+        }
+        sim.seed_player_inventory(&key, &name, &stacks)
+    }))
+    .unwrap_or(false)
+}
+
+/// Read one list of the authoritative player inventory into `out_slots` (the
+/// mirror rebuild source). Fills `min(cap, list_len)` slots and returns the
+/// filled count — the caller reads with the NATIVE list size. `u32::MAX`:
+/// failure (null handle, no write transaction, unknown player, absent list,
+/// malformed key/name).
+///
+/// # Safety
+/// `handle` from `factory_init`; called inside the active
+/// `SimWriteTransaction`; `player_key`/`list_name` valid NUL-terminated
+/// strings; `out_slots` writable for `cap` elements.
+#[no_mangle]
+pub unsafe extern "C" fn factory_player_inventory_read_locked(
+    handle: *mut FactoryHandle,
+    player_key: *const c_char,
+    list_name: *const c_char,
+    out_slots: *mut FactoryContainerSlotPod,
+    cap: u32,
+) -> u32 {
+    if !write_transaction_active(handle) || out_slots.is_null() {
+        return u32::MAX;
+    }
+    let key = ffi_cstr_to_string(player_key);
+    let name = ffi_cstr_to_string(list_name);
+    if key.is_empty() || name.is_empty() {
+        return u32::MAX;
+    }
+    let Some(sim) = sim_lock(handle) else {
+        return u32::MAX;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(inventory) = sim.get_player_inventory(&key) else {
+            return u32::MAX;
+        };
+        let Some(list) = inventory.get_list(&name) else {
+            return u32::MAX;
+        };
+        let n = (cap as usize).min(list.len());
+        let dst = std::slice::from_raw_parts_mut(out_slots, n);
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = FactoryContainerSlotPod {
+                item_id: list.slots[i].item_id as u32,
+                count: list.slots[i].count as u32,
+                wear: list.slots[i].wear as u32,
+            };
+        }
+        n as u32
+    }))
+    .unwrap_or(u32::MAX)
+}
+
+/// Player action against the authoritative player inventory (Increment 2b):
+/// ONE guarded call validates and applies — the sim method owns the rules
+/// (the shared slot functions, single source of truth). Returns false on
+/// guard/handle/lock failure; true means the action EXECUTED and `out_result`
+/// carries the outcome (APPLIED with a possibly partial `moved`, REFUSED, or
+/// INVALID). A malformed name buffer (not NUL-terminated within 16 bytes) is
+/// INVALID addressing — executed, refused by the rules, never guessed.
+///
+/// # Safety
+/// `handle` from `factory_init`; called inside the active
+/// `SimWriteTransaction` (the caller holds the engine `EnvAutoLock` first —
+/// `persistence.h:47` lock order); `player_key`/`action`/`out_result` valid
+/// pointers.
+#[no_mangle]
+pub unsafe extern "C" fn factory_player_inventory_action_locked(
+    handle: *mut FactoryHandle,
+    player_key: *const c_char,
+    action: *const FactoryPlayerActionPod,
+    out_result: *mut FactoryPlayerActionResultPod,
+) -> bool {
+    if !write_transaction_active(handle) || action.is_null() || out_result.is_null() {
+        return false;
+    }
+    let key = ffi_cstr_to_string(player_key);
+    if key.is_empty() {
+        return false;
+    }
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let pod = &*action;
+        // Malformed name buffers map to empty names — the sim validation
+        // refuses every kind on empty addressing (TAKE/MOVE need a source,
+        // PUT needs a destination), so the outcome is INVALID, never guessed.
+        let act = PlayerInventoryAction {
+            action: pod.action,
+            from_list: pod_name(&pod.from_list).unwrap_or_default(),
+            from_slot: pod.from_slot,
+            to_list: pod_name(&pod.to_list).unwrap_or_default(),
+            to_slot: pod.to_slot,
+            item_id: pod.item_id,
+            count: pod.count,
+            wear: pod.wear,
+        };
+        let result = sim.apply_player_action(&key, &act);
+        *out_result = FactoryPlayerActionResultPod {
+            status: result.status,
+            moved: result.moved,
+            moved_item_id: result.moved_item_id,
+            moved_wear: result.moved_wear,
+            leftover: result.leftover,
+            swapped: result.swapped,
+        };
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Player craft predict (Increment 2b-iii, amendment A2): match the player's
+/// authoritative "craft" grid against the approved shapeless set. READ-ONLY —
+/// no mutation, no generation bump. Requires the active write transaction (the
+/// `_locked` discipline, mirroring `factory_player_inventory_read_locked`).
+/// The output identity (`output_item_id`/`output_count`) feeds the C++
+/// `item_CraftPredict` callback; the craftresult fit gate lives in the apply
+/// entry. `replacement_count` is always 0 (the registry defines no
+/// replacement items). Returns false on guard/handle/lock failure; true means
+/// the match ran and `out_result` carries the outcome (MATCHED with the output
+/// identity, or NO_MATCH).
+///
+/// # Safety
+/// `handle` from `factory_init`; called inside the active
+/// `SimWriteTransaction` (the caller holds the engine `EnvAutoLock` first —
+/// `persistence.h:47` lock order); `player_key`/`out_result` valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn factory_player_craft_predict_locked(
+    handle: *mut FactoryHandle,
+    player_key: *const c_char,
+    out_result: *mut FactoryPlayerCraftResultPod,
+) -> bool {
+    if !write_transaction_active(handle) || out_result.is_null() {
+        return false;
+    }
+    let key = ffi_cstr_to_string(player_key);
+    if key.is_empty() {
+        return false;
+    }
+    let Some(sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let outcome = sim.player_craft_predict(&key);
+        *out_result = FactoryPlayerCraftResultPod {
+            status: outcome.status,
+            crafted: outcome.crafted,
+            output_item_id: outcome.output_item_id,
+            output_count: outcome.output_count,
+            output_wear: outcome.output_wear,
+            replacement_count: outcome.replacement_count,
+        };
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Player craft apply (Increment 2b-iii, amendment A2): ONE craft iteration
+/// over the player's authoritative store — re-match the grid (the engine
+/// re-runs the matcher at consume time), gate on the craftresult[0] FULL fit,
+/// consume one item from each filled grid slot, add the output to
+/// craftresult[0]. Bumps the generation when a craft executed. Requires the
+/// active write transaction. `replacement_count` is always 0. Returns false on
+/// guard/handle/lock failure; true means the iteration ran and `out_result`
+/// carries the outcome (APPLIED with `crafted`=1, or REFUSED_*).
+///
+/// # Safety
+/// `handle` from `factory_init`; called inside the active
+/// `SimWriteTransaction` (the caller holds the engine `EnvAutoLock` first —
+/// `persistence.h:47` lock order); `player_key`/`out_result` valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn factory_player_craft_apply_locked(
+    handle: *mut FactoryHandle,
+    player_key: *const c_char,
+    out_result: *mut FactoryPlayerCraftResultPod,
+) -> bool {
+    if !write_transaction_active(handle) || out_result.is_null() {
+        return false;
+    }
+    let key = ffi_cstr_to_string(player_key);
+    if key.is_empty() {
+        return false;
+    }
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let outcome = sim.player_craft_apply(&key);
+        *out_result = FactoryPlayerCraftResultPod {
+            status: outcome.status,
+            crafted: outcome.crafted,
+            output_item_id: outcome.output_item_id,
+            output_count: outcome.output_count,
+            output_wear: outcome.output_wear,
+            replacement_count: outcome.replacement_count,
+        };
+        true
     }))
     .unwrap_or(false)
 }
@@ -1814,6 +2418,169 @@ pub unsafe extern "C" fn factory_command_required_priv(
         }
     }))
     .unwrap_or(0)
+}
+
+/// Callback delivering a MUTATING command response to the C++ transport
+/// (Increment 3a). Same as `CommandResponseCallback` plus the mutation report:
+/// `inventory_mutated` (1 when the handler changed the player's store) and
+/// `affected_player` (the canonical player key whose store changed, null when
+/// none). The C++ transport rebuilds that player's mirror + re-sends the
+/// inventory when `inventory_mutated` is set.
+///
+/// Increment 3b-i adds the two-phase `/give` report: `awaiting_target_bootstrap`
+/// (1 when the handler parsed a target whose store is not bootstrapped yet —
+/// the transport resolves + bootstraps that player and RE-dispatches) and
+/// `affected_player_chat` (a line to send to `affected_player`'s peer, the
+/// `/give` receiver notification; null when none).
+pub type CommandResponseMutCallback = extern "C" fn(
+    user_data: *mut c_void,
+    chat: *const c_char,
+    formspec: *const c_char,
+    formname: *const c_char,
+    inventory_mutated: u8,
+    affected_player: *const c_char,
+    awaiting_target_bootstrap: u8,
+    affected_player_chat: *const c_char,
+);
+
+/// Dispatches a MUTATING command (e.g. `/giveme`) to its registered Rust
+/// feature handler under the active SimWriteTransaction (Increment 3a). The
+/// C++ transport enforces the declared privilege + bootstraps the player's
+/// store BEFORE this call, then rebuilds the affected mirror + re-sends the
+/// inventory from the mutation report. Returns false on a null/invalid handle,
+/// a missing transaction, or bad arguments. The response is delivered through
+/// `callback` (the CStrings are owned by this scope; the callback copies them).
+///
+/// # Safety
+/// `handle` from `factory_init`; called inside the active `SimWriteTransaction`
+/// (the caller holds the engine `EnvAutoLock` first — `persistence.h:47` lock
+/// order); `command`/`player_key` valid C strings; `args` may be null;
+/// `callback` copies the strings before returning.
+#[no_mangle]
+pub unsafe extern "C" fn factory_dispatch_command_mut_locked(
+    handle: *mut FactoryHandle,
+    command: *const c_char,
+    args: *const c_char,
+    player_key: *const c_char,
+    peer_id: u32,
+    // Increment 3b-iv `/pulverize`: the requester's wielded (selected hotbar)
+    // slot index — engine-side state the store does not track, forwarded to
+    // the CommandContext for the wielded-slot handlers.
+    wield_index: u32,
+    user_data: *mut c_void,
+    callback: Option<CommandResponseMutCallback>,
+) -> bool {
+    if !write_transaction_active(handle) {
+        return false;
+    }
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    let callback = match callback {
+        Some(c) => c,
+        None => return false,
+    };
+    if command.is_null() || player_key.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(command) = std::ffi::CStr::from_ptr(command).to_str() else {
+            return false;
+        };
+        let args = if args.is_null() {
+            ""
+        } else {
+            std::ffi::CStr::from_ptr(args).to_str().unwrap_or("")
+        };
+        let Ok(player_key) = std::ffi::CStr::from_ptr(player_key).to_str() else {
+            return false;
+        };
+        let envelope = crate::command::CommandEnvelope {
+            command,
+            peer_id,
+            args,
+        };
+        let ctx = crate::command::CommandContext {
+            player_key: player_key.to_string(),
+            peer_id,
+            args: args.to_string(),
+            wield_index,
+        };
+        let response = crate::command::dispatch_command_mut(&envelope, &ctx, &mut sim);
+        let chat = response
+            .chat
+            .as_deref()
+            .and_then(|s| std::ffi::CString::new(s).ok());
+        let formspec = response
+            .formspec
+            .as_deref()
+            .and_then(|s| std::ffi::CString::new(s).ok());
+        let formname = std::ffi::CString::new(response.formname.as_str()).ok();
+        let affected = response
+            .affected_player
+            .as_deref()
+            .and_then(|s| std::ffi::CString::new(s).ok());
+        let affected_chat = response
+            .affected_player_chat
+            .as_deref()
+            .and_then(|s| std::ffi::CString::new(s).ok());
+        callback(
+            user_data,
+            chat.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            formspec.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            formname.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            response.inventory_mutated as u8,
+            affected.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            response.awaiting_target_bootstrap as u8,
+            affected_chat
+                .as_ref()
+                .map_or(std::ptr::null(), |c| c.as_ptr()),
+        );
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// True when `command` is a registered command (the C++ dispatcher matches a
+/// parsed chat command against the registry; unregistered commands fall through
+/// to the builtin Lua chat hook).
+///
+/// # Safety
+/// `command` is a valid C string (or null).
+#[no_mangle]
+pub unsafe extern "C" fn factory_command_is_registered(command: *const c_char) -> bool {
+    if command.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(s) = std::ffi::CStr::from_ptr(command).to_str() {
+            crate::command::command_is_registered(s)
+        } else {
+            false
+        }
+    }))
+    .unwrap_or(false)
+}
+
+/// True when `command`'s handler mutates the sim (the C++ transport dispatches
+/// a mutating command under a SimWriteTransaction + rebuilds the affected
+/// mirror afterwards; a read-only command uses the plain dispatch path).
+///
+/// # Safety
+/// `command` is a valid C string (or null).
+#[no_mangle]
+pub unsafe extern "C" fn factory_command_mutates(command: *const c_char) -> bool {
+    if command.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(s) = std::ffi::CStr::from_ptr(command).to_str() {
+            crate::command::command_mutates(s)
+        } else {
+            false
+        }
+    }))
+    .unwrap_or(false)
 }
 
 // Phase 5b — Logistics nodes (sorters, mergers, splitters)
@@ -2463,19 +3230,29 @@ use crate::sim::persistence::operation_results::{
 use crate::sim::persistence::recovery::{poststate_manifest, PreparedResolution, WorldOrigin};
 use crate::sim::persistence::rust_delta::{DeltaSection, RustDelta};
 use crate::sim::persistence::sections::{
-    BeltItemRecord, BeltRecord, BeltsLogisticsSection, LogisticsRecord, MachineRecord,
-    MachinesSection, BELTS_LOGISTICS_SECTION_VERSION, MACHINES_SECTION_VERSION,
+    BeltItemRecord, BeltRecord, BeltsLogisticsSection, ContainerListRecord, ContainerRecord,
+    ContainersSection, LogisticsRecord, MachineRecord, MachinesSection, SlotRecord,
+    BELTS_LOGISTICS_SECTION_VERSION, CONTAINERS_SECTION_VERSION, MACHINES_SECTION_VERSION,
 };
 use crate::sim::persistence::snapshot_payload::{
-    SectionData, SECTION_BELTS_LOGISTICS, SECTION_MACHINE_PROGRESS,
+    SectionData, SECTION_BELTS_LOGISTICS, SECTION_CONTAINERS, SECTION_MACHINE_PROGRESS,
 };
 use crate::sim::persistence::PersistenceError;
 use crate::types::{
-    FactoryBatchOpPod, FactoryBatchPrepareOutPod, FactoryInvWritePod, FactoryInventoryVetoPod,
-    FactoryMetaWritePod, FactoryPersistenceStatusPod, FactoryPlayerWritePod, FactoryRawListPod,
-    FactoryRawMapBlockPod, FactoryRawMetaPod, FactoryRawNodePod, FactoryRawPlayerPod,
-    FactoryRawSlotPod, FactoryRecoverOutPod, FactoryStoreApplierFn, FactoryStoreProviderFn,
-    FactoryStoreRefPod, FactoryTransferResultPod,
+    FactoryBatchOpPod, FactoryBatchPrepareOutPod, FactoryContainerActionPod,
+    FactoryContainerActionResultPod, FactoryContainerInfoPod, FactoryContainerListSpecPod,
+    FactoryContainerSlotPod, FactoryInvWritePod, FactoryInventoryVetoPod, FactoryMetaWritePod,
+    FactoryPersistenceStatusPod, FactoryPlayerActionPod, FactoryPlayerActionResultPod,
+    FactoryPlayerCraftResultPod, FactoryPlayerListSpecPod, FactoryPlayerWritePod,
+    FactoryRawListPod, FactoryRawMapBlockPod, FactoryRawMetaPod, FactoryRawNodePod,
+    FactoryRawPlayerPod, FactoryRawSlotPod, FactoryRecoverOutPod, FactoryStoreApplierFn,
+    FactoryStoreProviderFn, FactoryStoreRefPod, FactoryTransferResultPod,
+};
+#[cfg(test)]
+use crate::types::{
+    FACTUANTI_CONTAINER_ACTION_PUT, FACTUANTI_CONTAINER_ACTION_TAKE,
+    FACTUANTI_CONTAINER_STATUS_APPLIED, FACTUANTI_CONTAINER_STATUS_INVALID,
+    FACTUANTI_CONTAINER_STATUS_REFUSED,
 };
 
 /// Prepare-result statuses (FactoryBatchPrepareOutPod.status).
@@ -3570,37 +4347,53 @@ impl<'a> MemoProbe<'a> {
 /// The full slot state of one native list inside the batch overlay:
 /// `(slot_index, item_id, count)` in slot order (empty slots carry
 /// `(i, 0, 0)`).
-type OverlaySlots = Vec<(u32, u32, u32)>;
+/// One overlay list's slot state: `(slot_index, item_id, count, wear)`.
+/// Seeded from the SIM authoritative store (roadmap amendment A1: the Rust
+/// store is the sole authority for container content; the overlay is the
+/// batch-local poststate view of it — every approved move updates it so
+/// later intents in the same batch see the actual poststate).
+type OverlaySlots = Vec<(u32, u32, u32, u32)>;
 
-/// Read one native node list's full slot state through the (memoized) probe:
-/// `None` when the store is unreadable or the list is absent — the explicit
-/// metadata-skip outcome, never a fabricated empty list.
-fn read_native_list_slots(probe: &MemoProbe, pos: BlockPos, list: &str) -> Option<OverlaySlots> {
-    let key = block_store_key(pos);
-    let preimage = probe.read(0, &key)?;
-    let store =
-        crate::sim::persistence::native_store::MapBlockStore::from_canonical_bytes(&preimage)
-            .ok()?;
-    let want = block_store_list_name(pos, list);
-    let entry = store.inventory_lists.iter().find(|l| l.name == want)?;
-    let mut slots: OverlaySlots = entry
-        .slots
-        .iter()
-        .map(|s| (s.slot_index, s.item_id, s.count))
-        .collect();
-    slots.sort_by_key(|(idx, _, _)| *idx);
-    Some(slots)
+/// Seed one authoritative container list's full slot state from the sim
+/// store: machines carry the fixed `[ItemStack; 4]` arrays; chest-like
+/// nodes carry their registry-sized lists. `None` when no store owns the
+/// position or the list is absent — the explicit metadata-skip outcome,
+/// never a fabricated empty list.
+fn authoritative_slots(sim: &FactorySim, pos: BlockPos, list: &str) -> Option<OverlaySlots> {
+    fn to_slots(stacks: &[ItemStack]) -> OverlaySlots {
+        let mut slots: OverlaySlots = stacks
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i as u32, s.item_id as u32, s.count as u32, s.wear as u32))
+            .collect();
+        slots.sort_by_key(|(idx, _, _, _)| *idx);
+        slots
+    }
+    if let Some(machine) = sim.machines.get(&pos) {
+        return match list {
+            "input" => Some(to_slots(&machine.input)),
+            "output" => Some(to_slots(&machine.output)),
+            _ => None,
+        };
+    }
+    if let Some(container) = sim.containers.get(&pos) {
+        return container.get_list(list).map(|l| to_slots(&l.slots));
+    }
+    None
 }
 
 /// The evolving batch poststate the transfer dry-runs validate against
 /// (guide 11a F04 §4: "the same locked snapshot and the evolving batch
-/// poststate"). Native lists start from their canonical preimages; Rust-only
-/// endpoints start from the live belt/logistics state. Every approved write
-/// updates the overlay so later intents in the same batch see the actual
-/// poststate, never the pre-batch snapshot.
+/// poststate"). Container lists start from the SIM authoritative store
+/// (roadmap amendment A1 — the native lists are transport mirrors, not a
+/// validation source); Rust-only endpoints start from the live belt/
+/// logistics state. Every approved move updates the overlay so later
+/// intents in the same batch see the actual poststate, never the pre-batch
+/// snapshot.
 struct TransferOverlay {
-    /// (pos, "input"/"output") -> full slot state.
-    native_lists: HashMap<(BlockPos, &'static str), OverlaySlots>,
+    /// (pos, "input"/"output") -> full slot state, seeded from the sim
+    /// authoritative store (machines and chest-like containers).
+    container_lists: HashMap<(BlockPos, &'static str), OverlaySlots>,
     /// Belt item poststates (Rust-only endpoints).
     belts: HashMap<BlockPos, Vec<BeltItem>>,
     /// Logistics buffer poststates (Rust-only endpoints).
@@ -3610,31 +4403,30 @@ struct TransferOverlay {
 impl TransferOverlay {
     fn new() -> Self {
         Self {
-            native_lists: HashMap::new(),
+            container_lists: HashMap::new(),
             belts: HashMap::new(),
             logistics: HashMap::new(),
         }
     }
 
-    /// The current full slot state of a native node list (overlay first,
-    /// canonical preimage second). `None` when the store is unreadable or the
-    /// list is absent — the explicit metadata-skip outcome.
-    fn native_list(
+    /// The current full slot state of an authoritative container list
+    /// (overlay first, sim store second). `None` when no store owns the
+    /// position or the list is absent — the explicit metadata-skip outcome.
+    fn authoritative_list(
         &mut self,
-        probe: &MemoProbe,
+        sim: &FactorySim,
         pos: BlockPos,
         list: &'static str,
     ) -> Option<&OverlaySlots> {
-        // First touch: initialize the overlay from the canonical preimage
-        // (the fallible read happens in the helper so the entry borrow stays
-        // clean). An unreadable store or an absent list yields no entry —
-        // the explicit metadata-skip outcome.
-        if self.native_lists.contains_key(&(pos, list)) {
-            return self.native_lists.get(&(pos, list));
+        // First touch: seed the overlay from the sim authoritative store
+        // (amendment A1). An absent store or list yields no entry — the
+        // explicit metadata-skip outcome, never a fabricated empty list.
+        if self.container_lists.contains_key(&(pos, list)) {
+            return self.container_lists.get(&(pos, list));
         }
-        let slots = read_native_list_slots(probe, pos, list)?;
-        self.native_lists.insert((pos, list), slots);
-        self.native_lists.get(&(pos, list))
+        let slots = authoritative_slots(sim, pos, list)?;
+        self.container_lists.insert((pos, list), slots);
+        self.container_lists.get(&(pos, list))
     }
 
     /// The current belt item poststate (overlay first, live sim second).
@@ -3676,16 +4468,11 @@ struct TransferOutcome {
     status: u32,
     /// The ACTUAL absorbed count — the remainder stays at the source.
     moved: u16,
-    /// Native field-scoped writes of the approved move (full slot values).
-    writes: Vec<FactoryInvWritePod>,
-    /// Block positions whose native store received a write (touched stores /
-    /// CAS).
-    touched_positions: Vec<BlockPos>,
     /// Rust delta endpoint poststates (Rust-only endpoints).
     belt_post: Option<(BlockPos, Vec<BeltItem>)>,
     logistics_post: Option<(BlockPos, Vec<BeltItem>)>,
-    /// Machines whose native lists moved — their mirror records are
-    /// reconciled from the overlay (the actual native poststate).
+    /// Machines whose authoritative lists moved — their delta records are
+    /// built from the overlay's final (sim-seeded) state (amendment A1).
     machines_touched: Vec<BlockPos>,
 }
 
@@ -3699,39 +4486,43 @@ fn transfer_list_name(sel: u8) -> Option<&'static str> {
     }
 }
 
-/// First-fit placement of `count` items of `item_id` into the overlay slot
-/// state (merge into same-item stacks within the registry stack limit, then
-/// empty slots — the engine's whole-list `addItem` semantics). Returns the
-/// touched slots with their post-addition counts and the ACTUAL absorbed
-/// total (the remainder stays at the source).
+/// First-fit placement of `count` items of `item_id` (carrying the moved
+/// stack's `wear`) into the overlay slot state: merge into existing stacks
+/// of the SAME item AND wear within the registry stack limit, then fill
+/// empty slots — the engine's whole-list `addItem` semantics extended with
+/// the wear rule of the container apply rules (a worn stack never merges
+/// into a pristine one). Returns the touched slots
+/// `(slot_index, item_id, post-addition count, wear)` and the ACTUAL
+/// absorbed total (the remainder stays at the source).
 fn first_fit_placement(
     slots: &OverlaySlots,
     item_id: u16,
+    wear: u32,
     count: u16,
-) -> (Vec<(usize, u32, u32)>, u16) {
+) -> (Vec<(usize, u32, u32, u32)>, u16) {
     let limit = stack_limit(item_id);
     let mut remaining = count;
-    let mut touched: Vec<(usize, u32, u32)> = Vec::new();
-    // Pass 1: merge into existing same-item stacks (slot order).
-    for (i, &(_, item, cnt)) in slots.iter().enumerate() {
+    let mut touched: Vec<(usize, u32, u32, u32)> = Vec::new();
+    // Pass 1: merge into existing same-item same-wear stacks (slot order).
+    for (i, &(_, item, cnt, slot_wear)) in slots.iter().enumerate() {
         if remaining == 0 {
             break;
         }
-        if item == u32::from(item_id) && cnt > 0 && cnt < limit {
+        if item == u32::from(item_id) && slot_wear == wear && cnt > 0 && cnt < limit {
             let room = limit - cnt;
             let take = room.min(u32::from(remaining));
-            touched.push((i, item, cnt + take));
+            touched.push((i, item, cnt + take, wear));
             remaining = remaining.saturating_sub(take as u16);
         }
     }
-    // Pass 2: empty slots (slot order).
-    for (i, &(_, item, cnt)) in slots.iter().enumerate() {
+    // Pass 2: empty slots (slot order) — the placed stack carries the wear.
+    for (i, &(_, item, cnt, _)) in slots.iter().enumerate() {
         if remaining == 0 {
             break;
         }
         if cnt == 0 && item == 0 && limit > 0 {
             let take = limit.min(u32::from(remaining));
-            touched.push((i, u32::from(item_id), take));
+            touched.push((i, u32::from(item_id), take, wear));
             remaining = remaining.saturating_sub(take as u16);
         }
     }
@@ -3750,7 +4541,6 @@ fn first_fit_placement(
 fn dry_run_transfer(
     sim: &FactorySim,
     overlay: &mut TransferOverlay,
-    probe: &MemoProbe,
     op: &FactoryBatchOpPod,
     intent_id: u64,
     issued: bool,
@@ -3761,8 +4551,6 @@ fn dry_run_transfer(
         issued,
         status,
         moved,
-        writes: Vec::new(),
-        touched_positions: Vec::new(),
         belt_post: None,
         logistics_post: None,
         machines_touched: Vec::new(),
@@ -3807,20 +4595,24 @@ fn dry_run_transfer(
         return outcome(TRANSFER_STATUS_INVALID, 0);
     }
 
-    // 2. Source endpoint classification + validation.
-    //    A machine source is native (its list must still hold the hinted
-    //    stack — native wins); a belt/logistics source is Rust-only (the
+    // 2. Source endpoint classification + validation. A machine/chest
+    //    source is authoritative (the sim store must still hold the hinted
+    //    stack — amendment A1); a belt/logistics source is Rust-only (the
     //    item must still be in the overlay state).
     enum Source {
-        /// Native machine list at the validated slot.
-        Native { slot: usize },
+        /// Authoritative container list at the validated slot (with the
+        /// slot's wear — the moved stack carries it to the destination).
+        Native { slot: usize, wear: u32 },
         /// Rust-only belt state (removal on approval).
         Belt,
         /// Rust-only logistics buffer (removal on approval).
         Logistics,
     }
     let source = if sim.machines.contains_key(&from_pos) {
-        let Some(slots) = overlay.native_list(probe, from_pos, from_list).cloned() else {
+        let Some(slots) = overlay
+            .authoritative_list(sim, from_pos, from_list)
+            .cloned()
+        else {
             return outcome(TRANSFER_STATUS_METADATA_SKIP, 0);
         };
         let src_slot = if op.from_slot >= 0 {
@@ -3832,20 +4624,23 @@ fn dry_run_transfer(
         } else {
             // First fitting slot: the first stack of the item with enough
             // count.
-            match slots.iter().position(|&(_, item, cnt)| {
+            match slots.iter().position(|&(_, item, cnt, _)| {
                 item == u32::from(op.item_id) && cnt >= u32::from(op.count)
             }) {
                 Some(idx) => idx,
                 None => return outcome(TRANSFER_STATUS_SOURCE_CHANGED, 0),
             }
         };
-        let (_, item, cnt) = slots[src_slot];
+        let (_, item, cnt, slot_wear) = slots[src_slot];
         if item != u32::from(op.item_id) || cnt < u32::from(op.count) {
-            // Native wins: the source no longer holds the hinted stack —
+            // The authoritative store no longer holds the hinted stack —
             // the ENTIRE remainder stays at source, nothing moves.
             return outcome(TRANSFER_STATUS_SOURCE_CHANGED, 0);
         }
-        Source::Native { slot: src_slot }
+        Source::Native {
+            slot: src_slot,
+            wear: slot_wear,
+        }
     } else if sim.belts.contains_key(&from_pos) {
         let Some(items) = overlay.belt_items(sim, from_pos).cloned() else {
             return outcome(TRANSFER_STATUS_INVALID, 0);
@@ -3872,15 +4667,23 @@ fn dry_run_transfer(
         return outcome(TRANSFER_STATUS_INVALID, 0);
     };
 
+    // The wear carried by the moved stack: the authoritative source slot's
+    // wear, or 0 for Rust-only (belt/logistics) sources that carry no wear.
+    let src_wear = match &source {
+        Source::Native { wear, .. } => *wear,
+        Source::Belt | Source::Logistics => 0,
+    };
+
     // 3. Destination endpoint classification + capacity. A belt/logistics
-    //    endpoint is Rust-only; a machine OR a chest/other node outside the
-    //    simulation is native (the list must exist — missing metadata is the
-    //    explicit skip outcome, never a silent drop).
+    //    endpoint is Rust-only; a machine/chest destination is
+    //    authoritative (the sim store — amendment A1; the list must exist —
+    //    missing is the explicit skip outcome, never a silent drop).
     enum Dest {
-        /// Native list (machine input/output or chest): the touched slots
-        /// with their post-addition counts and the ACTUAL absorbed total.
+        /// Authoritative container list (machine input/output or chest): the
+        /// touched slots with their post-addition counts AND wear, and the
+        /// ACTUAL absorbed total.
         Native {
-            touched: Vec<(usize, u32, u32)>,
+            touched: Vec<(usize, u32, u32, u32)>,
             absorbed: u16,
         },
         /// Rust-only belt: capacity approved (insertion on approval).
@@ -3913,20 +4716,24 @@ fn dry_run_transfer(
         }
         Dest::Logistics
     } else {
-        // Native destination: a machine (mirror reconciled at commit) or a
-        // chest/other node with native lists.
-        let Some(slots) = overlay.native_list(probe, to_pos, to_list).cloned() else {
+        // Authoritative destination: a machine list or a chest list (the sim
+        // store — amendment A1).
+        let Some(slots) = overlay.authoritative_list(sim, to_pos, to_list).cloned() else {
             return outcome(TRANSFER_STATUS_METADATA_SKIP, 0);
         };
         if op.to_slot >= 0 {
-            // Exact slot: all-or-nothing.
+            // Exact slot: all-or-nothing. A merge requires the SAME item AND
+            // wear (the container rule); an empty slot accepts the stack.
             let idx = op.to_slot as usize;
             if idx >= slots.len() {
                 return outcome(TRANSFER_STATUS_INVALID, 0);
             }
-            let (_, item, cnt) = slots[idx];
+            let (_, item, cnt, slot_wear) = slots[idx];
             let ok = (item == 0 && cnt == 0 && u32::from(op.count) <= limit)
-                || (item == u32::from(op.item_id) && cnt > 0 && cnt + u32::from(op.count) <= limit);
+                || (item == u32::from(op.item_id)
+                    && slot_wear == src_wear
+                    && cnt > 0
+                    && cnt + u32::from(op.count) <= limit);
             if !ok {
                 // The exact slot cannot absorb the stack: full backpressure,
                 // the ENTIRE leftover stays at source.
@@ -3938,15 +4745,16 @@ fn dry_run_transfer(
                 cnt + u32::from(op.count)
             };
             Dest::Native {
-                touched: vec![(idx, u32::from(op.item_id), new_cnt)],
+                touched: vec![(idx, u32::from(op.item_id), new_cnt, src_wear)],
                 absorbed: op.count,
             }
         } else {
-            // First fitting slot: merge into same-item stacks, then empty
-            // slots (the engine's whole-list addItem semantics). A full
-            // destination absorbs nothing; a partial capacity reports the
-            // ACTUAL moved and leaves the remainder at source.
-            let (touched, absorbed) = first_fit_placement(&slots, op.item_id, op.count);
+            // First fitting slot: merge into same-item same-wear stacks,
+            // then empty slots (the engine's whole-list addItem semantics +
+            // the container wear rule). A full destination absorbs nothing;
+            // a partial capacity reports the ACTUAL moved and leaves the
+            // remainder at source.
+            let (touched, absorbed) = first_fit_placement(&slots, op.item_id, src_wear, op.count);
             if absorbed == 0 {
                 return outcome(TRANSFER_STATUS_DEST_LIMITED, 0);
             }
@@ -3976,33 +4784,19 @@ fn dry_run_transfer(
         return outcome(status, 0);
     }
 
-    // 5. Approved move: native writes + overlay updates + Rust endpoint
-    //    poststates. The overlay only changes here — a rejection above never
-    //    touched it.
-    let mut writes: Vec<FactoryInvWritePod> = Vec::new();
-    let mut touched_positions: Vec<BlockPos> = Vec::new();
+    // 5. Approved move: overlay updates + Rust endpoint poststates (the
+    //    native lists are rebuilt mirrors — amendment A1: the batch plans no
+    //    native container writes; the post-commit mirror rebuild and the
+    //    CONTAINERS/MACHINES delta carry the poststate). The overlay only
+    //    changes here — a rejection above never touched it.
     let mut machines_touched: Vec<BlockPos> = Vec::new();
     let mut belt_post: Option<(BlockPos, Vec<BeltItem>)> = None;
     let mut logistics_post: Option<(BlockPos, Vec<BeltItem>)> = None;
 
-    // 5a. Native source decrement (machine output/input list slot).
-    if let Source::Native { slot } = source {
+    // 5a. Source decrement (the authoritative list slot — amendment A1).
+    if let Source::Native { slot, .. } = source {
         let remaining = u32::from(op.count) - u32::from(moved);
-        writes.push(FactoryInvWritePod {
-            x: from_pos.x,
-            y: from_pos.y,
-            z: from_pos.z,
-            _pad: 0,
-            list_name: list_name_pod(from_list),
-            slot_index: slot as u32,
-            item_id: if remaining == 0 {
-                0
-            } else {
-                u32::from(op.item_id)
-            },
-            count: remaining,
-        });
-        if let Some(slots) = overlay.native_lists.get_mut(&(from_pos, from_list)) {
+        if let Some(slots) = overlay.container_lists.get_mut(&(from_pos, from_list)) {
             if let Some(entry) = slots.get_mut(slot) {
                 entry.1 = if remaining == 0 {
                     0
@@ -4010,9 +4804,11 @@ fn dry_run_transfer(
                     u32::from(op.item_id)
                 };
                 entry.2 = remaining;
+                if remaining == 0 {
+                    entry.3 = 0; // emptied slot: the wear clears with it
+                }
             }
         }
-        touched_positions.push(from_pos);
         if sim.machines.contains_key(&from_pos) {
             machines_touched.push(from_pos);
         }
@@ -4050,27 +4846,20 @@ fn dry_run_transfer(
         }
     }
 
-    // 5b. Native destination increments (first-fit / exact slot).
+    // 5b. Destination increments (first-fit / exact slot) — the overlay
+    //    update only (amendment A1: no native container writes; the
+    //    post-commit mirror rebuild carries the poststate to the native
+    //    lists).
     if let Dest::Native { touched, .. } = &dest {
-        for &(idx, item, new_cnt) in touched {
-            writes.push(FactoryInvWritePod {
-                x: to_pos.x,
-                y: to_pos.y,
-                z: to_pos.z,
-                _pad: 0,
-                list_name: list_name_pod(to_list),
-                slot_index: idx as u32,
-                item_id: item,
-                count: new_cnt,
-            });
-            if let Some(slots) = overlay.native_lists.get_mut(&(to_pos, to_list)) {
+        for &(idx, item, new_cnt, wear) in touched {
+            if let Some(slots) = overlay.container_lists.get_mut(&(to_pos, to_list)) {
                 if let Some(entry) = slots.get_mut(idx) {
                     entry.1 = item;
                     entry.2 = new_cnt;
+                    entry.3 = wear;
                 }
             }
         }
-        touched_positions.push(to_pos);
         if sim.machines.contains_key(&to_pos) {
             machines_touched.push(to_pos);
         }
@@ -4099,8 +4888,6 @@ fn dry_run_transfer(
         issued: true,
         status,
         moved,
-        writes,
-        touched_positions,
         belt_post,
         logistics_post,
         machines_touched,
@@ -4113,21 +4900,18 @@ struct EnergyBurnOutcome {
     status: u32,
     /// The ACTUAL burned count (0 on any refusal).
     burned: u16,
-    /// The native field-scoped write of the approved decrement (full slot
-    /// value); empty on refusal.
-    writes: Vec<FactoryInvWritePod>,
-    /// The generator position whose native store was touched (CAS + mirror
-    /// reconciliation); `None` on refusal.
+    /// The generator position whose authoritative store moved (delta record +
+    /// post-commit mirror rebuild); `None` on refusal.
     touched: Option<BlockPos>,
 }
 
 /// F05/B1: dry-run ONE coal-generator energy burn against the live simulation
-/// and the evolving batch overlay. Pure rule: the native source slot is
-/// validated against its preimage (native-wins — the slot must still hold
-/// the hinted stack with enough count); the overlay changes only for an
-/// approved burn. A refusal leaves the source untouched and produces no
-/// native write, no overlay change and no journal success claim — the
-/// generator re-projects next tick against the synced native count.
+/// and the evolving batch overlay. Pure rule: the authoritative source slot
+/// is validated against the sim-seeded overlay (amendment A1 — the slot must
+/// still hold the hinted stack with enough count); the overlay changes only
+/// for an approved burn. A refusal leaves the source untouched and produces
+/// no overlay change and no journal success claim — the generator
+/// re-projects next tick against the authoritative count.
 ///
 /// All-or-nothing per stack: the burn either takes the FULL requested count
 /// or nothing (a partial burn is never ambiguous — the generator re-hints
@@ -4135,13 +4919,11 @@ struct EnergyBurnOutcome {
 fn dry_run_energy_burn(
     sim: &FactorySim,
     overlay: &mut TransferOverlay,
-    probe: &MemoProbe,
     op: &FactoryBatchOpPod,
 ) -> EnergyBurnOutcome {
     let outcome = |status: u32, burned: u16| EnergyBurnOutcome {
         status,
         burned,
-        writes: Vec::new(),
         touched: None,
     };
 
@@ -4168,40 +4950,28 @@ fn dry_run_energy_burn(
     }
     let slot = op.from_slot as usize;
 
-    // 2. The native input list (overlay-first, canonical preimage). An
-    //    unreadable store / absent list is the explicit metadata-skip.
-    let Some(slots) = overlay.native_list(probe, pos, "input").cloned() else {
+    // 2. The authoritative input list (overlay-first, sim store second —
+    //    amendment A1). An absent store / list is the explicit
+    //    metadata-skip.
+    let Some(slots) = overlay.authoritative_list(sim, pos, "input").cloned() else {
         return outcome(ENERGY_BURN_STATUS_METADATA_SKIP, 0);
     };
     if slot >= slots.len() {
         return outcome(ENERGY_BURN_STATUS_INVALID, 0);
     }
-    let (slot_index, item, cnt) = slots[slot];
-    // Native wins: the slot must still hold the hinted stack with enough
-    // count. A player edit (or a prior burn) since the projection means the
-    // hint is stale — refuse, burn nothing.
+    let (_slot_index, item, cnt, _wear) = slots[slot];
+    // The authoritative store must still hold the hinted stack with enough
+    // count. A prior burn (or a rerouted player action) since the projection
+    // means the hint is stale — refuse, burn nothing.
     if item != u32::from(op.item_id) || cnt < u32::from(op.count) {
         return outcome(ENERGY_BURN_STATUS_SOURCE_CHANGED, 0);
     }
 
-    // 3. Approved burn: field-scoped native decrement + overlay update.
+    // 3. Approved burn: the overlay decrement only (amendment A1: no native
+    // container writes — the post-commit mirror rebuild carries the
+    // poststate to the native fuel list).
     let remaining = cnt - u32::from(op.count);
-    let mut writes = Vec::new();
-    writes.push(FactoryInvWritePod {
-        x: pos.x,
-        y: pos.y,
-        z: pos.z,
-        _pad: 0,
-        list_name: list_name_pod("input"),
-        slot_index,
-        item_id: if remaining == 0 {
-            0
-        } else {
-            u32::from(op.item_id)
-        },
-        count: remaining,
-    });
-    if let Some(ov_slots) = overlay.native_lists.get_mut(&(pos, "input")) {
+    if let Some(ov_slots) = overlay.container_lists.get_mut(&(pos, "input")) {
         if let Some(entry) = ov_slots.get_mut(slot) {
             entry.1 = if remaining == 0 {
                 0
@@ -4209,53 +4979,44 @@ fn dry_run_energy_burn(
                 u32::from(op.item_id)
             };
             entry.2 = remaining;
+            if remaining == 0 {
+                entry.3 = 0; // emptied slot: the wear clears with it
+            }
         }
     }
     EnergyBurnOutcome {
         status: ENERGY_BURN_STATUS_APPLIED,
         burned: op.count,
-        writes,
         touched: Some(pos),
     }
 }
 
-/// The NUL-terminated list-name POD buffer for a native write.
-fn list_name_pod(name: &str) -> [u8; 16] {
-    let mut buf = [0u8; 16];
-    let b = name.as_bytes();
-    let n = b.len().min(15);
-    buf[..n].copy_from_slice(&b[..n]);
-    buf
-}
-
-/// F04 step 11: the machine mirror reconciled from the overlay's FINAL native
-/// list state — the actual native poststate the batch applies (guide 11a F04
-/// §4: "reconcile derived mirrors from the full actual native readback").
-/// `None` per list when the overlay has no entry for it OR the entry is not a
-/// complete machine list (fewer than 4 slots — an anomalous/synthetic store):
-/// the mirror poststate then stands, never a silently dropped slot.
-///
-/// NOTE (F05/B1): the coal generator owns a single fuel slot
-/// (`inventory_input_size: 1`), so its overlay input entry is below this 4-slot
-/// floor and returns `None` here — the generator's reconciliation does NOT go
-/// through this helper; it maps its own 1-slot input entry directly (see the
-/// energy-burn record block). Keeping the 4-slot floor here preserves the
-/// miner/recipe fallback to the dry-run poststate when a native list is
-/// empty/short (an unreliable overlay entry).
-type MachineMirrorList = [(u16, u16); 4];
+/// F04 step 11 / amendment A1: the machine record from the overlay's FINAL
+/// authoritative list state — the sim-seeded poststate the batch evolves
+/// (guide 11a F04 §4: "reconcile derived mirrors from the full actual
+/// poststate"). Slots carry the tool wear (the overlay is seeded from the
+/// sim slots, which carry it — the retired `wear: 0` bridge died with the
+/// native→sim overlay seeding). `None` per list when the overlay has no
+/// entry for it OR the entry is not a complete 4-slot machine list: the
+/// dry-run poststate fallback then stands, never a silently dropped slot.
+type MachineMirrorList = [SlotRecord; 4];
 
 fn overlay_machine_lists(
     overlay: &TransferOverlay,
     pos: BlockPos,
 ) -> (Option<MachineMirrorList>, Option<MachineMirrorList>) {
     let to_mirror = |list: &'static str| -> Option<MachineMirrorList> {
-        overlay.native_lists.get(&(pos, list)).and_then(|slots| {
+        overlay.container_lists.get(&(pos, list)).and_then(|slots| {
             if slots.len() < 4 {
                 return None;
             }
-            let mut mirror = [(0u16, 0u16); 4];
-            for &(slot_index, item, count) in slots.iter().take(4) {
-                mirror[slot_index as usize] = (item as u16, count as u16);
+            let mut mirror = [SlotRecord::default(); 4];
+            for &(slot_index, item, count, wear) in slots.iter().take(4) {
+                mirror[slot_index as usize] = SlotRecord {
+                    item_id: item as u16,
+                    count: count as u16,
+                    wear: wear as u16,
+                };
             }
             Some(mirror)
         })
@@ -4263,21 +5024,25 @@ fn overlay_machine_lists(
     (to_mirror("input"), to_mirror("output"))
 }
 
-/// F05/B1: map an overlay native list of ANY size into the fixed 4-slot
-/// machine mirror record (the coal generator's 1-slot fuel list). Slots map
-/// by index; mirror slots the native list does not cover stay empty (the
-/// machine only uses the slots its native list has). `None` when the overlay
-/// has no entry for the list.
+/// F05/B1 / amendment A1: map an overlay authoritative list into the fixed
+/// 4-slot machine mirror record. Under sim seeding the machine entries ARE
+/// the fixed `[ItemStack; 4]` arrays; the by-index mapping stays for the
+/// generator's reconciliation path. Slots carry the tool wear. `None` when
+/// the overlay has no entry for the list.
 fn overlay_list_to_mirror(
     overlay: &TransferOverlay,
     pos: BlockPos,
     list: &'static str,
 ) -> Option<MachineMirrorList> {
-    overlay.native_lists.get(&(pos, list)).map(|slots| {
-        let mut mirror = [(0u16, 0u16); 4];
-        for &(slot_index, item, count) in slots.iter() {
+    overlay.container_lists.get(&(pos, list)).map(|slots| {
+        let mut mirror = [SlotRecord::default(); 4];
+        for &(slot_index, item, count, wear) in slots.iter() {
             if (slot_index as usize) < 4 {
-                mirror[slot_index as usize] = (item as u16, count as u16);
+                mirror[slot_index as usize] = SlotRecord {
+                    item_id: item as u16,
+                    count: count as u16,
+                    wear: wear as u16,
+                };
             }
         }
         mirror
@@ -4600,35 +5365,53 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         //     validates explicit ids against the completed/allocation
         //     high-waters, sorts ascending and dry-runs each intent against
         //     the live simulation plus the EVOLVING batch poststate. The
-        //     cycle/miner native writes are seeded into the overlay first, so
-        //     a transfer of a machine the same batch just produced for sees
+        //     cycle/miner poststates are layered on first (the overlay is
+        //     seeded from the SIM authoritative store — amendment A1), so a
+        //     transfer of a machine the same batch just produced for sees
         //     the batch poststate — the same locked snapshot and the evolving
-        //     batch poststate (guide 11a F04 §4).
+        //     batch poststate (guide 11a F04 §4). Wear rides the poststate's
+        //     ItemStack arrays.
         let mut overlay = TransferOverlay::new();
         for (pos, post) in &recipe_applied {
-            for (list, slots) in [("input", &post.input_slots), ("output", &post.output_slots)] {
-                if let Some(ov) = overlay.native_list(&memo, *pos, list).cloned() {
+            for (list, slots, stacks) in [
+                ("input", &post.input_slots, &post.input),
+                ("output", &post.output_slots, &post.output),
+            ] {
+                if let Some(ov) = overlay.authoritative_list(&sim, *pos, list).cloned() {
                     let mut ov = ov;
                     for &(slot_index, item_id, count) in slots {
                         let idx = slot_index as usize;
-                        if idx < ov.len() {
-                            ov[idx] = (slot_index, item_id as u32, count as u32);
+                        if idx < ov.len() && idx < stacks.len() {
+                            ov[idx] = (
+                                slot_index,
+                                item_id as u32,
+                                count as u32,
+                                stacks[idx].wear as u32,
+                            );
                         }
                     }
-                    overlay.native_lists.insert((*pos, list), ov);
+                    overlay.container_lists.insert((*pos, list), ov);
                 }
             }
         }
         for (miner_pos, _deposit_pos, post) in &miner_applied {
-            if let Some(ov) = overlay.native_list(&memo, *miner_pos, "output").cloned() {
+            if let Some(ov) = overlay
+                .authoritative_list(&sim, *miner_pos, "output")
+                .cloned()
+            {
                 let mut ov = ov;
                 for &(slot_index, item_id, count) in &post.output_slots {
                     let idx = slot_index as usize;
-                    if idx < ov.len() {
-                        ov[idx] = (slot_index, item_id as u32, count as u32);
+                    if idx < ov.len() && idx < post.output.len() {
+                        ov[idx] = (
+                            slot_index,
+                            item_id as u32,
+                            count as u32,
+                            post.output[idx].wear as u32,
+                        );
                     }
                 }
-                overlay.native_lists.insert((*miner_pos, "output"), ov);
+                overlay.container_lists.insert((*miner_pos, "output"), ov);
             }
         }
         // Intent id allocation + validation (op order), then ascending sort.
@@ -4670,8 +5453,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
         let mut transfer_outcomes: Vec<(usize, TransferOutcome)> = Vec::new();
         for &(op_index, intent_id, issued, id_status) in &transfer_prepared {
             let op = &op_slice[op_index];
-            let outcome =
-                dry_run_transfer(&sim, &mut overlay, &memo, op, intent_id, issued, id_status);
+            let outcome = dry_run_transfer(&sim, &mut overlay, op, intent_id, issued, id_status);
             op_status[op_index] = outcome.status;
             transfer_outcomes.push((op_index, outcome));
         }
@@ -4689,7 +5471,7 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             if op.kind != OP_KIND_ENERGY_BURN {
                 continue;
             }
-            let outcome = dry_run_energy_burn(&sim, &mut overlay, &memo, op);
+            let outcome = dry_run_energy_burn(&sim, &mut overlay, op);
             op_status[op_index] = outcome.status;
             energy_burn_outcomes.push((op_index, outcome));
         }
@@ -4787,55 +5569,16 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             return PREP_STATUS_OK;
         }
 
-        // 3. The native apply plan: full poststate slot values for every
-        //    applied machine's input/output lists. Recipe machines write both
-        //    lists; a miner extraction writes its output list only (the deposit
-        //    counter is a node-metadata write, step 3b).
-        let mut writes: Vec<FactoryInvWritePod> = Vec::new();
-        for (pos, post) in &recipe_applied {
-            for (list, slots) in [("input", &post.input_slots), ("output", &post.output_slots)] {
-                let mut name = [0u8; 16];
-                name[..list.len()].copy_from_slice(list.as_bytes());
-                for &(slot_index, item_id, count) in slots {
-                    writes.push(FactoryInvWritePod {
-                        x: pos.x,
-                        y: pos.y,
-                        z: pos.z,
-                        _pad: 0,
-                        list_name: name,
-                        slot_index,
-                        item_id: item_id as u32,
-                        count: count as u32,
-                    });
-                }
-            }
-        }
-        for (miner_pos, _deposit_pos, post) in &miner_applied {
-            let mut name = [0u8; 16];
-            name[..6].copy_from_slice(b"output");
-            for &(slot_index, item_id, count) in &post.output_slots {
-                writes.push(FactoryInvWritePod {
-                    x: miner_pos.x,
-                    y: miner_pos.y,
-                    z: miner_pos.z,
-                    _pad: 0,
-                    list_name: name,
-                    slot_index,
-                    item_id: item_id as u32,
-                    count: count as u32,
-                });
-            }
-        }
-        // F04 step 11: the approved transfer moves — source decrement +
-        // destination increments, field-scoped full slot values.
-        for (_, outcome) in &transfer_outcomes {
-            writes.extend_from_slice(&outcome.writes);
-        }
-        // F05/B1: the approved energy burns — field-scoped native input
-        // decrements (full slot values).
-        for (_, outcome) in &energy_burn_outcomes {
-            writes.extend_from_slice(&outcome.writes);
-        }
+        // 3. The native apply plan — retired for container data
+        //    (amendment A1): the batch plans NO native container writes.
+        //    Machine/chest poststates ride the MACHINES/CONTAINERS delta
+        //    sections (the commit's restore moves the sim-authoritative
+        //    store) and the native lists are transport mirrors rebuilt
+        //    after commit. The writes POD mechanism stays for ABI stability
+        //    and future non-container native stores; deposit counters ride
+        //    the metadata writes (step 3b) and manual-dig yields the player
+        //    writes (F07).
+        let writes: Vec<FactoryInvWritePod> = Vec::new();
 
         // 3b. The deposit counter metadata writes (F07): one write per distinct
         //     deposit. A deposit first-used (initialized) by this batch gets all
@@ -4946,37 +5689,25 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
             }
         }
 
-        // 4. Touched stores (distinct (class, key), canonical order): recipe/
-        //    miner machine blocks plus every deposit block (class 0), and every
-        //    digger's player store (class 1, F07 manual dig).
+        // 4. Touched stores (distinct (class, key), canonical order): every
+        //    deposit block (class 0 — the counter metadata writes) and every
+        //    digger's player store (class 1, F07 manual dig). Machine/chest
+        //    blocks no longer take images: the batch plans no native
+        //    container writes (amendment A1) — their poststates ride the
+        //    delta sections and the native lists are rebuilt mirrors, so
+        //    nothing mutates in their CAS window.
         let mut store_keys: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut push_store = |class: u32, key: Vec<u8>| {
             if !store_keys.contains(&(class, key.clone())) {
                 store_keys.push((class, key));
             }
         };
-        for (pos, _) in &recipe_applied {
-            push_store(0, block_store_key(*pos));
-        }
-        for (miner_pos, deposit_pos, _) in &miner_applied {
-            push_store(0, block_store_key(*miner_pos));
+        for (_pos, deposit_pos, _) in &miner_applied {
             push_store(0, block_store_key(*deposit_pos));
         }
         for (deposit_pos, player_key, _) in &manual_dig_applied {
             push_store(0, block_store_key(*deposit_pos));
             push_store(1, player_key.clone());
-        }
-        // F04 step 11: the transfer moves' native source/destination blocks.
-        for (_, outcome) in &transfer_outcomes {
-            for pos in &outcome.touched_positions {
-                push_store(0, block_store_key(*pos));
-            }
-        }
-        // F05/B1: the burned generators' blocks (CAS preimage + readback).
-        for (_, outcome) in &energy_burn_outcomes {
-            if let Some(pos) = outcome.touched {
-                push_store(0, block_store_key(pos));
-            }
         }
         store_keys.sort();
 
@@ -5196,8 +5927,20 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 state: post.state as u32,
                 progress: post.progress,
                 recipe_id: machine.recipe_id,
-                input: touched_in.unwrap_or_else(|| post.input.map(|s| (s.item_id, s.count))),
-                output: touched_out.unwrap_or_else(|| post.output.map(|s| (s.item_id, s.count))),
+                input: touched_in.unwrap_or_else(|| {
+                    post.input.map(|s| SlotRecord {
+                        item_id: s.item_id,
+                        count: s.count,
+                        wear: s.wear,
+                    })
+                }),
+                output: touched_out.unwrap_or_else(|| {
+                    post.output.map(|s| SlotRecord {
+                        item_id: s.item_id,
+                        count: s.count,
+                        wear: s.wear,
+                    })
+                }),
                 miner_target_item: machine.miner_target_item,
                 miner_ore_remaining: machine.miner_ore_remaining,
                 miner_ore_purity: machine.miner_ore_purity,
@@ -5219,8 +5962,16 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 state: crate::sim::MachineState::NoInput as u32,
                 progress: 0,
                 recipe_id: machine.recipe_id,
-                input: machine.input.map(|s| (s.item_id, s.count)),
-                output: machine.output.map(|s| (s.item_id, s.count)),
+                input: machine.input.map(|s| SlotRecord {
+                    item_id: s.item_id,
+                    count: s.count,
+                    wear: s.wear,
+                }),
+                output: machine.output.map(|s| SlotRecord {
+                    item_id: s.item_id,
+                    count: s.count,
+                    wear: s.wear,
+                }),
                 miner_target_item: machine.miner_target_item,
                 miner_ore_remaining: machine.miner_ore_remaining,
                 miner_ore_purity: machine.miner_ore_purity,
@@ -5249,8 +6000,20 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 // cycle_pending).
                 progress: 0,
                 recipe_id: machine.recipe_id,
-                input: touched_in.unwrap_or_else(|| machine.input.map(|s| (s.item_id, s.count))),
-                output: touched_out.unwrap_or_else(|| post.output.map(|s| (s.item_id, s.count))),
+                input: touched_in.unwrap_or_else(|| {
+                    machine.input.map(|s| SlotRecord {
+                        item_id: s.item_id,
+                        count: s.count,
+                        wear: s.wear,
+                    })
+                }),
+                output: touched_out.unwrap_or_else(|| {
+                    post.output.map(|s| SlotRecord {
+                        item_id: s.item_id,
+                        count: s.count,
+                        wear: s.wear,
+                    })
+                }),
                 miner_target_item: machine.miner_target_item,
                 miner_ore_remaining: final_remaining,
                 miner_ore_purity: machine.miner_ore_purity,
@@ -5274,8 +6037,16 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 state: machine.state as u32,
                 progress: 0,
                 recipe_id: *recipe_id,
-                input: machine.input.map(|s| (s.item_id, s.count)),
-                output: machine.output.map(|s| (s.item_id, s.count)),
+                input: machine.input.map(|s| SlotRecord {
+                    item_id: s.item_id,
+                    count: s.count,
+                    wear: s.wear,
+                }),
+                output: machine.output.map(|s| SlotRecord {
+                    item_id: s.item_id,
+                    count: s.count,
+                    wear: s.wear,
+                }),
                 miner_target_item: machine.miner_target_item,
                 miner_ore_remaining: machine.miner_ore_remaining,
                 miner_ore_purity: machine.miner_ore_purity,
@@ -5312,10 +6083,20 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                         state: machine.state as u32,
                         progress: machine.progress,
                         recipe_id: machine.recipe_id,
-                        input: touched_in
-                            .unwrap_or_else(|| machine.input.map(|s| (s.item_id, s.count))),
-                        output: touched_out
-                            .unwrap_or_else(|| machine.output.map(|s| (s.item_id, s.count))),
+                        input: touched_in.unwrap_or_else(|| {
+                            machine.input.map(|s| SlotRecord {
+                                item_id: s.item_id,
+                                count: s.count,
+                                wear: s.wear,
+                            })
+                        }),
+                        output: touched_out.unwrap_or_else(|| {
+                            machine.output.map(|s| SlotRecord {
+                                item_id: s.item_id,
+                                count: s.count,
+                                wear: s.wear,
+                            })
+                        }),
                         miner_target_item: machine.miner_target_item,
                         miner_ore_remaining: machine.miner_ore_remaining,
                         miner_ore_purity: machine.miner_ore_purity,
@@ -5363,9 +6144,18 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                     state: machine.state as u32,
                     progress: machine.progress,
                     recipe_id: machine.recipe_id,
-                    input: touched_in
-                        .unwrap_or_else(|| machine.input.map(|s| (s.item_id, s.count))),
-                    output: machine.output.map(|s| (s.item_id, s.count)),
+                    input: touched_in.unwrap_or_else(|| {
+                        machine.input.map(|s| SlotRecord {
+                            item_id: s.item_id,
+                            count: s.count,
+                            wear: s.wear,
+                        })
+                    }),
+                    output: machine.output.map(|s| SlotRecord {
+                        item_id: s.item_id,
+                        count: s.count,
+                        wear: s.wear,
+                    }),
                     miner_target_item: machine.miner_target_item,
                     miner_ore_remaining: machine.miner_ore_remaining,
                     miner_ore_purity: machine.miner_ore_purity,
@@ -5465,6 +6255,64 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
                 bytes: match (BeltsLogisticsSection {
                     belts: belt_records,
                     logistics: logi_records,
+                })
+                .canonical_bytes()
+                {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        out_pod.status = PREP_STATUS_INTERNAL;
+                        return PREP_STATUS_OK;
+                    }
+                },
+            });
+        }
+        // Amendment A1 (Increment 1e): the touched chest containers'
+        // poststates ride the CONTAINERS section delta — the commit's
+        // restore moves the sim-authoritative store; the native lists are
+        // rebuilt mirrors and never carry poststate. Entries come from the
+        // overlay's final state (the evolving batch poststate); machine
+        // positions are excluded (their records ride the MACHINES section).
+        let mut container_positions: Vec<BlockPos> = overlay
+            .container_lists
+            .keys()
+            .map(|(pos, _)| *pos)
+            .filter(|pos| sim.containers.contains_key(pos) && !sim.machines.contains_key(pos))
+            .collect();
+        container_positions.sort_by_key(|p| (p.x, p.y, p.z));
+        container_positions.dedup();
+        let mut container_records: Vec<ContainerRecord> = Vec::new();
+        for pos in &container_positions {
+            let mut lists: Vec<ContainerListRecord> = Vec::new();
+            for list_name in ["input", "output"] {
+                if let Some(slots) = overlay.container_lists.get(&(*pos, list_name)) {
+                    lists.push(ContainerListRecord {
+                        name: list_name.to_string(),
+                        slots: slots
+                            .iter()
+                            .map(|&(_slot_index, item, count, wear)| SlotRecord {
+                                item_id: item as u16,
+                                count: count as u16,
+                                wear: wear as u16,
+                            })
+                            .collect(),
+                    });
+                }
+            }
+            if !lists.is_empty() {
+                container_records.push(ContainerRecord {
+                    x: pos.x,
+                    y: pos.y,
+                    z: pos.z,
+                    lists,
+                });
+            }
+        }
+        if !container_records.is_empty() {
+            sections.push(DeltaSection {
+                section_id: SECTION_CONTAINERS,
+                version: CONTAINERS_SECTION_VERSION,
+                bytes: match (ContainersSection {
+                    containers: container_records,
                 })
                 .canonical_bytes()
                 {
@@ -6246,7 +7094,8 @@ mod ffi_persistence_tests {
                     pos,
                     crate::sim::ItemStack {
                         item_id: input_item,
-                        count: 1
+                        count: 1,
+                        wear: 0
                     },
                     0
                 ),
@@ -6418,16 +7267,12 @@ mod ffi_persistence_tests {
         };
         assert_eq!(st, PREP_STATUS_OK);
         assert_eq!(prep.status, 0, "the batch applies");
-        assert_eq!(prep.store_count, 1);
-        assert_eq!(prep.write_count, 8, "4 input + 4 output slot writes");
+        // Amendment A1: the cycle batch plans NO native container writes and
+        // takes NO machine-block image — the poststate rides the MACHINES
+        // delta (the restart replay below proves the full round-trip).
+        assert_eq!(prep.store_count, 0);
+        assert_eq!(prep.write_count, 0);
         let batch_id = prep.batch_id;
-
-        // The apply plan carries the validated poststate: the output slot
-        // produced one ingot.
-        let output_written = writes_buf
-            .iter()
-            .any(|w| w.count == 1 && w.item_id == output_item as u32);
-        assert!(output_written, "the output write produces the ingot");
 
         // The prepared record is durable before any native apply (§5 step 4).
         let journal = std::fs::read(world.path().join("factuanti_journal.log")).unwrap();
@@ -6468,10 +7313,12 @@ mod ffi_persistence_tests {
     }
 
     /// F07: a drill extraction runs through the drained batch. The batch reads
-    /// the NATIVE deposit counter through the provider (never the worker's
-    /// derived mirror), runs the extraction rule, and emits the drill output
-    /// write plus the deposit `ore_remaining` metadata write — native-wins. The
-    /// worker is hint-only; this is the authoritative mutation path.
+    /// the NATIVE deposit counter through the provider (the deposit is a
+    /// native-wins data class — contract #3) and emits the deposit
+    /// `ore_remaining` metadata write. The drill output is container data —
+    /// under amendment A1 it rides the MACHINES delta (no native container
+    /// writes). The worker is hint-only; this is the authoritative mutation
+    /// path.
     #[test]
     fn miner_extract_batch_native_wins() {
         let world = TempWorld::new("miner");
@@ -6560,14 +7407,13 @@ mod ffi_persistence_tests {
         assert_eq!(st, PREP_STATUS_OK);
         assert_eq!(prep.status, 0, "the extraction applies");
 
-        // The drill output write carries the raw target item.
-        let writes = &writes_buf[..prep.write_count as usize];
-        assert!(
-            writes.iter().any(|w| w.item_id == 10 && w.count == 1),
-            "the drill output gains the raw item"
-        );
+        // Amendment A1: the drill output is container data — the batch plans
+        // NO native container writes; the raw item rides the MACHINES delta
+        // poststate (the sim read below proves it).
+        assert_eq!(prep.write_count, 0);
 
-        // The deposit counter metadata write decrements the NATIVE 100 -> 99.
+        // The deposit counter metadata write decrements the NATIVE 100 -> 99
+        // (the deposit counter is a native-wins data class — contract #3).
         let meta = &meta_buf[..prep.meta_write_count as usize];
         assert_eq!(meta.len(), 1, "one deposit counter write");
         let key_end = meta[0].key.iter().position(|&b| b == 0).unwrap_or(16);
@@ -6818,14 +7664,11 @@ mod ffi_persistence_tests {
         assert_eq!(st, PREP_STATUS_OK);
         assert_eq!(prep.status, 0, "the first-use extraction applies");
 
-        // The output write carries the raw target item.
-        let writes = &writes_buf[..prep.write_count as usize];
-        assert!(
-            writes
-                .iter()
-                .any(|w| w.item_id == raw_item_id as u32 && w.count == 1),
-            "the drill output gains the raw item"
-        );
+        // Amendment A1: the drill output is container data — no native
+        // container writes; the raw item rides the MACHINES delta poststate
+        // (the sim read below proves it). The deposit init is a native-wins
+        // metadata write and stays.
+        assert_eq!(prep.write_count, 0);
 
         // The init commits ALL FOUR deposit fields (not just ore_remaining).
         let meta = &meta_buf[..prep.meta_write_count as usize];
@@ -7675,6 +8518,11 @@ mod ffi_persistence_tests {
         }
     }
 
+    /// Amendment A1: the CAS revalidation guards the native-wins data
+    /// classes only — the deposit counters (and the player stores).
+    /// Container blocks take NO store images anymore (the batch plans no
+    /// native container writes; their poststate rides the delta sections),
+    /// so the detectable concurrent-native-edit divergence is a deposit.
     #[test]
     fn batch_cas_revalidation_detects_native_change() {
         let world = TempWorld::new("cas");
@@ -7685,32 +8533,37 @@ mod ffi_persistence_tests {
             unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) },
             PERSIST_STATUS_OK
         );
-        // F10: mechanics tests exercise unlocked content (the gates are
-        // covered by the progression tests).
-        {
-            let h = unsafe { &*handle };
-            let mut sim = h.sim.lock().unwrap();
-            sim.unlock_all_progression();
-        }
 
-        // Seed a furnace and its block's native pre-state (unique position so
-        // the thread-local test store never collides with another case).
-        let pos = BlockPos {
+        // A drill at `mpos` over a deposit at `dpos = mpos - Y` (unique
+        // positions so the thread-local test stores never collide).
+        let mpos = BlockPos {
             x: 11,
             y: 64,
             z: -21,
         };
-        let (_recipe_id, input_item, _output_item) = seed_furnace(handle, pos);
-        let key = block_store_key(pos);
-        TEST_STORES.with(|s| {
+        let dpos = BlockPos {
+            x: 11,
+            y: 63,
+            z: -21,
+        };
+        assert!(unsafe { factory_add_machine(handle, mpos.x, mpos.y, mpos.z, 0) });
+        // Target raw item 10; the worker mirror says 100 (a derived hint).
+        assert!(unsafe { factory_set_miner_target(handle, mpos.x, mpos.y, mpos.z, 10, 100, 50) });
+        // The deposit block's NATIVE metadata (the storage of record).
+        TEST_META.with(|s| {
             s.borrow_mut().insert(
-                key.clone(),
+                block_store_key(dpos),
                 vec![
                     (
-                        block_store_list_name(pos, "input"),
-                        vec![(0u32, input_item as u32, 1u32)],
+                        block_store_list_name(dpos, "ore_type"),
+                        b"factuanti:ore_iron".to_vec(),
                     ),
-                    (block_store_list_name(pos, "output"), vec![]),
+                    (block_store_list_name(dpos, "ore_purity"), b"50".to_vec()),
+                    (block_store_list_name(dpos, "ore_max"), b"1000".to_vec()),
+                    (
+                        block_store_list_name(dpos, "ore_remaining"),
+                        b"100".to_vec(),
+                    ),
                 ],
             );
         });
@@ -7718,13 +8571,14 @@ mod ffi_persistence_tests {
         // Open the transaction and prepare the drained batch.
         assert!(unsafe { factory_write_transaction_begin(handle) });
         let ops = [FactoryBatchOpPod {
-            kind: OP_KIND_CYCLE_COMPLETE,
-            x: pos.x,
-            y: pos.y,
-            z: pos.z,
+            kind: OP_KIND_MINER_EXTRACT,
+            x: mpos.x,
+            y: mpos.y,
+            z: mpos.z,
             ..Default::default()
         }];
         let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
+        let mut meta_buf: [FactoryMetaWritePod; 16] = std::array::from_fn(|_| zeroed());
         let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
         let mut prep = FactoryBatchPrepareOutPod {
             status: 0,
@@ -7736,9 +8590,9 @@ mod ffi_persistence_tests {
             stores_cap: 8,
             writes: writes_buf.as_mut_ptr(),
             writes_cap: 64,
-            meta_writes: std::ptr::null_mut(),
+            meta_writes: meta_buf.as_mut_ptr(),
             meta_write_count: 0,
-            meta_writes_cap: 0,
+            meta_writes_cap: 16,
             player_writes: std::ptr::null_mut(),
             player_write_count: 0,
             player_writes_cap: 0,
@@ -7757,6 +8611,9 @@ mod ffi_persistence_tests {
         };
         assert_eq!(st, PREP_STATUS_OK);
         assert_eq!(prep.status, 0, "the batch prepares");
+        // Amendment A1: the deposit block is the ONE captured store — the
+        // miner machine block is container data (no native writes, no image).
+        assert_eq!(prep.store_count, 1);
 
         // CAS revalidation with the native store untouched: every preimage
         // still matches.
@@ -7771,18 +8628,23 @@ mod ffi_persistence_tests {
             PERSIST_STATUS_OK
         );
 
-        // Simulate a concurrent native edit to the touched store (a player
-        // changed the input stack). The live hash now diverges from the
-        // recorded preimage.
-        TEST_STORES.with(|s| {
+        // Simulate a concurrent native edit to the deposit (an admin reset
+        // the counter). The live hash now diverges from the recorded
+        // preimage.
+        TEST_META.with(|s| {
             s.borrow_mut().insert(
-                key.clone(),
+                block_store_key(dpos),
                 vec![
                     (
-                        block_store_list_name(pos, "input"),
-                        vec![(0u32, input_item as u32, 99u32)],
+                        block_store_list_name(dpos, "ore_type"),
+                        b"factuanti:ore_iron".to_vec(),
                     ),
-                    (block_store_list_name(pos, "output"), vec![]),
+                    (block_store_list_name(dpos, "ore_purity"), b"50".to_vec()),
+                    (block_store_list_name(dpos, "ore_max"), b"1000".to_vec()),
+                    (
+                        block_store_list_name(dpos, "ore_remaining"),
+                        b"500".to_vec(),
+                    ),
                 ],
             );
         });
@@ -8076,9 +8938,12 @@ mod ffi_persistence_tests {
 
     // === F04 step 11: transfer batch conservation tests =====================
 
-    /// Seed a chest-like node's (NOT in the simulation) native block store
-    /// with an "output" list of `size` slots; `filled` carries the occupied
-    /// slots `(slot_index, item_id, count)`.
+    /// Seed a chest-like node's native block store with an "output" list of
+    /// `size` slots; `filled` carries the occupied slots
+    /// `(slot_index, item_id, count)`. The native seeding stays for the
+    /// store-image probes (CAS preimages) and the native write assertions —
+    /// under amendment A1 the batch VALIDATES against the sim store, so the
+    /// companion [`seed_chest_sim`] must seed the same state there.
     fn seed_chest_store(pos: BlockPos, size: u32, filled: &[(u32, u16, u32)]) {
         let slots: Vec<(u32, u32, u32)> = (0..size)
             .map(|i| {
@@ -8095,6 +8960,39 @@ mod ffi_persistence_tests {
                 vec![(block_store_list_name(pos, "output"), slots)],
             );
         });
+    }
+
+    /// Seed the SIM authoritative container store for a chest-like node
+    /// (amendment A1): creates the container with an "output" list of `size`
+    /// slots and places the `filled` stacks at their exact slots. The batch
+    /// dry-runs validate against this store; the commit's CONTAINERS delta
+    /// poststate returns here.
+    fn seed_chest_sim(
+        handle: *mut FactoryHandle,
+        pos: BlockPos,
+        size: u32,
+        filled: &[(u32, u16, u32)],
+    ) {
+        let h = unsafe { &*handle };
+        let mut sim = h.sim.lock().unwrap();
+        assert!(
+            sim.create_container(pos, &[("output", size as usize)]),
+            "the sim container is created"
+        );
+        if let Some(c) = sim.get_container_mut(pos) {
+            for &(slot, item, count) in filled {
+                let placed = c.put_into(
+                    "output",
+                    slot as usize,
+                    crate::sim::ItemStack {
+                        item_id: item,
+                        count: count as u16,
+                        wear: 0,
+                    },
+                );
+                assert_eq!(placed, count as u16, "the seed stack fits");
+            }
+        }
     }
 
     /// Read back a seeded store's "output" list slots.
@@ -8246,6 +9144,7 @@ mod ffi_persistence_tests {
         }
         // The chest: a real 8-slot native "output" list, empty.
         seed_chest_store(chest_pos, 8, &[]);
+        seed_chest_sim(handle, chest_pos, 8, &[]);
 
         assert!(unsafe { factory_write_transaction_begin(handle) });
         let ops = [transfer_op(
@@ -8292,19 +9191,14 @@ mod ffi_persistence_tests {
         };
         assert_eq!(st, PREP_STATUS_OK);
         assert_eq!(prep.status, 0, "the transfer applies");
-        // The chest block is the only touched store; the single write is the
-        // destination increment (the belt source is Rust-only).
-        assert_eq!(prep.store_count, 1);
-        assert_eq!(prep.write_count, 1);
-        let w = &writes_buf[0];
-        assert_eq!((w.x, w.y, w.z), (chest_pos.x, chest_pos.y, chest_pos.z));
-        assert_eq!(w.slot_index, 0, "first fitting slot");
-        assert_eq!(w.item_id, u32::from(XFER_ITEM));
-        assert_eq!(w.count, 3);
+        // Amendment A1: the batch plans NO native container writes and takes
+        // no chest-block image — the poststate rides the CONTAINERS delta
+        // section and the native list is a rebuilt mirror (the C++ adapter's
+        // post-commit hook; this FFI-level test asserts the sim poststate).
+        assert_eq!(prep.store_count, 0);
+        assert_eq!(prep.write_count, 0);
 
-        // The adapter applies + the commit closes (sole path).
-        let writes = writes_buf[..prep.write_count as usize].to_vec();
-        apply_writes_to_store(chest_pos, &writes);
+        // The commit closes (sole path).
         let batch_id = prep.batch_id;
         assert_eq!(
             unsafe { factory_batch_commit_locked(handle, batch_id) },
@@ -8320,15 +9214,27 @@ mod ffi_persistence_tests {
 
         assert!(unsafe { factory_write_transaction_end(handle) });
 
-        // CONSERVATION: the chest native list holds the items ...
-        let slots = read_chest_slots(chest_pos);
-        assert_eq!(slots[0], (0, u32::from(XFER_ITEM), 3));
-        // ... and the belt gave up exactly the moved count (batch Rust delta).
+        // CONSERVATION (amendment A1): the belt gave up exactly the moved
+        // count and the commit's CONTAINERS delta moved the SIM authoritative
+        // chest — the native list is a rebuilt mirror, never the poststate
+        // carrier (the C++ adapter's post-commit hook refreshes it).
         {
             let h = unsafe { &*handle };
             let sim = h.sim.lock().unwrap();
             let belt = sim.belts.get(&belt_pos).expect("belt");
             assert_eq!(belt.items.len(), 0, "the belt item moved to the chest");
+            let chest = sim.get_container(chest_pos).expect("the chest store");
+            let list = chest.get_list("output").expect("the output list");
+            assert_eq!(
+                list.get(0),
+                Some(crate::sim::ItemStack {
+                    item_id: XFER_ITEM,
+                    count: 3,
+                    wear: 0,
+                }),
+                "the sim authoritative chest holds the moved stack"
+            );
+            assert_eq!(list.len(), 8, "the list keeps its registry size");
         }
         unsafe {
             factory_destroy(handle);
@@ -8366,6 +9272,7 @@ mod ffi_persistence_tests {
         // The chest is FULL: all 8 slots hold the item at the stack limit.
         let full: Vec<(u32, u16, u32)> = (0..8).map(|i| (i, XFER_ITEM, 999)).collect();
         seed_chest_store(chest_pos, 8, &full);
+        seed_chest_sim(handle, chest_pos, 8, &full);
 
         assert!(unsafe { factory_write_transaction_begin(handle) });
         let ops = [transfer_op(
@@ -8480,6 +9387,7 @@ mod ffi_persistence_tests {
         let mut filled: Vec<(u32, u16, u32)> = (0..7).map(|i| (i, XFER_ITEM, 999)).collect();
         filled.push((7, XFER_ITEM, 997));
         seed_chest_store(chest_pos, 8, &filled);
+        seed_chest_sim(handle, chest_pos, 8, &filled);
 
         // First transfer: 5 requested, only 2 fit.
         assert!(unsafe { factory_write_transaction_begin(handle) });
@@ -8527,12 +9435,10 @@ mod ffi_persistence_tests {
         };
         assert_eq!(st, PREP_STATUS_OK);
         assert_eq!(prep.status, 0);
-        // One write: slot 7 merges 997 -> 999 (the first-fit merge pass).
-        assert_eq!(prep.write_count, 1);
-        assert_eq!(writes_buf[0].slot_index, 7);
-        assert_eq!(writes_buf[0].count, 999);
-        let writes = writes_buf[..prep.write_count as usize].to_vec();
-        apply_writes_to_store(chest_pos, &writes);
+        // Amendment A1: the batch plans NO native container writes — the
+        // partial merge (slot 7: 997 -> 999, the first-fit merge pass) rides
+        // the CONTAINERS delta poststate.
+        assert_eq!(prep.write_count, 0);
         assert_eq!(
             unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
             PERSIST_STATUS_OK
@@ -8542,19 +9448,39 @@ mod ffi_persistence_tests {
         assert_eq!(results[0].moved, 2, "the ACTUAL moved count");
         assert!(unsafe { factory_write_transaction_end(handle) });
 
-        // CONSERVATION: the chest gained exactly 2 ...
-        let slots = read_chest_slots(chest_pos);
-        assert_eq!(slots[7], (7, u32::from(XFER_ITEM), 999));
-        // ... and the belt keeps the ENTIRE remainder (3), never removed.
+        // CONSERVATION (amendment A1): the chest SIM store gained exactly 2
+        // (the CONTAINERS delta poststate) ...
         {
             let h = unsafe { &*handle };
             let sim = h.sim.lock().unwrap();
+            let chest = sim.get_container(chest_pos).expect("the chest store");
+            let list = chest.get_list("output").expect("the output list");
+            assert_eq!(
+                list.get(7),
+                Some(crate::sim::ItemStack {
+                    item_id: XFER_ITEM,
+                    count: 999,
+                    wear: 0,
+                }),
+                "slot 7 merged to the limit"
+            );
+            // ... and the belt keeps the ENTIRE remainder (3), never removed.
             let belt = sim.belts.get(&belt_pos).expect("belt");
             assert_eq!(belt.items.len(), 1);
             assert_eq!(belt.items[0].count, 3, "the remainder stays at source");
         }
 
         // Freeing space allows EXACTLY ONE later transfer: empty slot 0 ...
+        // (amendment A1: the retry validates against the SIM authoritative
+        // store — free the slot there; the native edit below keeps the
+        // mirror and the store-image probe consistent.)
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            let chest = sim.get_container_mut(chest_pos).expect("the chest store");
+            let removed = chest.take_item("output", 0, u16::MAX);
+            assert_eq!(removed.count, 999, "the freed slot held the full stack");
+        }
         TEST_STORES.with(|s| {
             let mut stores = s.borrow_mut();
             let lists = stores.get_mut(&block_store_key(chest_pos)).unwrap();
@@ -8589,12 +9515,9 @@ mod ffi_persistence_tests {
         };
         assert_eq!(st, PREP_STATUS_OK);
         assert_eq!(prep.status, 0);
-        // The retry moves 3: slot 0 (empty) takes all 3.
-        assert_eq!(prep.write_count, 1);
-        assert_eq!(writes_buf[0].slot_index, 0);
-        assert_eq!(writes_buf[0].count, 3);
-        let writes = writes_buf[..prep.write_count as usize].to_vec();
-        apply_writes_to_store(chest_pos, &writes);
+        // Amendment A1: no native writes — the retry's 3 items (into the
+        // freed slot 0) ride the CONTAINERS delta.
+        assert_eq!(prep.write_count, 0);
         assert_eq!(
             unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
             PERSIST_STATUS_OK
@@ -8608,6 +9531,17 @@ mod ffi_persistence_tests {
             let sim = h.sim.lock().unwrap();
             let belt = sim.belts.get(&belt_pos).expect("belt");
             assert_eq!(belt.items.len(), 0, "exactly one transfer consumed it");
+            let chest = sim.get_container(chest_pos).expect("the chest store");
+            let list = chest.get_list("output").expect("the output list");
+            assert_eq!(
+                list.get(0),
+                Some(crate::sim::ItemStack {
+                    item_id: XFER_ITEM,
+                    count: 3,
+                    wear: 0,
+                }),
+                "the freed slot took the retry stack"
+            );
         }
         unsafe {
             factory_destroy(handle);
@@ -8633,6 +9567,7 @@ mod ffi_persistence_tests {
         let chest_pos = BlockPos { x: 6, y: 64, z: 7 };
         assert!(unsafe { factory_add_belt(handle, belt_pos.x, belt_pos.y, belt_pos.z, 1, 8) });
         seed_chest_store(chest_pos, 8, &[]);
+        seed_chest_sim(handle, chest_pos, 8, &[]);
         {
             let h = unsafe { &*handle };
             let mut sim = h.sim.lock().unwrap();
@@ -8860,14 +9795,14 @@ mod ffi_persistence_tests {
         }
     }
 
-    /// B1/sync regression: a machine without a native list on one side (the
-    /// coal generator owns the fuel "input" list only — no "output" list)
-    /// syncs the side it owns with a NULL/empty buffer on the absent side.
-    /// The sync is NEVER rejected wholesale: that rejection starved the
+    /// B1/seed regression: a machine without a list on one side (the coal
+    /// generator owns the fuel "input" list only — no "output" list) seeds
+    /// the side it owns with a NULL/empty buffer on the absent side. The
+    /// seed is NEVER rejected wholesale: that rejection starved the
     /// generator's fuel mirror (the "No Power!" bug — the fuel never reached
-    /// the simulation because the empty output side failed the whole sync).
+    /// the simulation because the empty output side failed the whole seed).
     #[test]
-    fn sync_machine_inventories_accepts_empty_side() {
+    fn seed_machine_inventories_accepts_empty_side() {
         let handle = factory_init();
         let gen_pos = BlockPos { x: 3, y: 64, z: 5 };
         // MachineType::Generator = 3.
@@ -8877,11 +9812,12 @@ mod ffi_persistence_tests {
         let coal = crate::sim::ItemStack {
             item_id: crate::sim::ITEM_COAL,
             count: 99,
+            wear: 0,
         };
         let input = [coal];
         assert!(
             unsafe {
-                factory_sync_machine_inventories(
+                factory_seed_machine_inventories_test_only(
                     handle,
                     gen_pos.x,
                     gen_pos.y,
@@ -8910,7 +9846,7 @@ mod ffi_persistence_tests {
 
         // A zero-length (non-null) buffer is the same empty contract.
         assert!(unsafe {
-            factory_sync_machine_inventories(
+            factory_seed_machine_inventories_test_only(
                 handle,
                 gen_pos.x,
                 gen_pos.y,
@@ -9011,14 +9947,16 @@ mod ffi_persistence_tests {
         assert!(unsafe { factory_add_machine(handle, gen_pos.x, gen_pos.y, gen_pos.z, 3) });
         // Native input: 99 purified coal (item 2) in slot 0.
         seed_generator_input(gen_pos, 1, &[(0, crate::sim::ITEM_COAL, 99)]);
-        // The production path seeds the mirror through the sync FFI (the
-        // ~2 Hz native→mirror reconciliation the server runs).
+        // The SIM authoritative store is seeded through the test-only seed
+        // entry (amendment A1: the batch validates against the sim; the
+        // native seed above keeps the store-image probes consistent).
         let coal = crate::sim::ItemStack {
             item_id: crate::sim::ITEM_COAL,
             count: 99,
+            wear: 0,
         };
         assert!(unsafe {
-            factory_sync_machine_inventories(
+            factory_seed_machine_inventories_test_only(
                 handle,
                 gen_pos.x,
                 gen_pos.y,
@@ -9066,21 +10004,19 @@ mod ffi_persistence_tests {
         };
         assert_eq!(st, PREP_STATUS_OK);
         assert_eq!(prep.status, 0, "an approved burn proceeds");
-        assert_eq!(prep.write_count, 1, "exactly one field-scoped write");
-        assert_eq!(writes_buf[0].slot_index, 0);
-        assert_eq!(writes_buf[0].count, 98, "99 - 1 burned");
-        let writes = writes_buf[..prep.write_count as usize].to_vec();
-        apply_writes_to_store(gen_pos, &writes);
+        // Amendment A1: the batch plans NO native container writes — the
+        // fuel decrement (99 -> 98) rides the MACHINES delta poststate.
+        assert_eq!(prep.write_count, 0);
         assert_eq!(
             unsafe { factory_batch_commit_locked(handle, prep.batch_id) },
             PERSIST_STATUS_OK
         );
         assert!(unsafe { factory_write_transaction_end(handle) });
 
-        // Native decremented.
-        let slots = read_generator_input(gen_pos);
-        assert_eq!(slots[0], (0, crate::sim::ITEM_COAL as u32, 98));
-        // The mirror reconciled from the native poststate at commit.
+        // Amendment A1: the commit's MACHINES delta moved the SIM
+        // authoritative generator — the native list is a rebuilt mirror
+        // (the C++ adapter's post-commit hook refreshes it), never the
+        // poststate carrier.
         {
             let h = unsafe { &*handle };
             let sim = h.sim.lock().unwrap();
@@ -9088,7 +10024,7 @@ mod ffi_persistence_tests {
             assert_eq!(machine.input[0].item_id, crate::sim::ITEM_COAL);
             assert_eq!(machine.input[0].count, 98);
         }
-        // Conservation: native_before == native_after + burned.
+        // Conservation: sim_before == sim_after + burned.
         assert_eq!(99u32, 98u32 + 1u32);
         unsafe {
             factory_destroy(handle);
@@ -10856,6 +11792,599 @@ mod ffi_guidance_tests {
                 0,
                 "unowned machine -> empty owner"
             );
+            factory_destroy(handle);
+        }
+    }
+}
+
+// === Container FFI tests (inventory-rust-authority Increment 1c) ============
+//
+// Bare-handle pattern (no TempWorld): the container entries touch the sim
+// only; the write transaction is self-contained (owner-token CAS).
+
+#[cfg(test)]
+mod container_ffi_tests {
+    use super::*;
+    use crate::sim::MachineType;
+
+    const COAL_ID: u32 = 2; // factuanti:coal, stack_max 999 (content/items.rs)
+
+    fn spec(index: u32, size: u32) -> FactoryContainerListSpecPod {
+        FactoryContainerListSpecPod {
+            list_index: index,
+            size,
+        }
+    }
+
+    fn put_action(item: u32, count: u32, to_list: i32, to_slot: i32) -> FactoryContainerActionPod {
+        FactoryContainerActionPod {
+            action: FACTUANTI_CONTAINER_ACTION_PUT,
+            from_list: -1,
+            from_slot: -1,
+            to_list,
+            to_slot,
+            item_id: item,
+            count,
+            wear: 0,
+        }
+    }
+
+    #[test]
+    fn lifecycle_create_info_remove() {
+        let handle = factory_init();
+        assert!(!handle.is_null());
+        // Unknown position: absent.
+        assert!(!unsafe { factory_container_at(handle, 1, 2, 3) });
+        // Create with the two registry lists (8+8, the chest convention).
+        let specs = [spec(0, 8), spec(1, 8)];
+        assert!(unsafe { factory_container_create(handle, 1, 2, 3, 2, specs.as_ptr()) });
+        assert!(unsafe { factory_container_at(handle, 1, 2, 3) });
+        let mut info = FactoryContainerInfoPod::default();
+        assert!(unsafe { factory_container_info(handle, 1, 2, 3, &mut info) });
+        assert_eq!(info.list_count, 2);
+        assert_eq!(info.sizes, [8, 8]);
+        // Duplicate create refuses (placement is once per node).
+        assert!(!unsafe { factory_container_create(handle, 1, 2, 3, 2, specs.as_ptr()) });
+        // Invalid specs refuse: index domain, zero size, duplicate index.
+        let bad_index = [spec(2, 4)];
+        assert!(!unsafe { factory_container_create(handle, 9, 9, 9, 1, bad_index.as_ptr()) });
+        let bad_size = [spec(0, 0)];
+        assert!(!unsafe { factory_container_create(handle, 9, 9, 9, 1, bad_size.as_ptr()) });
+        let dup = [spec(0, 4), spec(0, 4)];
+        assert!(!unsafe { factory_container_create(handle, 9, 9, 9, 2, dup.as_ptr()) });
+        // Zero lists refuse.
+        assert!(!unsafe { factory_container_create(handle, 9, 9, 9, 0, std::ptr::null()) });
+        // A machine position refuses (never double-stored).
+        assert!(unsafe { factory_add_machine(handle, 5, 6, 7, MachineType::Furnace as u8) });
+        let ok = [spec(0, 4)];
+        assert!(!unsafe { factory_container_create(handle, 5, 6, 7, 1, ok.as_ptr()) });
+        // The machine reads as its fixed sim-side lists.
+        let mut minfo = FactoryContainerInfoPod::default();
+        assert!(unsafe { factory_container_info(handle, 5, 6, 7, &mut minfo) });
+        assert_eq!(minfo.list_count, 2);
+        assert_eq!(minfo.sizes, [4, 4]);
+        // Remove.
+        assert!(unsafe { factory_container_remove(handle, 1, 2, 3) });
+        assert!(!unsafe { factory_container_at(handle, 1, 2, 3) });
+        assert!(!unsafe { factory_container_remove(handle, 1, 2, 3) });
+        // Null handles fail closed.
+        assert!(!unsafe { factory_container_at(std::ptr::null_mut(), 0, 0, 0) });
+        assert!(!unsafe { factory_container_info(std::ptr::null_mut(), 0, 0, 0, &mut info) });
+    }
+
+    #[test]
+    fn read_and_apply_under_transaction() {
+        let handle = factory_init();
+        let specs = [spec(0, 8), spec(1, 8)];
+        assert!(unsafe { factory_container_create(handle, 0, 0, 0, 2, specs.as_ptr()) });
+        let mut out = FactoryContainerActionResultPod::default();
+        let act = put_action(COAL_ID, 5, 0, 0);
+        let mut slots = [FactoryContainerSlotPod::default(); 8];
+        // Guard discipline: no write transaction → fail fast.
+        assert!(!unsafe {
+            factory_apply_container_player_action_locked(
+                handle,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                &act,
+                &mut out,
+            )
+        });
+        assert_eq!(
+            unsafe { factory_read_container_locked(handle, 0, 0, 0, 0, slots.as_mut_ptr(), 8) },
+            u32::MAX
+        );
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        // PUT 5 coal into the exact slot 0.
+        assert!(unsafe {
+            factory_apply_container_player_action_locked(
+                handle,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                &act,
+                &mut out,
+            )
+        });
+        assert_eq!(out.status, FACTUANTI_CONTAINER_STATUS_APPLIED);
+        assert_eq!(out.moved, 5);
+        assert_eq!(out.leftover, 0);
+        // Read the list back (full + capped).
+        assert_eq!(
+            unsafe { factory_read_container_locked(handle, 0, 0, 0, 0, slots.as_mut_ptr(), 8) },
+            8
+        );
+        assert_eq!(slots[0].item_id, COAL_ID);
+        assert_eq!(slots[0].count, 5);
+        assert_eq!(slots[1].count, 0);
+        assert_eq!(
+            unsafe { factory_read_container_locked(handle, 0, 0, 0, 0, slots.as_mut_ptr(), 3) },
+            3
+        );
+        // TAKE 2 back: the identity reports what left the container.
+        let take = FactoryContainerActionPod {
+            action: FACTUANTI_CONTAINER_ACTION_TAKE,
+            from_list: 0,
+            from_slot: 0,
+            to_list: -1,
+            to_slot: -1,
+            item_id: 0,
+            count: 2,
+            wear: 0,
+        };
+        assert!(unsafe {
+            factory_apply_container_player_action_locked(
+                handle,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                &take,
+                &mut out,
+            )
+        });
+        assert_eq!(out.status, FACTUANTI_CONTAINER_STATUS_APPLIED);
+        assert_eq!(out.moved, 2);
+        assert_eq!(out.moved_item_id, COAL_ID);
+        // Malformed action: executed, status INVALID (never guessed).
+        let bad = put_action(COAL_ID, 0, 0, 0);
+        assert!(unsafe {
+            factory_apply_container_player_action_locked(
+                handle,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                &bad,
+                &mut out,
+            )
+        });
+        assert_eq!(out.status, FACTUANTI_CONTAINER_STATUS_INVALID);
+        // Unknown position: executed, status REFUSED.
+        let ghost = put_action(COAL_ID, 1, 0, 0);
+        assert!(unsafe {
+            factory_apply_container_player_action_locked(
+                handle,
+                std::ptr::null(),
+                77,
+                77,
+                77,
+                &ghost,
+                &mut out,
+            )
+        });
+        assert_eq!(out.status, FACTUANTI_CONTAINER_STATUS_REFUSED);
+        // Read failures inside the transaction: unknown pos, bad list index.
+        assert_eq!(
+            unsafe { factory_read_container_locked(handle, 77, 77, 77, 0, slots.as_mut_ptr(), 8) },
+            u32::MAX
+        );
+        assert_eq!(
+            unsafe { factory_read_container_locked(handle, 0, 0, 0, 2, slots.as_mut_ptr(), 8) },
+            u32::MAX
+        );
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        // After the transaction: the locked entries refuse again.
+        assert!(!unsafe {
+            factory_apply_container_player_action_locked(
+                handle,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                &act,
+                &mut out,
+            )
+        });
+        assert_eq!(
+            unsafe { factory_read_container_locked(handle, 0, 0, 0, 0, slots.as_mut_ptr(), 8) },
+            u32::MAX
+        );
+        unsafe { factory_destroy(handle) };
+    }
+
+    #[test]
+    fn machine_lists_readable_through_the_same_entry() {
+        let handle = factory_init();
+        assert!(unsafe { factory_add_machine(handle, 2, 3, 4, MachineType::Furnace as u8) });
+        // Seed the machine inventories through the test-only seed entry
+        // (the native→sim sync family is retired — amendment A1).
+        let input = [ItemStack {
+            item_id: 10,
+            count: 7,
+            wear: 0,
+        }];
+        assert!(unsafe {
+            factory_seed_machine_inventories_test_only(
+                handle,
+                2,
+                3,
+                4,
+                input.as_ptr(),
+                1,
+                std::ptr::null(),
+                0,
+            )
+        });
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let mut slots = [FactoryContainerSlotPod::default(); 4];
+        assert_eq!(
+            unsafe { factory_read_container_locked(handle, 2, 3, 4, 0, slots.as_mut_ptr(), 4) },
+            4
+        );
+        assert_eq!(slots[0].item_id, 10);
+        assert_eq!(slots[0].count, 7);
+        assert_eq!(slots[0].wear, 0);
+        // The output list reads as empty.
+        assert_eq!(
+            unsafe { factory_read_container_locked(handle, 2, 3, 4, 1, slots.as_mut_ptr(), 4) },
+            4
+        );
+        assert_eq!(slots[0].item_id, 0);
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe { factory_destroy(handle) };
+    }
+}
+
+// === Player inventory FFI tests (inventory-rust-authority Increment 2a) ====
+//
+// Bare-handle pattern (no TempWorld): the player store entries touch the sim
+// only; the write transaction is self-contained (owner-token CAS).
+
+#[cfg(test)]
+mod player_ffi_tests {
+    use super::*;
+    use crate::types::{
+        FACTUANTI_PLAYER_ACTION_MOVE, FACTUANTI_PLAYER_ACTION_PUT, FACTUANTI_PLAYER_ACTION_TAKE,
+        FACTUANTI_PLAYER_STATUS_APPLIED, FACTUANTI_PLAYER_STATUS_INVALID,
+        FACTUANTI_PLAYER_STATUS_REFUSED,
+    };
+
+    const COAL_ID: u32 = 2; // factuanti:coal, stack_max 999 (content/items.rs)
+
+    fn spec(name: &str, size: u32) -> FactoryPlayerListSpecPod {
+        let mut pod = FactoryPlayerListSpecPod::default();
+        let bytes = name.as_bytes();
+        pod.name[..bytes.len()].copy_from_slice(bytes);
+        pod.name[bytes.len()] = 0;
+        pod.size = size;
+        pod
+    }
+
+    fn name_field(name: &str) -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        let bytes = name.as_bytes();
+        buf[..bytes.len()].copy_from_slice(bytes);
+        buf
+    }
+
+    /// One player action pod (NUL-terminated name buffers).
+    #[allow(clippy::too_many_arguments)]
+    fn action_pod(
+        kind: u32,
+        from: &str,
+        from_slot: i32,
+        to: &str,
+        to_slot: i32,
+        item: u32,
+        count: u32,
+        wear: u32,
+    ) -> FactoryPlayerActionPod {
+        FactoryPlayerActionPod {
+            action: kind,
+            from_list: name_field(from),
+            from_slot,
+            to_list: name_field(to),
+            to_slot,
+            item_id: item,
+            count,
+            wear,
+        }
+    }
+
+    #[test]
+    fn lifecycle_create_seed_read() {
+        // Every FFI entry is `unsafe extern "C"` — the body is the unsafe
+        // scope (the production caller's contract, per each entry's docs).
+        unsafe {
+            let handle = factory_init();
+            assert!(!handle.is_null());
+            // Unknown player: absent.
+            assert!(!factory_player_inventory_at(handle, c"alice".as_ptr()));
+            // Create with the engine shapes.
+            let specs = [spec("main", 32), spec("craft", 9)];
+            assert!(factory_player_inventory_create(
+                handle,
+                c"alice".as_ptr(),
+                2,
+                specs.as_ptr()
+            ));
+            assert!(factory_player_inventory_at(handle, c"alice".as_ptr()));
+            // Duplicate create refuses (the authority is never replaced).
+            assert!(!factory_player_inventory_create(
+                handle,
+                c"alice".as_ptr(),
+                2,
+                specs.as_ptr()
+            ));
+            // Invalid specs refuse: zero size, empty name, duplicate name,
+            // zero lists.
+            let bad_size = [spec("main", 0)];
+            assert!(!factory_player_inventory_create(
+                handle,
+                c"bob".as_ptr(),
+                1,
+                bad_size.as_ptr()
+            ));
+            let empty_name = [spec("", 4)];
+            assert!(!factory_player_inventory_create(
+                handle,
+                c"bob".as_ptr(),
+                1,
+                empty_name.as_ptr()
+            ));
+            let dup = [spec("main", 4), spec("main", 4)];
+            assert!(!factory_player_inventory_create(
+                handle,
+                c"bob".as_ptr(),
+                2,
+                dup.as_ptr()
+            ));
+            assert!(!factory_player_inventory_create(
+                handle,
+                c"bob".as_ptr(),
+                0,
+                std::ptr::null()
+            ));
+            // Seed the bootstrap: main[0] = coal × 3 (the shape must match the
+            // list size — 32 slots).
+            let mut seed = vec![FactoryContainerSlotPod::default(); 32];
+            seed[0] = FactoryContainerSlotPod {
+                item_id: COAL_ID,
+                count: 3,
+                wear: 0,
+            };
+            assert!(factory_player_inventory_seed(
+                handle,
+                c"alice".as_ptr(),
+                c"main".as_ptr(),
+                seed.as_ptr(),
+                32
+            ));
+            // Shape mismatch + absent store refuse.
+            assert!(!factory_player_inventory_seed(
+                handle,
+                c"alice".as_ptr(),
+                c"main".as_ptr(),
+                seed.as_ptr(),
+                31
+            ));
+            assert!(!factory_player_inventory_seed(
+                handle,
+                c"bob".as_ptr(),
+                c"main".as_ptr(),
+                seed.as_ptr(),
+                32
+            ));
+            // Read back under the transaction (full + capped).
+            assert!(factory_write_transaction_begin(handle));
+            let mut out = vec![FactoryContainerSlotPod::default(); 32];
+            assert_eq!(
+                factory_player_inventory_read_locked(
+                    handle,
+                    c"alice".as_ptr(),
+                    c"main".as_ptr(),
+                    out.as_mut_ptr(),
+                    32
+                ),
+                32
+            );
+            assert_eq!(out[0].item_id, COAL_ID);
+            assert_eq!(out[0].count, 3);
+            assert_eq!(
+                factory_player_inventory_read_locked(
+                    handle,
+                    c"alice".as_ptr(),
+                    c"main".as_ptr(),
+                    out.as_mut_ptr(),
+                    5
+                ),
+                5
+            );
+            // Unknown player / absent list: failures.
+            assert_eq!(
+                factory_player_inventory_read_locked(
+                    handle,
+                    c"bob".as_ptr(),
+                    c"main".as_ptr(),
+                    out.as_mut_ptr(),
+                    32
+                ),
+                u32::MAX
+            );
+            assert_eq!(
+                factory_player_inventory_read_locked(
+                    handle,
+                    c"alice".as_ptr(),
+                    c"nope".as_ptr(),
+                    out.as_mut_ptr(),
+                    32
+                ),
+                u32::MAX
+            );
+            assert!(factory_write_transaction_end(handle));
+            // No transaction: the locked read fails fast.
+            assert_eq!(
+                factory_player_inventory_read_locked(
+                    handle,
+                    c"alice".as_ptr(),
+                    c"main".as_ptr(),
+                    out.as_mut_ptr(),
+                    32
+                ),
+                u32::MAX
+            );
+            // Null handles fail closed.
+            assert!(!factory_player_inventory_at(
+                std::ptr::null_mut(),
+                c"alice".as_ptr()
+            ));
+            factory_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn actions_under_transaction() {
+        unsafe {
+            let handle = factory_init();
+            let specs = [spec("main", 8), spec("craft", 9)];
+            assert!(factory_player_inventory_create(
+                handle,
+                c"alice".as_ptr(),
+                2,
+                specs.as_ptr()
+            ));
+            let mut out = FactoryPlayerActionResultPod::default();
+            // Guard: no write transaction → refuse.
+            assert!(!factory_player_inventory_action_locked(
+                handle,
+                c"alice".as_ptr(),
+                &action_pod(
+                    FACTUANTI_PLAYER_ACTION_PUT,
+                    "",
+                    -1,
+                    "main",
+                    -1,
+                    COAL_ID,
+                    3,
+                    0
+                ),
+                &mut out
+            ));
+            assert!(factory_write_transaction_begin(handle));
+            // PUT 3 coal merge/first-empty into main.
+            assert!(factory_player_inventory_action_locked(
+                handle,
+                c"alice".as_ptr(),
+                &action_pod(
+                    FACTUANTI_PLAYER_ACTION_PUT,
+                    "",
+                    -1,
+                    "main",
+                    -1,
+                    COAL_ID,
+                    3,
+                    0
+                ),
+                &mut out
+            ));
+            assert_eq!(out.status, FACTUANTI_PLAYER_STATUS_APPLIED);
+            assert_eq!(out.moved, 3);
+            assert_eq!(out.leftover, 0);
+            // TAKE 2 from main slot 0 (the identity reports what left).
+            assert!(factory_player_inventory_action_locked(
+                handle,
+                c"alice".as_ptr(),
+                &action_pod(FACTUANTI_PLAYER_ACTION_TAKE, "main", 0, "", -1, 0, 2, 0),
+                &mut out
+            ));
+            assert_eq!(out.status, FACTUANTI_PLAYER_STATUS_APPLIED);
+            assert_eq!(out.moved, 2);
+            assert_eq!(out.moved_item_id, COAL_ID);
+            // MOVE main[0] → craft[0] (atomic).
+            assert!(factory_player_inventory_action_locked(
+                handle,
+                c"alice".as_ptr(),
+                &action_pod(FACTUANTI_PLAYER_ACTION_MOVE, "main", 0, "craft", 0, 0, 1, 0),
+                &mut out
+            ));
+            assert_eq!(out.status, FACTUANTI_PLAYER_STATUS_APPLIED);
+            assert_eq!(out.moved, 1);
+            // Malformed: count 0 → INVALID.
+            assert!(factory_player_inventory_action_locked(
+                handle,
+                c"alice".as_ptr(),
+                &action_pod(
+                    FACTUANTI_PLAYER_ACTION_PUT,
+                    "",
+                    -1,
+                    "main",
+                    -1,
+                    COAL_ID,
+                    0,
+                    0
+                ),
+                &mut out
+            ));
+            assert_eq!(out.status, FACTUANTI_PLAYER_STATUS_INVALID);
+            // Unknown player → REFUSED.
+            assert!(factory_player_inventory_action_locked(
+                handle,
+                c"bob".as_ptr(),
+                &action_pod(
+                    FACTUANTI_PLAYER_ACTION_PUT,
+                    "",
+                    -1,
+                    "main",
+                    -1,
+                    COAL_ID,
+                    1,
+                    0
+                ),
+                &mut out
+            ));
+            assert_eq!(out.status, FACTUANTI_PLAYER_STATUS_REFUSED);
+            // Absent list → REFUSED.
+            assert!(factory_player_inventory_action_locked(
+                handle,
+                c"alice".as_ptr(),
+                &action_pod(
+                    FACTUANTI_PLAYER_ACTION_PUT,
+                    "",
+                    -1,
+                    "nope",
+                    -1,
+                    COAL_ID,
+                    1,
+                    0
+                ),
+                &mut out
+            ));
+            assert_eq!(out.status, FACTUANTI_PLAYER_STATUS_REFUSED);
+            // Malformed name buffer (not NUL-terminated) → INVALID.
+            let mut bad = action_pod(FACTUANTI_PLAYER_ACTION_MOVE, "main", 0, "craft", 0, 0, 1, 0);
+            bad.from_list = [b'x'; 16]; // no NUL terminator
+            assert!(factory_player_inventory_action_locked(
+                handle,
+                c"alice".as_ptr(),
+                &bad,
+                &mut out
+            ));
+            assert_eq!(out.status, FACTUANTI_PLAYER_STATUS_INVALID);
+            assert!(factory_write_transaction_end(handle));
             factory_destroy(handle);
         }
     }

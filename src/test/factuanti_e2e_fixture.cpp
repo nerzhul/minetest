@@ -382,6 +382,16 @@ void FactuantiE2ETestServer::removeTestPlayer(const std::string &name)
 	m_env->removeRemovedObjects();
 }
 
+void FactuantiE2ETestServer::markPlayerForInventoryReconcile(
+		const std::string &name)
+{
+	if (!m_server)
+		return;
+	// The join-path mark (the friend access Server grants): the drain
+	// (Server::reconcilePendingPlayerInventories) consumes it.
+	m_server->m_pending_inventory_reconciles.push_back(name);
+}
+
 void FactuantiE2ETestServer::setFormspecState(session_t peer_id,
 		const std::string &formname)
 {

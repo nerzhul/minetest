@@ -17,11 +17,23 @@
 // 3 exit criteria.
 
 pub mod belt;
+// Container content store (inventory-rust-authority Increment 1, amendment
+// A1). Staged ahead of its consumer: the container FFI family (increment
+// 1c) lands the read/lifecycle/apply entries that consume this surface. The
+// allow is removed once 1c consumes it (lib.rs world_storage precedent).
+#[allow(dead_code)]
+pub mod container;
 pub mod delta;
 pub mod fluid;
 pub mod guidance;
 pub mod logistics;
 mod machine;
+// Player inventory store (inventory-rust-authority Increment 2, amendment
+// A2). Staged ahead of its consumer: the 2b routing + the load-path hook
+// consume the action/seed/read surface through the FFI family. The allow is
+// removed once the surface is consumed (container/world_storage precedent).
+#[allow(dead_code)]
+pub mod player_inventory;
 pub mod power;
 pub mod quests;
 mod recipe;
@@ -30,10 +42,12 @@ mod recipe;
 pub mod persistence;
 
 pub use belt::*;
+pub use container::*;
 pub use delta::*;
 pub use fluid::*;
 pub use logistics::*;
 pub use machine::*;
+pub use player_inventory::*;
 pub use power::*;
 pub use recipe::*;
 
@@ -173,6 +187,17 @@ pub struct FactorySim {
     machines_by_chunk: HashMap<ChunkPos, Vec<BlockPos>>,
     pub(crate) belts: HashMap<BlockPos, Belt>,
     belts_by_chunk: HashMap<ChunkPos, Vec<BlockPos>>,
+    /// Rust-authoritative container content store (inventory-rust-authority
+    /// plan, amendment A1): the non-machine `has_inventory` nodes
+    /// (`factuanti:chest` and friends). The native `NodeMetadata` inventories
+    /// of these nodes are transport mirrors rebuilt from this store — never a
+    /// second authority. Machines keep their inventories in `Machine`.
+    pub(crate) containers: HashMap<BlockPos, Container>,
+    /// Rust-authoritative player inventories (inventory-rust-authority
+    /// Increment 2, amendment A2): the engine's `RemotePlayer::inventory` is
+    /// the transport mirror; this store (keyed by the canonical player name)
+    /// decides the content and survives the restart in `factuanti.db`.
+    pub(crate) player_inventories: HashMap<String, PlayerInventory>,
     /// Power grid manager (phase 4).
     power_grid: PowerGridManager,
     /// Fluid network manager (phase 4b).
@@ -258,6 +283,8 @@ impl FactorySim {
             machines_by_chunk: HashMap::new(),
             belts: HashMap::new(),
             belts_by_chunk: HashMap::new(),
+            containers: HashMap::new(),
+            player_inventories: HashMap::new(),
             power_grid: PowerGridManager::new(),
             fluid_grid: FluidGridManager::new(),
             logistics: LogisticsManager::new(),
@@ -331,6 +358,296 @@ impl FactorySim {
         }
     }
 
+    // Container management (main thread only) — the Rust-authoritative
+    // content store for the non-machine `has_inventory` nodes (amendment A1).
+    // The FFI lifecycle entries (Increment 1c) own the placement/removal
+    // discipline; snapshot restore inserts directly. Staged: the container
+    // FFI family (1c) consumes these entries — remove the allows then.
+
+    /// True when a container exists at `pos`.
+    #[allow(dead_code)] // Increment 1c FFI lifecycle
+    pub fn container_at(&self, pos: BlockPos) -> bool {
+        self.containers.contains_key(&pos)
+    }
+
+    /// Immutable access to the authoritative container content.
+    #[allow(dead_code)] // Increment 1c FFI read
+    pub fn get_container(&self, pos: BlockPos) -> Option<&Container> {
+        self.containers.get(&pos)
+    }
+
+    /// Mutable access. Callers that mutate through it own the generation
+    /// discipline (`bump_generation` on a real divergence — the 1c apply
+    /// entries mirror the `seed_machine_inventories` no-op-bump rule).
+    #[allow(dead_code)] // Increment 1c FFI apply
+    pub fn get_container_mut(&mut self, pos: BlockPos) -> Option<&mut Container> {
+        self.containers.get_mut(&pos)
+    }
+
+    /// Create the container for a placed node: the lists are created
+    /// idempotently with their registry sizes (`(name, size)` pairs, in the
+    /// native `input`/`output` convention). False when a container already
+    /// exists at `pos` — placement is once per node; a stale container of a
+    /// removed node is cleaned through `remove_container`. Also false when a
+    /// MACHINE owns the position (machine lists live in `Machine` — the
+    /// container store never double-owns a position).
+    #[allow(dead_code)] // Increment 1c FFI lifecycle
+    pub fn create_container(&mut self, pos: BlockPos, lists: &[(&str, usize)]) -> bool {
+        if self.containers.contains_key(&pos) || self.machines.contains_key(&pos) {
+            return false;
+        }
+        let mut container = Container::new();
+        for (name, size) in lists {
+            container.ensure_list(name, *size);
+        }
+        self.containers.insert(pos, container);
+        self.bump_generation();
+        true
+    }
+
+    /// Remove the container (node dug or replaced). False when absent.
+    #[allow(dead_code)] // Increment 1c FFI lifecycle
+    pub fn remove_container(&mut self, pos: BlockPos) -> bool {
+        let removed = self.containers.remove(&pos).is_some();
+        if removed {
+            self.bump_generation();
+        }
+        removed
+    }
+
+    /// Player action against the authoritative container content (roadmap
+    /// amendment A1, Increment 1f): ONE call validates and applies against
+    /// the store that owns the position — the machine `[ItemStack; 4]`
+    /// arrays or the container lists. The native stores are transport
+    /// mirrors; this is the sole content authority.
+    ///
+    /// Validation is fail-closed: a malformed action (unknown code, zero or
+    /// oversized count/wear, registry-unknown PUT item, incompatible
+    /// addressing) is INVALID and mutates nothing; an absent store/list/slot
+    /// is REFUSED. The content rules are the slot functions in container.rs
+    /// (single source, shared with the machine arrays). A real mutation
+    /// bumps the generation; a no-op (empty-source take) does not.
+    pub fn apply_container_action(
+        &mut self,
+        pos: BlockPos,
+        action: &ContainerAction,
+    ) -> ContainerActionResult {
+        let mut result = ContainerActionResult::default();
+        let list_ok = |l: i32| (0..=1).contains(&l);
+        if action.count == 0
+            || action.count > u16::MAX as u32
+            || action.wear > u16::MAX as u32
+            || !matches!(
+                action.action,
+                ContainerAction::TAKE | ContainerAction::PUT | ContainerAction::MOVE
+            )
+        {
+            result.status = ContainerActionResult::INVALID;
+            return result;
+        }
+        match action.action {
+            ContainerAction::TAKE => {
+                if !list_ok(action.from_list) || action.from_slot < 0 {
+                    result.status = ContainerActionResult::INVALID;
+                    return result;
+                }
+            }
+            ContainerAction::PUT => {
+                let item_known = u16::try_from(action.item_id)
+                    .map(|id| stack_limit(id) > 0)
+                    .unwrap_or(false);
+                if action.from_list != -1
+                    || !list_ok(action.to_list)
+                    || action.to_slot < -1
+                    || !item_known
+                {
+                    result.status = ContainerActionResult::INVALID;
+                    return result;
+                }
+            }
+            ContainerAction::MOVE => {
+                if !list_ok(action.from_list)
+                    || action.from_slot < 0
+                    || !list_ok(action.to_list)
+                    || action.to_slot < -1
+                {
+                    result.status = ContainerActionResult::INVALID;
+                    return result;
+                }
+            }
+            _ => {
+                result.status = ContainerActionResult::INVALID;
+                return result;
+            }
+        }
+        let count = action.count as u16;
+        let mutated = if let Some(machine) = self.machines.get_mut(&pos) {
+            let r = apply_machine_action(machine, action, count);
+            result = r;
+            r.moved > 0
+        } else if let Some(container) = self.containers.get_mut(&pos) {
+            let r = apply_container_store_action(container, action, count);
+            result = r;
+            r.moved > 0
+        } else {
+            result.status = ContainerActionResult::REFUSED;
+            false
+        };
+        if mutated {
+            self.bump_generation();
+        }
+        result
+    }
+
+    // Player inventory lifecycle (Increment 2, amendment A2) — the
+    // Rust-authoritative store keyed by the canonical player name. The 2b
+    // load-path hook creates the store (bootstrap: seed from the native
+    // inventory once); routed actions apply against it; the native mirror
+    // (`RemotePlayer::inventory`) is rebuilt by the C++ adapter, never the
+    // decider.
+
+    /// True when a player inventory store exists for `player_key`.
+    pub fn player_inventory_at(&self, player_key: &str) -> bool {
+        self.player_inventories.contains_key(player_key)
+    }
+
+    /// Immutable access to the authoritative player inventory.
+    pub fn get_player_inventory(&self, player_key: &str) -> Option<&PlayerInventory> {
+        self.player_inventories.get(player_key)
+    }
+
+    /// Create the authoritative inventory for a player (bootstrap / 2b load
+    /// hook): the lists are created with their engine shapes (`(name, size)`
+    /// pairs — `main` 32, `craft` 9, `craftpreview` 1, `craftresult` 1 plus
+    /// any detached lists). False when a store already exists — the
+    /// authority is never replaced after the first touch.
+    pub fn create_player_inventory(&mut self, player_key: &str, lists: &[(&str, usize)]) -> bool {
+        if self.player_inventories.contains_key(player_key) {
+            return false;
+        }
+        let mut inventory = PlayerInventory::new();
+        for (name, size) in lists {
+            inventory.ensure_list(name, *size);
+        }
+        self.player_inventories
+            .insert(player_key.to_string(), inventory);
+        self.bump_generation();
+        true
+    }
+
+    /// Seed one list's slots — the bootstrap: the C++ adapter pushes the
+    /// native contents ONCE (before any authority touch). Overwrites the
+    /// given slots of an existing list; false when the store or list is
+    /// absent or the shape mismatches (fail closed, never resize).
+    pub fn seed_player_inventory(
+        &mut self,
+        player_key: &str,
+        list_name: &str,
+        slots: &[ItemStack],
+    ) -> bool {
+        let Some(inventory) = self.player_inventories.get_mut(player_key) else {
+            return false;
+        };
+        let Some(list) = inventory.get_list_mut(list_name) else {
+            return false;
+        };
+        if slots.len() != list.len() {
+            return false;
+        }
+        list.slots.copy_from_slice(slots);
+        self.bump_generation();
+        true
+    }
+
+    /// Player action against the authoritative player inventory (roadmap
+    /// amendment A2, Increment 2b): ONE call validates and applies against
+    /// the player's store.
+    ///
+    /// Validation is fail-closed: a malformed action (unknown code, zero or
+    /// oversized count/wear, registry-unknown PUT item, incompatible
+    /// addressing) is INVALID and mutates nothing; an absent store/list/slot
+    /// is REFUSED. The content rules are the shared slot functions
+    /// (container.rs — the same limits/wear rules as containers). A real
+    /// mutation bumps the generation; a no-op (empty-source take) does not.
+    pub fn apply_player_action(
+        &mut self,
+        player_key: &str,
+        action: &PlayerInventoryAction,
+    ) -> PlayerActionResult {
+        let mut result = PlayerActionResult::default();
+        if action.action == PlayerInventoryAction::CLEAR {
+            // Increment 3b-iv: CLEAR carries no stack (it empties a whole
+            // list) — only the list address matters; count/wear/to_* are
+            // irrelevant, so the stack-field validation below is bypassed
+            // (an already-empty list stays a valid no-op).
+            if action.from_list.is_empty() {
+                result.status = PlayerActionResult::INVALID;
+                return result;
+            }
+        } else if action.count == 0
+            || action.count > u16::MAX as u32
+            || action.wear > u16::MAX as u32
+            || !matches!(
+                action.action,
+                PlayerInventoryAction::TAKE
+                    | PlayerInventoryAction::PUT
+                    | PlayerInventoryAction::MOVE
+            )
+        {
+            result.status = PlayerActionResult::INVALID;
+            return result;
+        }
+        match action.action {
+            PlayerInventoryAction::TAKE => {
+                if action.from_list.is_empty() || action.from_slot < 0 {
+                    result.status = PlayerActionResult::INVALID;
+                    return result;
+                }
+            }
+            PlayerInventoryAction::PUT => {
+                let item_known = u16::try_from(action.item_id)
+                    .map(|id| stack_limit(id) > 0)
+                    .unwrap_or(false);
+                if !action.from_list.is_empty()
+                    || action.to_list.is_empty()
+                    || action.to_slot < -1
+                    || !item_known
+                {
+                    result.status = PlayerActionResult::INVALID;
+                    return result;
+                }
+            }
+            PlayerInventoryAction::MOVE => {
+                if action.from_list.is_empty()
+                    || action.from_slot < 0
+                    || action.to_list.is_empty()
+                    || action.to_slot < -1
+                {
+                    result.status = PlayerActionResult::INVALID;
+                    return result;
+                }
+            }
+            PlayerInventoryAction::CLEAR => {
+                // Validated above (from_list non-empty); no stack fields.
+            }
+            _ => {
+                result.status = PlayerActionResult::INVALID;
+                return result;
+            }
+        }
+        let Some(inventory) = self.player_inventories.get_mut(player_key) else {
+            result.status = PlayerActionResult::REFUSED;
+            return result;
+        };
+        let r = apply_player_store_action(inventory, action, action.count as u16);
+        let mutated = r.moved > 0;
+        result = r;
+        if mutated {
+            self.bump_generation();
+        }
+        result
+    }
+
     pub fn set_machine_recipe(&mut self, pos: BlockPos, recipe_id: u16) -> bool {
         let Some(machine_type) = self.machines.get(&pos).map(|m| m.machine_type) else {
             return false;
@@ -356,6 +673,35 @@ impl FactorySim {
         machine.progress = 0;
         self.bump_generation();
         true
+    }
+
+    /// predict: match the player's craft grid against the approved shapeless
+    /// set (READ-ONLY). No store → `REFUSED_NO_INVENTORY`.
+    pub fn player_craft_predict(&self, player_key: &str) -> CraftOutcome {
+        match self.player_inventories.get(player_key) {
+            Some(inventory) => craft_predict(inventory),
+            None => CraftOutcome {
+                status: craft_status::REFUSED_NO_INVENTORY,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// apply: ONE craft iteration over the player's store (re-match + the
+    /// craftresult[0] full-fit gate + consume + add). Bumps the generation
+    /// when a craft executed. No store → `REFUSED_NO_INVENTORY`.
+    pub fn player_craft_apply(&mut self, player_key: &str) -> CraftOutcome {
+        let Some(inventory) = self.player_inventories.get_mut(player_key) else {
+            return CraftOutcome {
+                status: craft_status::REFUSED_NO_INVENTORY,
+                ..Default::default()
+            };
+        };
+        let out = craft_apply(inventory);
+        if out.crafted > 0 {
+            self.bump_generation();
+        }
+        out
     }
 
     /// Adds an item to a machine's input inventory.
@@ -1278,15 +1624,21 @@ impl FactorySim {
             .map(|n| (n.fluid_type, n.volume, n.capacity))
     }
 
-    /// Synchronises a machine's inventories from the C++ view (node
-    /// metadata -> Rust, phase 5). Replaces the input/output arrays with the
-    /// provided stacks (slots beyond the provided slice are emptied).
-    /// Returns false if the machine does not exist.
+    /// Writes the given stacks into a machine's authoritative inventories
+    /// (slots beyond the provided slice are emptied). Returns false if the
+    /// machine does not exist.
     ///
-    /// NOTE: the C++ only calls this on nodes whose deltas have already been
-    /// applied (pollAndApplyDeltas before the refresh) — the metadata view
-    /// is therefore up to date, no item-resurrection window.
-    pub fn sync_machine_inventories(
+    /// Consumers: the test-only seed FFI entry (the C++ tests seed machine
+    /// state for the batch runs) and the sim tests. The production
+    /// native→sim sync direction is retired (inventory-rust-authority
+    /// amendment A1): container content is decided by the Rust store —
+    /// routed player actions and drained batches — and the native lists are
+    /// transport mirrors rebuilt from it.
+    ///
+    /// Generation rule: a real divergence bumps; a no-op write does not
+    /// (the former ~2 Hz refresh rationale — the bump rule itself survives
+    /// with the seed consumers).
+    pub fn seed_machine_inventories(
         &mut self,
         pos: BlockPos,
         input: &[ItemStack],
@@ -1406,14 +1758,17 @@ impl FactorySim {
     ) -> Result<Vec<persistence::snapshot_payload::SectionData>, persistence::PersistenceError>
     {
         use persistence::sections::{
-            BeltItemRecord, BeltRecord, BeltsLogisticsSection, FluidRecord, FluidSection,
-            LogisticsRecord, MachineRecord, MachinesSection, NextIntentIdSection, PowerRecord,
-            PowerSection, ProgressionSection, StatisticsSection,
+            BeltItemRecord, BeltRecord, BeltsLogisticsSection, ContainerListRecord,
+            ContainerRecord, ContainersSection, FluidRecord, FluidSection, LogisticsRecord,
+            MachineRecord, MachinesSection, NextIntentIdSection, PlayerInventoriesSection,
+            PlayerInventoryRecord, PlayerListRecord, PowerRecord, PowerSection, ProgressionSection,
+            SlotRecord, StatisticsSection, PLAYER_INVENTORIES_SECTION_VERSION,
         };
         use persistence::snapshot_payload::{
-            SectionData, SECTION_BELTS_LOGISTICS, SECTION_FLUID, SECTION_MACHINE_OWNERS,
-            SECTION_MACHINE_PROGRESS, SECTION_NEXT_INTENT_ID, SECTION_POWER, SECTION_PROGRESSION,
-            SECTION_QUESTS, SECTION_STATISTICS,
+            SectionData, SECTION_BELTS_LOGISTICS, SECTION_CONTAINERS, SECTION_FLUID,
+            SECTION_MACHINE_OWNERS, SECTION_MACHINE_PROGRESS, SECTION_NEXT_INTENT_ID,
+            SECTION_PLAYER_INVENTORIES, SECTION_POWER, SECTION_PROGRESSION, SECTION_QUESTS,
+            SECTION_STATISTICS,
         };
 
         let mut sections = Vec::new();
@@ -1431,8 +1786,16 @@ impl FactorySim {
                 state: m.state as u32,
                 progress: m.progress,
                 recipe_id: m.recipe_id,
-                input: m.input.map(|s| (s.item_id, s.count)),
-                output: m.output.map(|s| (s.item_id, s.count)),
+                input: m.input.map(|s| SlotRecord {
+                    item_id: s.item_id,
+                    count: s.count,
+                    wear: s.wear,
+                }),
+                output: m.output.map(|s| SlotRecord {
+                    item_id: s.item_id,
+                    count: s.count,
+                    wear: s.wear,
+                }),
                 miner_target_item: m.miner_target_item,
                 miner_ore_remaining: m.miner_ore_remaining,
                 miner_ore_purity: m.miner_ore_purity,
@@ -1442,6 +1805,78 @@ impl FactorySim {
             section_id: SECTION_MACHINE_PROGRESS,
             version: persistence::sections::MACHINES_SECTION_VERSION,
             bytes: MachinesSection { machines }.canonical_bytes()?,
+        });
+
+        // Section 10: container content — the Rust-authoritative store for
+        // the non-machine `has_inventory` nodes (inventory-rust-authority
+        // amendment A1). The native NodeMetadata inventories of these nodes
+        // are transport mirrors rebuilt from this section, never a second
+        // authority.
+        let containers: Vec<ContainerRecord> = self
+            .containers
+            .iter()
+            .map(|(pos, container)| ContainerRecord {
+                x: pos.x,
+                y: pos.y,
+                z: pos.z,
+                lists: container
+                    .lists
+                    .iter()
+                    .map(|list| ContainerListRecord {
+                        name: list.name.clone(),
+                        slots: list
+                            .slots
+                            .iter()
+                            .map(|s| SlotRecord {
+                                item_id: s.item_id,
+                                count: s.count,
+                                wear: s.wear,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        sections.push(SectionData {
+            section_id: SECTION_CONTAINERS,
+            version: persistence::sections::CONTAINERS_SECTION_VERSION,
+            bytes: ContainersSection { containers }.canonical_bytes()?,
+        });
+
+        // Section 11: player inventories — the Rust-authoritative player
+        // content (inventory-rust-authority amendment A2). The engine's
+        // RemotePlayer::inventory is the transport mirror; this section is
+        // what survives the restart.
+        let player_records: Vec<PlayerInventoryRecord> = self
+            .player_inventories
+            .iter()
+            .map(|(key, inventory)| PlayerInventoryRecord {
+                player_key: key.clone(),
+                lists: inventory
+                    .lists
+                    .iter()
+                    .map(|list| PlayerListRecord {
+                        name: list.name.clone(),
+                        slots: list
+                            .slots
+                            .iter()
+                            .map(|s| SlotRecord {
+                                item_id: s.item_id,
+                                count: s.count,
+                                wear: s.wear,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        sections.push(SectionData {
+            section_id: SECTION_PLAYER_INVENTORIES,
+            version: PLAYER_INVENTORIES_SECTION_VERSION,
+            bytes: PlayerInventoriesSection {
+                players: player_records,
+            }
+            .canonical_bytes()?,
         });
 
         // Section 2: belts + physical logistics in-transit state (native
@@ -1619,13 +2054,14 @@ impl FactorySim {
         sections: &[persistence::snapshot_payload::SectionData],
     ) -> Result<PersistenceRestoreReport, persistence::PersistenceError> {
         use persistence::sections::{
-            BeltsLogisticsSection, FluidSection, MachinesSection, NextIntentIdSection,
-            PowerSection, ProgressionSection, StatisticsSection,
+            BeltsLogisticsSection, ContainersSection, FluidSection, MachinesSection,
+            NextIntentIdSection, PlayerInventoriesSection, PowerSection, ProgressionSection,
+            StatisticsSection,
         };
         use persistence::snapshot_payload::{
-            SECTION_BELTS_LOGISTICS, SECTION_FLUID, SECTION_MACHINE_OWNERS,
-            SECTION_MACHINE_PROGRESS, SECTION_NEXT_INTENT_ID, SECTION_POWER, SECTION_PROGRESSION,
-            SECTION_QUESTS, SECTION_STATISTICS,
+            SECTION_BELTS_LOGISTICS, SECTION_CONTAINERS, SECTION_FLUID, SECTION_MACHINE_OWNERS,
+            SECTION_MACHINE_PROGRESS, SECTION_NEXT_INTENT_ID, SECTION_PLAYER_INVENTORIES,
+            SECTION_POWER, SECTION_PROGRESSION, SECTION_QUESTS, SECTION_STATISTICS,
         };
 
         let mut report = PersistenceRestoreReport::default();
@@ -1647,13 +2083,15 @@ impl FactorySim {
                             y: record.y,
                             z: record.z,
                         };
-                        let input: [ItemStack; 4] = record.input.map(|(id, cnt)| ItemStack {
-                            item_id: id,
-                            count: cnt,
+                        let input: [ItemStack; 4] = record.input.map(|slot| ItemStack {
+                            item_id: slot.item_id,
+                            count: slot.count,
+                            wear: slot.wear,
                         });
-                        let output: [ItemStack; 4] = record.output.map(|(id, cnt)| ItemStack {
-                            item_id: id,
-                            count: cnt,
+                        let output: [ItemStack; 4] = record.output.map(|slot| ItemStack {
+                            item_id: slot.item_id,
+                            count: slot.count,
+                            wear: slot.wear,
                         });
                         if let Some(machine) = self.machines.get_mut(&pos) {
                             machine.state = state;
@@ -1683,6 +2121,60 @@ impl FactorySim {
                         }
                     }
                     self.rebuild_chunk_indexes();
+                }
+                SECTION_CONTAINERS => {
+                    let containers = ContainersSection::from_canonical_bytes(&section.bytes)?;
+                    for record in containers.containers {
+                        let pos = BlockPos {
+                            x: record.x,
+                            y: record.y,
+                            z: record.z,
+                        };
+                        let mut container = Container::new();
+                        for list_record in record.lists {
+                            let mut slots = Vec::with_capacity(list_record.slots.len());
+                            for s in list_record.slots {
+                                slots.push(ItemStack {
+                                    item_id: s.item_id,
+                                    count: s.count,
+                                    wear: s.wear,
+                                });
+                            }
+                            container.lists.push(ContainerList {
+                                name: list_record.name,
+                                slots,
+                            });
+                        }
+                        // Complete poststate: idempotent overwrite, never
+                        // duplication (the §4.6 delta rule).
+                        self.containers.insert(pos, container);
+                        report.containers_applied += 1;
+                    }
+                }
+                SECTION_PLAYER_INVENTORIES => {
+                    let player_inventories =
+                        PlayerInventoriesSection::from_canonical_bytes(&section.bytes)?;
+                    for record in player_inventories.players {
+                        let mut inventory = PlayerInventory::new();
+                        for list_record in record.lists {
+                            let mut slots = Vec::with_capacity(list_record.slots.len());
+                            for s in list_record.slots {
+                                slots.push(ItemStack {
+                                    item_id: s.item_id,
+                                    count: s.count,
+                                    wear: s.wear,
+                                });
+                            }
+                            inventory.lists.push(PlayerList {
+                                name: list_record.name,
+                                slots,
+                            });
+                        }
+                        // Complete poststate: idempotent overwrite, never
+                        // duplication (the §4.6 delta rule).
+                        self.player_inventories.insert(record.player_key, inventory);
+                        report.player_inventories_applied += 1;
+                    }
                 }
                 SECTION_BELTS_LOGISTICS => {
                     let belts_logistics =
@@ -2127,6 +2619,7 @@ impl FactorySim {
                 post_output[slot] = ItemStack {
                     item_id: machine.miner_target_item,
                     count: yield_units as u16,
+                    wear: 0,
                 };
                 placed = true;
             }
@@ -2860,6 +3353,8 @@ pub struct PersistenceRestoreReport {
     pub machines_applied: usize,
     pub machines_created: usize,
     pub machines_skipped: usize,
+    pub containers_applied: usize,
+    pub player_inventories_applied: usize,
     pub belts_applied: usize,
     pub belts_created: usize,
     pub logistics_applied: usize,

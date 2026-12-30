@@ -390,10 +390,14 @@ function core.item_pickup(itemstack, picker, pointed_thing, ...)
 		end
 	end
 
-	-- Pick up item
-	local inv = picker and picker:get_inventory()
-	if inv then
-		return inv:add_item("main", itemstack)
+	-- Pick up item through the Rust-backed bridge (Rust decides the
+	-- placement). A non-player picker does not pick up — the stack stays in
+	-- the world.
+	if picker then
+		local name = picker:get_player_name()
+		if name and name ~= "" then
+			return core.add_item_to_player(name, itemstack)
+		end
 	end
 	return itemstack
 end

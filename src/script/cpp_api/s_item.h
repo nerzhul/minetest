@@ -38,9 +38,9 @@ public:
 	bool item_OnSecondaryUse(std::optional<ItemStack> &item,
 			ServerActiveObject *user, const PointedThing &pointed);
 	bool item_OnCraft(ItemStack &item, ServerActiveObject *user,
-			const InventoryList *old_craft_grid, const InventoryLocation &craft_inv);
+			const InventoryList *old_craft_grid);
 	bool item_CraftPredict(ItemStack &item, ServerActiveObject *user,
-			const InventoryList *old_craft_grid, const InventoryLocation &craft_inv);
+			const InventoryList *old_craft_grid);
 
 	/// Whether `pos` is protected against player `name`. Mirrors the Lua
 	/// core.is_protected() call made by core.item_place_node, so the native

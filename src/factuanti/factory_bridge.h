@@ -247,9 +247,181 @@ struct SimDeltaPod {
 };
 
 /// Stack d'items (miroir de sim::machine::ItemStack).
+/// ABI: keep in lockstep with the Rust `ItemStack` (repr(C)) — the wear
+/// field landed with the inventory-rust-authority increment 1 (Q6).
 struct SimItemStackPod {
 	uint16_t item_id;
 	uint16_t count;
+	uint16_t wear;
+};
+
+// === Container content FFI (inventory-rust-authority Increment 1c) ==========
+//
+// The Rust store is the SOLE authority for container content (roadmap
+// amendment A1). Every struct below ABI-mirrors its Rust counterpart in
+// `factory_rust/src/types.rs` — the static_asserts in test_factuanti.cpp
+// pin the sizes; keep both sides in lockstep.
+
+// Container action codes (FactoryContainerActionPod::action).
+constexpr uint32_t FACTUANTI_CONTAINER_ACTION_TAKE = 0;
+// Player-side source → container (the C++ supplies the source stack).
+constexpr uint32_t FACTUANTI_CONTAINER_ACTION_PUT = 1;
+// Container list → container list.
+constexpr uint32_t FACTUANTI_CONTAINER_ACTION_MOVE = 2;
+
+// Container apply result statuses (FactoryContainerActionResultPod::status).
+// APPLIED may carry a partial `moved` (the capacity rule); REFUSED means the
+// addressed container/list/slot does not exist; INVALID means the action is
+// malformed (never guessed).
+constexpr uint32_t FACTUANTI_CONTAINER_STATUS_APPLIED = 0;
+constexpr uint32_t FACTUANTI_CONTAINER_STATUS_REFUSED = 1;
+constexpr uint32_t FACTUANTI_CONTAINER_STATUS_INVALID = 2;
+
+/// One authoritative container slot as read from the Rust store. The mirror
+/// rebuild maps `item_id` to the native item name through `factory_item_name`.
+struct FactoryContainerSlotPod {
+	uint32_t item_id;
+	uint32_t count;
+	uint32_t wear;
+};
+
+/// Container list layout in STORE order: list count and sizes, index
+/// 0 = "input", 1 = "output" (the native convention — the same selector the
+/// batch transfer fields use). A machine reads as its fixed sim-side lists
+/// (4/4); the caller reads with the NATIVE list size.
+struct FactoryContainerInfoPod {
+	uint32_t list_count;
+	uint32_t sizes[2];
+};
+
+/// One list spec of the container-create entry: `list_index` (0 = "input",
+/// 1 = "output") and its `size` in slots (1..=65535; 0 refuses).
+struct FactoryContainerListSpecPod {
+	uint32_t list_index;
+	uint32_t size;
+};
+
+/// A player action against a Rust-authoritative container (Increment 1f).
+/// Transfer-field contract (mirrors `FactoryBatchOpPod`): `from_list` /
+/// `to_list` select the container lists (0 = "input", 1 = "output");
+/// `from_slot` / `to_slot` are -1 = first fitting/empty (merge rule),
+/// >= 0 = exact (out-of-range refuses, never clamps). `from_list == -1`
+/// marks a player-side source (PUT): `item_id`/`count`/`wear` then carry the
+/// source stack (the player store stays native until Increment 2).
+struct FactoryContainerActionPod {
+	uint32_t action;
+	int32_t from_list;
+	int32_t from_slot;
+	int32_t to_list;
+	int32_t to_slot;
+	uint32_t item_id;
+	uint32_t count;
+	uint32_t wear;
+};
+
+/// The result of a container action apply. `moved` is the ACTUAL moved count
+/// (never the request); `leftover` is the PUT amount that did not fit (the
+/// caller returns it to the player's native store); `moved_item_id` /
+/// `moved_wear` identify what left the container (TAKE/MOVE).
+struct FactoryContainerActionResultPod {
+	uint32_t status;
+	uint32_t moved;
+	uint32_t moved_item_id;
+	uint32_t moved_wear;
+	uint32_t leftover;
+};
+
+// === Player inventory FFI (inventory-rust-authority Increment 2a) ==========
+//
+// The Rust store is the SOLE authority for player inventory content (roadmap
+// amendment A2): the engine's `RemotePlayer::inventory` is the transport
+// mirror. Every struct below ABI-mirrors its Rust counterpart in
+// `factory_rust/src/types.rs` — the static_asserts in test_factuanti.cpp and
+// the Rust `player_pod_layout` test pin the sizes; keep both in lockstep.
+
+// Player action codes (FactoryPlayerActionPod::action).
+constexpr uint32_t FACTUANTI_PLAYER_ACTION_TAKE = 0;
+// Extract from the player list (the caller re-inserts the stack elsewhere —
+// a container take under one transaction — or drops it).
+constexpr uint32_t FACTUANTI_PLAYER_ACTION_PUT = 1;
+// Insert the external source stack into the player list.
+constexpr uint32_t FACTUANTI_PLAYER_ACTION_MOVE = 2;
+// Move within the player's lists (atomic).
+
+// Player apply result statuses (FactoryPlayerActionResultPod::status).
+// APPLIED may carry a partial `moved` (the capacity rule); REFUSED means the
+// addressed player/list/slot does not exist; INVALID means the action itself
+// is malformed (unknown code, zero/oversized count, registry-unknown PUT
+// item, incompatible addressing).
+constexpr uint32_t FACTUANTI_PLAYER_STATUS_APPLIED = 0;
+constexpr uint32_t FACTUANTI_PLAYER_STATUS_REFUSED = 1;
+constexpr uint32_t FACTUANTI_PLAYER_STATUS_INVALID = 2;
+
+/// One player action against the authoritative player inventory (Increment
+/// 2b). The lists are addressed BY NAME (NUL-terminated, the engine's
+/// dynamic list names — `main`, `craft`, `craftpreview`, `craftresult`,
+/// detached lists); a buffer that is not NUL-terminated within its 16 bytes
+/// fails closed (INVALID). A slot of -1 is the merge/first-empty rule, >= 0
+/// is exact (out-of-range refuses, never clamps).
+struct FactoryPlayerActionPod {
+	uint32_t action;
+	uint8_t from_list[16];
+	int32_t from_slot;
+	uint8_t to_list[16];
+	int32_t to_slot;
+	uint32_t item_id; // PUT: the external source stack identity.
+	uint32_t count;
+	uint32_t wear;
+};
+
+/// The result of a player action apply. `moved` is the ACTUAL moved count;
+/// `leftover` is the PUT amount that did not fit; `moved_item_id` /
+/// `moved_wear` identify what left the source (TAKE/MOVE); `swapped` is 1
+/// when the MOVE executed the engine's exact-slot swap rule (the FULL stacks
+/// were exchanged — `moved` then carries the full source stack count), 0
+/// otherwise (Increment 2b).
+struct FactoryPlayerActionResultPod {
+	uint32_t status;
+	uint32_t moved;
+	uint32_t moved_item_id;
+	uint32_t moved_wear;
+	uint32_t leftover;
+	uint32_t swapped;
+};
+
+/// One list spec of the player-inventory create bootstrap: the list `name`
+/// (NUL-terminated, 16 bytes) and its `size` in slots (1..=65535; 0 refuses —
+/// a player inventory without lists is not an inventory).
+struct FactoryPlayerListSpecPod {
+	uint8_t name[16];
+	uint32_t size;
+};
+
+// Player craft result statuses (FactoryPlayerCraftResultPod::status). These
+// mirror the Rust-side `craft_status` exactly (the FFI passes them through,
+// pinned by the `player_pod_layout` cross-check). MATCHED / NO_MATCH are the
+// predict (read-only) outcomes; APPLIED / REFUSED_* are the apply (one craft
+// iteration) outcomes.
+constexpr uint32_t FACTUANTI_CRAFT_STATUS_MATCHED = 1;
+constexpr uint32_t FACTUANTI_CRAFT_STATUS_NO_MATCH = 2;
+constexpr uint32_t FACTUANTI_CRAFT_STATUS_APPLIED = 3;
+constexpr uint32_t FACTUANTI_CRAFT_STATUS_REFUSED_NO_MATCH = 4;
+constexpr uint32_t FACTUANTI_CRAFT_STATUS_REFUSED_RESULT_FULL = 5;
+constexpr uint32_t FACTUANTI_CRAFT_STATUS_REFUSED_NO_INVENTORY = 6;
+
+/// The result of a player craft predict/apply (Increment 2b-iii).
+/// `output_item_id`/`output_count` are the matched recipe's output identity
+/// (`output_wear` is always 0 — a fresh craft); `crafted` is 1 when an apply
+/// iteration executed; `replacement_count` is always 0 (the Factuanti craft
+/// registry defines no replacement items — `craft_registration.cpp` passes
+/// empty `CraftReplacements`).
+struct FactoryPlayerCraftResultPod {
+	uint32_t status;
+	uint32_t crafted;
+	uint32_t output_item_id;
+	uint32_t output_count;
+	uint32_t output_wear;
+	uint32_t replacement_count;
 };
 
 bool factory_request_tick(FactoryHandle *handle, float dtime);
@@ -307,23 +479,125 @@ const char *factory_get_node_formspec(FactoryHandle *handle, int16_t x,
 // séparées par '\n' (le C++ sérialise le StringMap du packet).
 bool factory_handle_formspec_submit(FactoryHandle *handle, int16_t x,
 		int16_t y, int16_t z, const char *fields);
-// Synchronise les inventaires d'une machine depuis la vue C++ (buffers
-// SimItemStackPod ; item_id=0 → slot vide). Un buffer null/zero-length est
-// un slice VIDE (pas un rejet) : une machine sans liste native d'un côté
-// (le générateur charbon n'a que la liste "input" — pas de liste
-// "output") synchronise le côté qu'il possède et vide le miroir du côté
-// absent (native-wins).
-bool factory_sync_machine_inventories(FactoryHandle *handle, int16_t x,
-		int16_t y, int16_t z, const SimItemStackPod *input, uint32_t n_in,
-		const SimItemStackPod *output, uint32_t n_out);
-// F04 step 12 (11a §0.3:88): the canonical GUARDED mirror reconciliation —
-// synchronise the derived Rust mirrors from the ACTUAL native inventories
-// inside the same batch scope (the commit path). Requires the active
-// SimWriteTransaction (fails fast otherwise); never a second game-rules
-// authority, never an independent generation bump.
-bool factory_sync_machine_inventories_locked(FactoryHandle *handle, int16_t x,
-		int16_t y, int16_t z, const SimItemStackPod *input, uint32_t n_in,
-		const SimItemStackPod *output, uint32_t n_out);
+// Test-only seed entry (Increment 1e Stage A — inventory-rust-authority
+// amendment A1): replaces the retired native→sim sync family. The sync
+// direction is dead — the Rust store is the sole authority for container
+// content and the native lists are transport mirrors rebuilt from it. This
+// writes the given slots (SimItemStackPod buffers, ABI identical to the Rust
+// ItemStack) DIRECTLY into the sim-authoritative machine inventories;
+// production code never calls it. A null/zero-length buffer is an EMPTY
+// slice (never a rejection — the empty-side rule of the retired family: the
+// coal generator owns the "input" list only).
+bool factory_seed_machine_inventories_test_only(FactoryHandle *handle,
+		int16_t x, int16_t y, int16_t z, const SimItemStackPod *input,
+		uint32_t n_in, const SimItemStackPod *output, uint32_t n_out);
+
+// --- Container content FFI (inventory-rust-authority Increment 1c) ----------
+//
+// The Rust store is the SOLE authority for container content (roadmap
+// amendment A1): machine input/output lists and the non-machine
+// `has_inventory` nodes (`factuanti:chest`). Lifecycle entries mirror the
+// machine lifecycle guards (non-locked, like `factory_add_machine`); the
+// read and the player-action apply require the active SimWriteTransaction
+// (fail fast otherwise).
+
+// Container list layout at (x,y,z) (non-locked read; a machine reads as its
+// fixed sim-side lists 4/4). False on an invalid handle or no store.
+bool factory_container_info(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, FactoryContainerInfoPod *out_info);
+// Create the authoritative container for a placed non-machine container node
+// (chest lifecycle; a machine position refuses — never double-stored).
+// `specs`: registry sizes in the native convention (index 0/1, unique,
+// sizes 1..=65535, at least one list). Non-locked (placement lifecycle).
+bool factory_container_create(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z, uint32_t n_lists,
+		const FactoryContainerListSpecPod *specs);
+// Remove the authoritative container (node dug or replaced). False when
+// absent. Non-locked (lifecycle).
+bool factory_container_remove(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z);
+// True when an authoritative container (non-machine store) exists at (x,y,z).
+bool factory_container_at(FactoryHandle *handle, int16_t x, int16_t y,
+		int16_t z);
+// Read one list of the authoritative store at (x,y,z) into `out_slots`
+// (list_index 0 = "input", 1 = "output"; machine arrays or container lists).
+// Fills min(cap, list_len) slots and returns the filled count — read with
+// the NATIVE list size. u32::MAX: failure (null handle, no write
+// transaction, unknown position, list index outside 0/1). Requires the
+// active SimWriteTransaction.
+uint32_t factory_read_container_locked(FactoryHandle *handle, int16_t x,
+		int16_t y, int16_t z, uint32_t list_index,
+		FactoryContainerSlotPod *out_slots, uint32_t cap);
+// Player action against the authoritative container content (Increment 1f):
+// ONE guarded call validates and applies. False on guard/handle/lock
+// failure; true means the action EXECUTED and `out_result` carries the
+// outcome. `player_key` is reserved for the ownership gating the 1f routing
+// folds in. Requires the active SimWriteTransaction (the caller holds the
+// engine EnvAutoLock first — persistence.h lock order).
+bool factory_apply_container_player_action_locked(FactoryHandle *handle,
+		const char *player_key, int16_t x, int16_t y, int16_t z,
+		const FactoryContainerActionPod *action,
+		FactoryContainerActionResultPod *out_result);
+
+// --- Player inventory FFI (inventory-rust-authority Increment 2a) ----------
+//
+// The Rust store is the SOLE authority for player inventory content (roadmap
+// amendment A2): the engine's `RemotePlayer::inventory` is the transport
+// mirror. Lifecycle/bootstrap entries are non-locked (mirroring the machine
+// and container lifecycle guards); the read and the action apply require the
+// active SimWriteTransaction (fail fast otherwise).
+
+// True when a player inventory store exists for `player_key` (NUL-terminated
+// canonical key — the player name, the same scheme the guidance/ownership
+// FFI keys on). Non-locked (lifecycle query).
+bool factory_player_inventory_at(FactoryHandle *handle,
+		const char *player_key);
+// Create the authoritative inventory for a player (bootstrap / 2b load hook):
+// the lists are created with their engine shapes. False when a store already
+// exists — the authority is never replaced after the first touch — or on any
+// invalid input (empty key, zero or >64 lists, name buffer not
+// NUL-terminated or empty, size outside 1..=65535, duplicate name).
+// Non-locked (placement-lifecycle discipline).
+bool factory_player_inventory_create(FactoryHandle *handle,
+		const char *player_key, uint32_t n_lists,
+		const FactoryPlayerListSpecPod *specs);
+// Seed one list's slots — the bootstrap: the C++ adapter pushes the native
+// contents ONCE (before any authority touch). False when the store or list is
+// absent or the count mismatches the list shape (fail closed, never resize).
+// Slot fields outside 0..=65535 refuse the whole seed (fail closed).
+// Non-locked (bootstrap discipline).
+bool factory_player_inventory_seed(FactoryHandle *handle,
+		const char *player_key, const char *list_name,
+		const FactoryContainerSlotPod *slots, uint32_t n_slots);
+// Read one list of the authoritative player inventory into `out_slots` (the
+// mirror rebuild source). Fills min(cap, list_len) slots and returns the
+// filled count — read with the NATIVE list size. UINT32_MAX: failure (null
+// handle, no write transaction, unknown player, absent list, malformed
+// key/name). Requires the active SimWriteTransaction.
+uint32_t factory_player_inventory_read_locked(FactoryHandle *handle,
+		const char *player_key, const char *list_name,
+		FactoryContainerSlotPod *out_slots, uint32_t cap);
+// Player action against the authoritative player inventory (Increment 2b):
+// ONE guarded call validates and applies — the sim method owns the rules.
+// False on guard/handle/lock failure; true means the action EXECUTED and
+// `out_result` carries the outcome. Requires the active SimWriteTransaction
+// (the caller holds the engine EnvAutoLock first — persistence.h lock order).
+bool factory_player_inventory_action_locked(FactoryHandle *handle,
+		const char *player_key, const FactoryPlayerActionPod *action,
+		FactoryPlayerActionResultPod *out_result);
+
+// Player craft predict/apply (Increment 2b-iii): the Rust matcher owns the
+// shapeless match, the consume and the craftresult add. Predict is READ-ONLY
+// (the output identity feeds item_CraftPredict); apply is ONE craft iteration
+// (re-match + the craftresult[0] full-fit gate + consume + add, generation
+// bump when crafted). Both require the active SimWriteTransaction (the caller
+// holds the engine EnvAutoLock first — persistence.h lock order). False on
+// guard/handle/lock failure; true means the call ran and `out_result` carries
+// the outcome.
+bool factory_player_craft_predict_locked(FactoryHandle *handle,
+		const char *player_key, FactoryPlayerCraftResultPod *out_result);
+bool factory_player_craft_apply_locked(FactoryHandle *handle,
+		const char *player_key, FactoryPlayerCraftResultPod *out_result);
 
 // --- Guidance plan G1 : guide form build + submit decision (Rust-owned) ----
 // The guide form is gameplay UI content: Rust builds the string and decides
@@ -434,6 +708,37 @@ bool factory_dispatch_command(FactoryHandle *handle, const char *command,
 uint32_t factory_command_required_priv(const char *command, char *out,
 		uint32_t cap);
 
+// --- Increment 3a : mutation-capable command transport ---
+// Callback delivering a MUTATING command response: the base fields plus the
+// mutation report (`inventory_mutated`, `affected_player` — null when none).
+// The callback copies the strings before returning.
+// Increment 3b-i adds the two-phase /give report: `awaiting_target_bootstrap`
+// (1 when the handler parsed a target whose store is not bootstrapped yet —
+// the transport resolves + bootstraps that player and re-dispatches) and
+// `affected_player_chat` (a line to send to `affected_player`'s peer, the
+// /give receiver notification; null when none).
+typedef void (*CommandResponseMutCallback)(void *user_data, const char *chat,
+		const char *formspec, const char *formname, uint8_t inventory_mutated,
+		const char *affected_player, uint8_t awaiting_target_bootstrap,
+		const char *affected_player_chat);
+// Dispatches a MUTATING command (e.g. /giveme) to its Rust feature handler
+// under the active SimWriteTransaction (the caller holds the engine EnvAutoLock
+// first — persistence.h lock order). The caller enforces the declared privilege
+// + bootstraps the player's store BEFORE this call, then rebuilds the affected
+// mirror + re-sends the inventory from the mutation report. Returns false on a
+// null/invalid handle, a missing transaction, or bad arguments.
+bool factory_dispatch_command_mut_locked(FactoryHandle *handle,
+		const char *command, const char *args, const char *player_key,
+		uint32_t peer_id, uint32_t wield_index, void *user_data,
+		CommandResponseMutCallback callback);
+// True when `command` is a registered command (the dispatcher matches a parsed
+// chat command against the registry; unregistered commands fall through to the
+// builtin Lua chat hook).
+bool factory_command_is_registered(const char *command);
+// True when `command`'s handler mutates the sim (the transport dispatches a
+// mutating command under a transaction + rebuilds the affected mirror after).
+bool factory_command_mutates(const char *command);
+
 // --- Phase 5b : nodes logistiques (trieurs, groupeurs, répartiteurs) ---
 // logistics_type : 0=Sorter, 1=Merger, 2=Splitter. param2 : facedir du
 // node (face AVANT = sortie principale ; trieur/répartiteur : sorties
@@ -489,6 +794,9 @@ uint16_t factory_item_id_from_name(const char *name);
 // Taille de l'espace d'ids (id max + 1) : les ids sont épars (bruts 200-259,
 // gangue 260), donc factory_item_count() tronquerait les ids élevés.
 uint32_t factory_item_id_space();
+/// Stack limit for an item id — the single derived source for adapter caches
+/// (F03). Returns 0 for an unknown/gap id (0 is never a valid limit).
+uint32_t factory_item_stack_max(uint16_t item_id);
 
 // F01 : classification exacte d'un node par son nom complet — le NodeRegistry
 // Rust est l'autorité unique. Retourne le MachineType (0-9) ou 255 pour un
@@ -561,6 +869,20 @@ struct CommandResult {
 	std::string chat;
 	std::string formspec;
 	std::string formname;
+	// Increment 3a: the mutation report for a MUTATING command. `inventory_
+	// mutated` tells the caller the handler changed the player's store — it
+	// rebuilds that player's mirror + re-sends the inventory for
+	// `affected_player` (the canonical player key; empty when none).
+	bool inventory_mutated = false;
+	std::string affected_player;
+	// Increment 3b-i: the two-phase /give report. `awaiting_target_bootstrap`
+	// tells the caller the handler parsed a target whose store is not
+	// bootstrapped yet — resolve that player (online check), bootstrap their
+	// store from native, then re-dispatch. `affected_player_chat` is a line
+	// to send to `affected_player`'s peer (the /give receiver notification;
+	// empty when none).
+	bool awaiting_target_bootstrap = false;
+	std::string affected_player_chat;
 };
 
 class FactoryBridge;
@@ -794,10 +1116,83 @@ public:
 	/// Soumet des champs de formspec (lignes "key=value\n").
 	bool submitFormspecFields(v3s16 pos, const std::string &fields) const;
 
-	/// Synchronise les inventaires d'une machine depuis des buffers C++.
-	bool syncMachineInventories(v3s16 pos, const SimItemStackPod *input,
-			uint32_t n_in, const SimItemStackPod *output,
-			uint32_t n_out) const;
+	// === Container content FFI (inventory-rust-authority Increment 1c) ======
+
+	/// Container list layout at `pos` (non-locked read).
+	bool containerInfo(v3s16 pos, FactoryContainerInfoPod &out) const;
+	/// Create the authoritative container of a placed container node
+	/// (chest lifecycle; a machine position refuses).
+	bool containerCreate(v3s16 pos, const FactoryContainerListSpecPod *specs,
+			uint32_t n_lists) const;
+	/// Remove the authoritative container (the node was dug or replaced).
+	bool containerRemove(v3s16 pos) const;
+	/// True when an authoritative container exists at `pos`.
+	bool containerAt(v3s16 pos) const;
+	/// Read one list of the authoritative store (requires the active write
+	/// transaction). Returns the filled slot count or UINT32_MAX on failure.
+	uint32_t readContainerLocked(v3s16 pos, uint32_t list_index,
+			FactoryContainerSlotPod *out_slots, uint32_t cap) const;
+	/// Player action against the authoritative container content (requires
+	/// the active write transaction; the caller holds the EnvAutoLock first).
+	/// `player_key` is reserved for the ownership gating the 1f routing
+	/// folds in.
+	bool applyContainerPlayerActionLocked(v3s16 pos, const char *player_key,
+			const FactoryContainerActionPod &action,
+			FactoryContainerActionResultPod &out) const;
+
+	// === Player inventory FFI (inventory-rust-authority Increment 2a) =======
+
+	/// True when a player inventory store exists (canonical key = player
+	/// name). Non-locked (lifecycle query).
+	bool playerInventoryAt(const std::string &player_key) const;
+	/// Create the authoritative inventory for a player (bootstrap / 2b load
+	/// hook): the lists are created with their engine shapes. False when a
+	/// store already exists — the authority is never replaced after the first
+	/// touch. Non-locked.
+	bool playerInventoryCreate(const std::string &player_key,
+			const FactoryPlayerListSpecPod *specs, uint32_t n_lists) const;
+	/// Seed one list's slots — the bootstrap: push the native contents ONCE.
+	/// False when the store or list is absent or the shape mismatches.
+	/// Non-locked.
+	bool playerInventorySeed(const std::string &player_key,
+			const std::string &list_name,
+			const FactoryContainerSlotPod *slots, uint32_t n_slots) const;
+	/// Read one list of the authoritative player inventory (the mirror
+	/// rebuild source; requires the active write transaction). Returns the
+	/// filled slot count or UINT32_MAX on failure.
+	uint32_t readPlayerInventoryLocked(const std::string &player_key,
+			const std::string &list_name, FactoryContainerSlotPod *out_slots,
+			uint32_t cap) const;
+	/// Player action against the authoritative player inventory (Increment
+	/// 2b; requires the active write transaction; the caller holds the
+	/// EnvAutoLock first).
+	bool applyPlayerInventoryActionLocked(const std::string &player_key,
+			const FactoryPlayerActionPod &action,
+			FactoryPlayerActionResultPod &out) const;
+	/// Player craft predict/apply (Increment 2b-iii; require the active write
+	/// transaction; the caller holds the EnvAutoLock first). Predict is
+	/// READ-ONLY (the shapeless match output identity); apply is ONE craft
+	/// iteration (re-match + the craftresult[0] full-fit gate + consume +
+	/// add). False on guard/handle/lock failure.
+	bool craftPredictLocked(const std::string &player_key,
+			FactoryPlayerCraftResultPod &out) const;
+	bool craftApplyLocked(const std::string &player_key,
+			FactoryPlayerCraftResultPod &out) const;
+
+	// === Container node lifecycle (inventory-rust-authority Increment 1d) ===
+
+	/// Create the Rust-authoritative content store of a placed non-machine
+	/// `has_inventory` node (the chest lifecycle; machines keep their
+	/// inventories in the sim `Machine` arrays). The list sizes come from the
+	/// node registration infos (the same source `createMachineMetadata`
+	/// reads); a machine position, a node without an inventory, or an
+	/// existing container refuses (never double-stored). Non-locked
+	/// (placement lifecycle).
+	void onContainerNodePlaced(v3s16 pos, const std::string &nodename);
+	/// Remove the authoritative container store (the node was dug or
+	/// replaced). Positions without a store are silently ignored (the same
+	/// discipline as the other removal hooks). Non-locked (lifecycle).
+	void onContainerNodeRemoved(v3s16 pos);
 
 	// === Phase 5c : transport de commandes générique (F02) =================
 
@@ -815,6 +1210,21 @@ public:
 	/// Server::checkPriv() BEFORE dispatchCommand, so a priv-gated command
 	/// rejects a lacking peer before any mutation.
 	std::string commandRequiredPriv(const std::string &command) const;
+
+	/// Increment 3a: dispatch a MUTATING command under the active
+	/// SimWriteTransaction (the caller holds the engine EnvAutoLock first and
+	/// bootstraps the player's store before this call). `out` carries the
+	/// response + the mutation report (inventory_mutated / affected_player).
+	/// Returns false on a null handle, a missing transaction or bad arguments.
+	bool dispatchCommandMut(const std::string &command,
+			const std::string &args, const std::string &player_key,
+			uint32_t peer_id, uint32_t wield_index, CommandResult &out) const;
+	/// True when `command` is a registered command (the dispatcher matches a
+	/// parsed chat command against the registry).
+	bool commandIsRegistered(const std::string &command) const;
+	/// True when `command`'s handler mutates the sim (the caller dispatches it
+	/// under a transaction + rebuilds the affected mirror afterwards).
+	bool commandMutates(const std::string &command) const;
 
 	/// Un formspec factory ouvert (suivi pour le rafraîchissement périodique).
 	struct OpenFormspec {

@@ -43,7 +43,9 @@ pub enum MachineState {
     NoPower = 4,
 }
 
-/// A stack of items in a machine inventory.
+/// A stack of items in a container inventory (machine input/output lists,
+/// chest lists). ABI: mirrors the C++ `SimItemStackPod` — any field change
+/// here must land together with the C++ POD and its `static_assert`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ItemStack {
@@ -51,12 +53,18 @@ pub struct ItemStack {
     pub item_id: u16,
     /// Amount.
     pub count: u16,
+    /// Tool wear (engine semantics: 0 = pristine; 0 for non-tool items).
+    /// Carried through container round-trips so a worn tool keeps its
+    /// damage in the Rust-authoritative store (inventory-rust-authority
+    /// plan, Q6 default).
+    pub wear: u16,
 }
 
 impl ItemStack {
     pub const EMPTY: ItemStack = ItemStack {
         item_id: 0,
         count: 0,
+        wear: 0,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -211,6 +219,7 @@ pub fn reserve_outputs(
                 post[idx] = ItemStack {
                     item_id: item,
                     count: count as u16,
+                    wear: 0,
                 };
                 placed = true;
             }

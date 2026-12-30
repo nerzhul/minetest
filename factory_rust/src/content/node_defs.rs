@@ -333,6 +333,13 @@ impl NodeRegistry {
             ("factuanti:splitter", 319),
             ("factuanti:chest", 320),
             ("factuanti:tree_sapling", 321),
+            // Sand: a dig drop like stone (the terrain default `drop_item_id
+            // = -1` drops the node itself), so it IS obtainable and belongs
+            // in the unified registry — otherwise a player holding sand has
+            // an item the player store cannot represent (the write-through
+            // skips the list and the routed move reads a stale slot). The
+            // "mapgen-only" exclusion above covers water/dirt, not sand.
+            ("factuanti:sand", 322),
         ];
         for (name, id) in NODE_ITEM_IDS {
             if let Some(d) = nodes.iter_mut().find(|n| n.name == *name) {

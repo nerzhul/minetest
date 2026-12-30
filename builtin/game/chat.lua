@@ -773,86 +773,6 @@ core.register_chatcommand("mods", {
 	end,
 })
 
-local function handle_give_command(cmd, giver, receiver, stackstring)
-	core.log("action", giver .. " invoked " .. cmd
-			.. ', stackstring="' .. stackstring .. '"')
-	local itemstack = ItemStack(stackstring)
-	if itemstack:is_empty() then
-		return false, S("Cannot give an empty item.")
-	elseif (not itemstack:is_known()) or (itemstack:get_name() == "unknown") then
-		return false, S("Cannot give an unknown item.")
-	-- Forbid giving 'ignore' due to unwanted side effects
-	elseif itemstack:get_name() == "ignore" then
-		return false, S("Giving 'ignore' is not allowed.")
-	end
-	local receiverref = core.get_player_by_name(receiver)
-	if receiverref == nil then
-		return false, S("@1 is not a known player.", receiver)
-	end
-	local leftover = receiverref:get_inventory():add_item("main", itemstack)
-	local partiality
-	if leftover:is_empty() then
-		partiality = nil
-	elseif leftover:get_count() == itemstack:get_count() then
-		partiality = false
-	else
-		partiality = true
-	end
-	-- The actual item stack string may be different from what the "giver"
-	-- entered (e.g. big numbers are always interpreted as 2^16-1).
-	stackstring = itemstack:to_string()
-	local msg
-	if partiality == true then
-		msg = S("@1 partially added to inventory.", stackstring)
-	elseif partiality == false then
-		msg = S("@1 could not be added to inventory.", stackstring)
-	else
-		msg = S("@1 added to inventory.", stackstring)
-	end
-	if giver == receiver then
-		return true, msg
-	else
-		core.chat_send_player(receiver, msg)
-		local msg_other
-		if partiality == true then
-			msg_other = S("@1 partially added to inventory of @2.",
-					stackstring, receiver)
-		elseif partiality == false then
-			msg_other = S("@1 could not be added to inventory of @2.",
-					stackstring, receiver)
-		else
-			msg_other = S("@1 added to inventory of @2.",
-					stackstring, receiver)
-		end
-		return true, msg_other
-	end
-end
-
-core.register_chatcommand("give", {
-	params = S("<name> <ItemString> [<count> [<wear>]]"),
-	description = S("Give item to player"),
-	privs = {give=true},
-	func = function(name, param)
-		local toname, itemstring = string.match(param, "^([^ ]+) +(.+)$")
-		if not toname or not itemstring then
-			return false, S("Name and ItemString required.")
-		end
-		return handle_give_command("/give", name, toname, itemstring)
-	end,
-})
-
-core.register_chatcommand("giveme", {
-	params = S("<ItemString> [<count> [<wear>]]"),
-	description = S("Give item to yourself"),
-	privs = {give=true},
-	func = function(name, param)
-		local itemstring = string.match(param, "(.+)$")
-		if not itemstring then
-			return false, S("ItemString required.")
-		end
-		return handle_give_command("/giveme", name, name, itemstring)
-	end,
-})
 
 core.register_chatcommand("spawnentity", {
 	params = S("<EntityName> [<X>,<Y>,<Z>]"),
@@ -892,27 +812,6 @@ core.register_chatcommand("spawnentity", {
 		else
 			return true, S("@1 failed to spawn.", entityname)
 		end
-	end,
-})
-
-core.register_chatcommand("pulverize", {
-	params = "",
-	description = S("Destroy item in hand"),
-	privs = {give=true},
-	func = function(name, param)
-		local player = core.get_player_by_name(name)
-		if not player then
-			core.log("error", "Unable to pulverize, no player.")
-			return false, S("Unable to pulverize, no player.")
-		end
-		local wielded_item = player:get_wielded_item()
-		if wielded_item:is_empty() then
-			return false, S("Unable to pulverize, no item in hand.")
-		end
-		core.log("action", name .. " pulverized \"" ..
-			wielded_item:get_name() .. " " .. wielded_item:get_count() .. "\"")
-		player:set_wielded_item(nil)
-		return true, S("An item was pulverized.")
 	end,
 })
 
@@ -1295,35 +1194,6 @@ core.register_chatcommand("last-login", {
 	end,
 })
 
-core.register_chatcommand("clearinv", {
-	params = S("[<name>]"),
-	description = S("Clear the inventory of yourself or another player"),
-	privs = {give=true},
-	func = function(name, param)
-		local player
-		if param and param ~= "" and param ~= name then
-			if not core.check_player_privs(name, {server=true}) then
-				return false, S("You don't have permission to "
-					.. "clear another player's inventory "
-					.. "(missing privilege: @1).", "server")
-			end
-			player = core.get_player_by_name(param)
-			core.chat_send_player(param, S("@1 cleared your inventory.", name))
-		else
-			player = core.get_player_by_name(name)
-		end
-
-		if player then
-			player:get_inventory():set_list("main", {})
-			player:get_inventory():set_list("craft", {})
-			player:get_inventory():set_list("craftpreview", {})
-			core.log("action", name.." clears "..player:get_player_name().."'s inventory")
-			return true, S("Cleared @1's inventory.", player:get_player_name())
-		else
-			return false, S("Player must be online to clear inventory!")
-		end
-	end,
-})
 
 local function handle_kill_command(killer, victim)
 	if core.settings:get_bool("enable_damage") == false then

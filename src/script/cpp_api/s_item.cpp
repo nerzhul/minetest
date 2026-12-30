@@ -11,7 +11,6 @@
 #include "inventorymanager.h"
 #include "irrlicht_changes/printing.h"
 #include "lua_api/l_item.h"
-#include "lua_api/l_inventory.h"
 #include "log.h"
 #include "util/pointedthing.h"
 
@@ -146,7 +145,7 @@ bool ScriptApiItem::item_OnSecondaryUse(std::optional<ItemStack> &ret_item,
 }
 
 bool ScriptApiItem::item_OnCraft(ItemStack &item, ServerActiveObject *user,
-		const InventoryList *old_craft_grid, const InventoryLocation &craft_inv)
+		const InventoryList *old_craft_grid)
 {
 	SCRIPTAPI_PRECHECKHEADER
 
@@ -164,7 +163,9 @@ bool ScriptApiItem::item_OnCraft(ItemStack &item, ServerActiveObject *user,
 	}
 	push_items(L, items);
 
-	InvRef::create(L, craft_inv);
+	// The inventory reference is removed (Increment 3c — no Lua entry
+	// point touches inventory content); the callback keeps its arity.
+	lua_pushnil(L);
 	PCALL_RES(lua_pcall(L, 4, 1, error_handler));
 	if (!lua_isnil(L, -1)) {
 		try {
@@ -178,7 +179,7 @@ bool ScriptApiItem::item_OnCraft(ItemStack &item, ServerActiveObject *user,
 }
 
 bool ScriptApiItem::item_CraftPredict(ItemStack &item, ServerActiveObject *user,
-		const InventoryList *old_craft_grid, const InventoryLocation &craft_inv)
+		const InventoryList *old_craft_grid)
 {
 	SCRIPTAPI_PRECHECKHEADER
 	sanity_check(old_craft_grid);
@@ -196,7 +197,9 @@ bool ScriptApiItem::item_CraftPredict(ItemStack &item, ServerActiveObject *user,
 	}
 	push_items(L, items);
 
-	InvRef::create(L, craft_inv);
+	// The inventory reference is removed (Increment 3c — no Lua entry
+	// point touches inventory content); the callback keeps its arity.
+	lua_pushnil(L);
 	PCALL_RES(lua_pcall(L, 4, 1, error_handler));
 	if (!lua_isnil(L, -1)) {
 		try {

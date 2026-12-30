@@ -1182,6 +1182,16 @@ void ServerEnvironment::step(float dtime)
 		}
 	}
 
+#ifdef BUILD_FACTUANTI_RUST
+	// inventory-rust-authority 2b-iv: deferred join-path reconciliation —
+	// heal the mirrors of the players marked at join (the Rust store is the
+	// authority; the join may have loaded a stale world.sqlite save behind
+	// it). Runs under the ambient env lock (the only caller is
+	// Server::AsyncRunStep), BEFORE the send loop below so the healed
+	// content ships in this same step.
+	m_server->reconcilePendingPlayerInventories();
+#endif
+
 	// Send outdated player inventories
 	for (RemotePlayer *player : m_players) {
 		if (player->getPeerId() == PEER_ID_INEXISTENT)

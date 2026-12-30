@@ -312,6 +312,7 @@ fn capacity_aggregates_repeated_ids_and_refuses_without_truncation() {
     let full = [ItemStack {
         item_id: STEEL,
         count: stack_limit(STEEL) as u16,
+        wear: 0,
     }; 4];
     assert!(reserve_outputs(&full, steel).is_err());
     // Count-aware: a nearly-full stack plus the FULL aggregated output count
@@ -333,6 +334,7 @@ fn capacity_aggregates_repeated_ids_and_refuses_without_truncation() {
     let nearly = [ItemStack {
         item_id: GANGUE,
         count: (stack_limit(GANGUE) - 3) as u16,
+        wear: 0,
     }; 4];
     assert!(reserve_outputs(&nearly, &doubled).is_err());
     // Repeated output ids aggregate into ONE demand (3 gangue from the
@@ -381,10 +383,12 @@ fn input_checks_aggregate_repeated_ids() {
         ItemStack {
             item_id: lime,
             count: 1,
+            wear: 0,
         },
         ItemStack {
             item_id: lime,
             count: 1,
+            wear: 0,
         },
         ItemStack::EMPTY,
         ItemStack::EMPTY,
@@ -395,6 +399,7 @@ fn input_checks_aggregate_repeated_ids() {
         ItemStack {
             item_id: lime,
             count: 1,
+            wear: 0,
         },
         ItemStack::EMPTY,
         ItemStack::EMPTY,
@@ -438,7 +443,8 @@ fn outcome_order_no_power_holds_progress() {
         p,
         ItemStack {
             item_id: item("factuanti:iron_ore"),
-            count: 4
+            count: 4,
+            wear: 0
         },
         0
     ));
@@ -471,7 +477,8 @@ fn ready_holds_no_fluid_and_output_full_at_time_ticks() {
         p,
         ItemStack {
             item_id: CEMENT,
-            count: 1
+            count: 1,
+            wear: 0
         },
         0
     ));
@@ -479,7 +486,8 @@ fn ready_holds_no_fluid_and_output_full_at_time_ticks() {
         p,
         ItemStack {
             item_id: STONE,
-            count: 2
+            count: 2,
+            wear: 0
         },
         1
     ));
@@ -504,7 +512,8 @@ fn ready_holds_no_fluid_and_output_full_at_time_ticks() {
         q,
         ItemStack {
             item_id: item("factuanti:iron_ore"),
-            count: 4
+            count: 4,
+            wear: 0
         },
         0
     ));
@@ -516,6 +525,7 @@ fn ready_holds_no_fluid_and_output_full_at_time_ticks() {
             ItemStack {
                 item_id: item("factuanti:iron_ingot"),
                 count: limit as u16,
+                wear: 0,
             },
         );
     }
@@ -542,7 +552,8 @@ fn applied_cycle_conserves_items_exactly_once() {
         p,
         ItemStack {
             item_id: IRON_INGOT,
-            count: 2
+            count: 2,
+            wear: 0
         },
         0
     ));
@@ -550,7 +561,8 @@ fn applied_cycle_conserves_items_exactly_once() {
         p,
         ItemStack {
             item_id: COAL,
-            count: 1
+            count: 1,
+            wear: 0
         },
         1
     ));

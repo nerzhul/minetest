@@ -11,6 +11,7 @@
 #include "factuanti/machine_inventory.h"
 #include "factuanti/node_registration.h"
 #include "factuanti/ore_registration.h"
+#include "factuanti/persistence.h"
 #include "factuanti/factory_world_persistence.h"
 #endif
 
@@ -1624,8 +1625,66 @@ PlayerSAO *Server::StageTwoClientInit(session_t peer_id)
 		actionstream << player->getName() << std::endl;
 	}
 
+#ifdef BUILD_FACTUANTI_RUST
+	// inventory-rust-authority 2b-iv: mark the join for the deferred
+	// inventory reconciliation. The Rust store (factuanti.db) may hold
+	// newer content than the world.sqlite save the join just loaded (a
+	// crash between the two persistence sides); ServerEnvironment::step
+	// heals this mirror from the store on the next step — before the
+	// player's first action packet can be processed (the server loop runs
+	// AsyncRunStep before Receive), so no native write can push the stale
+	// content into the authoritative store first.
+	m_pending_inventory_reconciles.push_back(player->getName());
+#endif
+
 	return playersao;
 }
+
+#ifdef BUILD_FACTUANTI_RUST
+void Server::reconcilePendingPlayerInventories()
+{
+	if (m_pending_inventory_reconciles.empty())
+		return;
+	if (!m_factory_bridge) {
+		// No simulation authority: nothing to reconcile against — the
+		// marks are stale, drop them.
+		m_pending_inventory_reconciles.clear();
+		return;
+	}
+
+	FactoryHandle *handle = m_factory_bridge->getHandle();
+	// The engine env lock is held ambiently by Server::AsyncRunStep (the
+	// only caller chain: ServerEnvironment::step runs inside it) — the
+	// transaction contract (environment first, simulation second) holds.
+	factuanti::SimWriteTransaction tx(handle);
+	if (!tx.isOpen()) {
+		// A transaction is already active on this thread (nested begin):
+		// leave the marks for the next step — never reconcile without
+		// the guard.
+		return;
+	}
+
+	for (auto it = m_pending_inventory_reconciles.begin();
+			it != m_pending_inventory_reconciles.end();) {
+		RemotePlayer *player = m_env->getPlayer(*it);
+		if (player && factory_player_inventory_at(handle, it->c_str())) {
+			// The store exists and is the authority: heal the mirror from
+			// it (the join loaded the world.sqlite save, which a crash may
+			// have left behind the store). The rebuild writes via
+			// changeItem, which dirties only real divergences — the send
+			// loop right after this drain in ServerEnvironment::step ships
+			// exactly the healed lists. A player without a store is
+			// engine-owned (the lazy bootstrap seeds it from native on the
+			// first touch) — nothing to heal.
+			factuanti::rebuildPlayerMirror(handle, &player->inventory,
+					*it, m_itemdef);
+		}
+		// Processed or gone (the player disconnected before the drain):
+		// the mark never outlives one step.
+		it = m_pending_inventory_reconciles.erase(it);
+	}
+}
+#endif
 
 inline void Server::handleCommand(NetworkPacket *pkt)
 {
@@ -1761,6 +1820,17 @@ void Server::onMapEditEvent(const MapEditEvent &event)
 			// the helper is idempotent.
 			factuanti::storeNodeContainerMetadata(m_env->getMap(),
 					event.p, features.name, m_itemdef);
+			// Container lifecycle (inventory-rust-authority Increment 1d /
+			// roadmap amendment A1): the non-machine `has_inventory` nodes
+			// (factuanti:chest) own a Rust-authoritative content store
+			// created at placement. Machines keep their inventories in the
+			// sim `Machine` arrays (onMachinePlaced above); the native
+			// NodeMeta lists are the transport mirror rebuilt from the Rust
+			// store after every committed batch.
+			if (reginfo.has_inventory && !is_machine) {
+				m_factory_bridge->onContainerNodePlaced(event.p,
+						features.name);
+			}
 			// Phase 6b: an ore node placed under a miner re-targets it
 			// (the deposit below changed — re-read its purity/amount).
 			if (factuanti::isOreNodeName(features.name)) {
@@ -1783,6 +1853,10 @@ void Server::onMapEditEvent(const MapEditEvent &event)
 			m_factory_bridge->onPowerNodeRemoved(event.p);
 			m_factory_bridge->onFluidNodeRemoved(event.p);
 			m_factory_bridge->onLogisticsRemoved(event.p);
+			// Container lifecycle (Increment 1d): the Rust-authoritative
+			// content store of a dug/replaced chest is removed; positions
+			// without a store are silently ignored (same discipline).
+			m_factory_bridge->onContainerNodeRemoved(event.p);
 			// Phase 6b: an ore removed under a miner clears its target.
 			m_factory_bridge->onOreRemoved(m_env, event.p);
 		}
@@ -3654,12 +3728,10 @@ void Server::UpdateCrafting(RemotePlayer *player)
 
 	// Get a preview for crafting
 	ItemStack preview;
-	InventoryLocation loc;
-	loc.setPlayer(player->getName());
 	std::vector<ItemStack> output_replacements;
 	getCraftingResult(&player->inventory, preview, output_replacements, false, this);
 	m_env->getScriptIface()->item_CraftPredict(preview, player->getPlayerSAO(),
-			clist, loc);
+			clist);
 
 	InventoryList *plist = player->inventory.getList("craftpreview");
 	if (plist && plist->getSize() >= 1) {
@@ -3733,58 +3805,162 @@ std::wstring Server::handleChat(const std::string &name,
 		return L"Newlines are not permitted in chat messages";
 
 #ifdef BUILD_FACTUANTI_RUST
-	// Factuanti: the read-only player commands run BEFORE the script hook.
-	// The engine's builtin chat handler (builtin/game/chat.lua) consumes
-	// every "/" command it does not know with an "Invalid command" reply
-	// and reports the message handled, so anything placed after the hook
-	// is unreachable from player chat (roadmap §3.6.2). The builtin stays
-	// untouched; only these two native commands are ordered ahead of it.
-
-	// Factuanti: "/factuanti_tech" — the read-only progression tech tree, the
-	// first command through the F02 generic transport (F10 step 7). Available
-	// to every player (no privilege gate, no mutation): the C++ parses the
-	// stock chat command, dispatches it to the Rust feature handler and shows
-	// the returned read-only formspec. Bootstrap admin /give stays separate.
-	if (message.compare(0, 15, "/factuanti_tech") == 0 &&
-			(message.size() == 15 || message[15] == ' ' ||
-					message[15] == '\t')) {
-		if (!player)
-			return L""; // admin chat without player context
-		if (!m_factory_bridge || !m_factory_bridge->isInitialized())
-			return L"-!- /factuanti_tech: the factory core is unavailable.";
-
-		// F02 step 4: enforce the command's declared privilege BEFORE any
-		// dispatch, so a priv-gated command rejects a lacking peer before it
-		// can mutate anything. factuanti_tech is every-player (no gate), but
-		// the transport queries the gate generically — future feature
-		// commands (F17/F23/F24/F25) are enforced without editing this path.
-		const std::string required_priv =
-				m_factory_bridge->commandRequiredPriv("factuanti_tech");
-		if (!required_priv.empty() && !checkPriv(name, required_priv)) {
-			actionstream << name << " lacked privilege '" << required_priv
-					<< "' for /factuanti_tech" << std::endl;
-			return L"-!- /factuanti_tech: you lack the required privilege.";
+	// Factuanti: the generic command dispatcher (Increment 3a, pulled forward
+	// per Q8) runs BEFORE the script hook. The engine's builtin chat handler
+	// (builtin/game/chat.lua) consumes every "/" command it does not know with
+	// an "Invalid command" reply and reports the message handled, so anything
+	// placed after the hook is unreachable from player chat (roadmap §3.6.2).
+	// The dispatcher matches the chat command against the Rust command registry
+	// (F02 transport) and dispatches it generically — the transport is never
+	// edited per feature; a command is added by registering a Rust handler.
+	// Read-only commands (factuanti_tech) use the plain path; mutating commands
+	// (giveme) bootstrap the player's store, dispatch under a transaction, then
+	// rebuild the mirror + re-send the inventory. An unregistered command falls
+	// through to the builtin Lua hook below.
+	if (player && m_factory_bridge && m_factory_bridge->isInitialized() &&
+			!message.empty() && message[0] == '/') {
+		const size_t sp = message.find_first_of(" \t");
+		const std::string cmd = message.substr(
+				1, sp == std::string::npos ? std::string::npos : sp - 1);
+		const std::string args = sp == std::string::npos
+				? std::string()
+				: message.substr(sp + 1);
+		if (m_factory_bridge->commandIsRegistered(cmd)) {
+			// F02 step 4: enforce the declared privilege BEFORE any
+			// dispatch, so a priv-gated command rejects a lacking peer
+			// before it can mutate anything.
+			const std::string required_priv =
+					m_factory_bridge->commandRequiredPriv(cmd);
+			if (!required_priv.empty() && !checkPriv(name, required_priv)) {
+				actionstream << name << " lacked privilege '"
+						<< required_priv << "' for /" << cmd << std::endl;
+				return L"-!- /" + utf8_to_wide(cmd)
+						+ L": you lack the required privilege.";
+			}
+			factuanti::CommandResult result;
+			if (m_factory_bridge->commandMutates(cmd)) {
+				// Mutating command: bootstrap the player's store (the store
+				// is born from the CURRENT native state; a bootstrap failure
+				// leaves it absent and the handler reports the give cleanly),
+				// dispatch under the transaction, then rebuild the mirror +
+				// re-send the inventory from the mutation report. The engine
+				// env lock is ALREADY held ambiently by the packet handler
+				// (Server::ProcessData) — the routing relies on the same
+				// ambient lock, so re-acquiring it here would deadlock the
+				// non-recursive m_env_mutex.
+				const std::string player_key = player->getName();
+				FactoryHandle *handle = m_factory_bridge->getHandle();
+				bool tx_open = false;
+				// Increment 3b-i: a non-empty dispatch_error refuses the
+				// command (the /give target is offline, or their store could
+				// not be prepared); affected_key is the player whose mirror
+				// was rebuilt (the /give target, the requester otherwise).
+				std::string dispatch_error;
+				std::string affected_key = player_key;
+				{
+					factuanti::SimWriteTransaction tx(handle);
+					tx_open = tx.isOpen();
+					if (tx_open) {
+						factuanti::bootstrapPlayerStore(handle,
+								&player->inventory, player_key);
+						m_factory_bridge->dispatchCommandMut(cmd, args,
+								player_key, player->getPeerId(),
+								player->getWieldIndex(), result);
+						// Increment 3b-i two-phase /give: the handler parsed
+						// a target whose store is not bootstrapped yet —
+						// resolve the target (the online check; an offline
+						// target is refused), bootstrap their store from
+						// native, then re-dispatch (phase 2 applies the PUT
+						// to the target's store).
+						if (result.awaiting_target_bootstrap &&
+								!result.affected_player.empty()) {
+							RemotePlayer *target =
+									m_env->getPlayer(result.affected_player);
+							if (!target) {
+								dispatch_error = result.affected_player +
+										" is not a known player.";
+							} else {
+								factuanti::bootstrapPlayerStore(handle,
+										&target->inventory,
+										result.affected_player);
+								m_factory_bridge->dispatchCommandMut(cmd,
+										args, player_key, player->getPeerId(),
+										player->getWieldIndex(), result);
+								if (result.awaiting_target_bootstrap) {
+									// The bootstrap failed (the target's
+									// inventory holds registry-unknown items
+									// the store cannot represent): refuse.
+									dispatch_error = "could not prepare " +
+											result.affected_player +
+											"'s inventory.";
+								}
+							}
+						}
+						if (!dispatch_error.empty()) {
+							result.inventory_mutated = false;
+							result.affected_player.clear();
+							result.affected_player_chat.clear();
+						} else if (result.inventory_mutated) {
+							if (!result.affected_player.empty())
+								affected_key = result.affected_player;
+							RemotePlayer *ap = m_env->getPlayer(affected_key);
+							if (ap)
+								factuanti::rebuildPlayerMirror(handle,
+										&ap->inventory, affected_key,
+										m_itemdef);
+						}
+					}
+				}
+				if (!tx_open) {
+					// Fail closed + tell the requester (an admin command
+					// must never fail silently).
+					errorstream << "Factuanti: /" << cmd
+							<< ": write transaction refused" << std::endl;
+					return L"-!- /" + utf8_to_wide(cmd)
+							+ L": the factory core is busy.";
+				}
+				if (!dispatch_error.empty()) {
+					errorstream << "Factuanti: /" << cmd << ": "
+							<< dispatch_error << std::endl;
+					return L"-!- /" + utf8_to_wide(cmd) + L": "
+							+ utf8_to_wide(dispatch_error);
+				}
+				if (result.inventory_mutated) {
+					// Re-send the AFFECTED player's inventory (the /give
+					// target, or the requester for a self-mutating command).
+					RemotePlayer *ap = m_env->getPlayer(affected_key);
+					if (ap)
+						SendInventory(ap, true);
+				}
+				// Increment 3b-i: the /give receiver notification — sent to
+				// the target's peer (the requester gets result.chat below).
+				// Skipped when the requester IS the target (self-give).
+				if (!result.affected_player_chat.empty() &&
+						!result.affected_player.empty() &&
+						result.affected_player != player_key) {
+					RemotePlayer *target =
+							m_env->getPlayer(result.affected_player);
+					if (target)
+						SendChatMessage(target->getPeerId(),
+								ChatMessage(CHATMESSAGE_TYPE_ANNOUNCE,
+										utf8_to_wide(
+												result.affected_player_chat)));
+				}
+			} else if (!m_factory_bridge->dispatchCommand(cmd, args,
+					player->getPeerId(), result)) {
+				return L"-!- /" + utf8_to_wide(cmd)
+						+ L": command dispatch failed.";
+			}
+			if (!result.formspec.empty())
+				// F02 step 1/3: every emitted Factuanti form carries the
+				// fixed v1 tag (a sent form — stamped here).
+				showFormspec(name.c_str(),
+						factuanti::stampFormspecVersion(result.formspec),
+						result.formname);
+			if (!result.chat.empty())
+				return utf8_to_wide(result.chat);
+			return L""; // the formspec (or nothing) is the whole response
 		}
-
-		// The view is global read-only state; any trailing arguments are
-		// passed through and ignored by the handler.
-		std::string args =
-				message.size() > 15 ? message.substr(16) : std::string();
-		factuanti::CommandResult result;
-		if (!m_factory_bridge->dispatchCommand("factuanti_tech", args,
-				player->getPeerId(), result)) {
-			return L"-!- /factuanti_tech: command dispatch failed.";
-		}
-		if (!result.formspec.empty())
-			// F02 step 1/3: every emitted Factuanti form carries the fixed
-			// v1 tag (the tech view stays a command form, but it is a sent
-			// form — stamped here).
-			showFormspec(name.c_str(),
-					factuanti::stampFormspecVersion(result.formspec),
-					result.formname);
-		if (!result.chat.empty())
-			return utf8_to_wide(result.chat);
-		return L""; // the read-only formspec is the whole response
 	}
 
 	// Factuanti: "/guide" — reopen the progression guide form at any time
@@ -3805,78 +3981,6 @@ std::wstring Server::handleChat(const std::string &name,
 	// Run script hook, exit if script ate the chat message
 	if (m_script->on_chat_message(name, message))
 		return L"";
-
-#ifdef BUILD_FACTUANTI_RUST
-	// Factuanti: dev command "/giveme <item> [count]" — gated on the
-	// "privs" privilege. NOTE: the engine's builtin registers its own
-	// /giveme (privs={give}) and its chat handler consumes every "/"
-	// command before this point, so on the stock chat path this native
-	// handler is shadowed (roadmap §3.6.2); it remains the native
-	// "privs"-gated bootstrap for servers that do not load the builtin.
-	// Bootstrap an admin by adding "privs" to <world>/auth.txt.
-	if (message.compare(0, 9, "/giveme ") == 0) {
-		if (!player)
-			return L""; // admin chat without player context
-
-		std::string param = message.substr(9);
-		const size_t start = param.find_first_not_of(" \t");
-		if (start == std::string::npos)
-			return L"-!- Usage: /giveme <item> [count]";
-		param = param.substr(start);
-		if (param.empty())
-			return L"-!- Usage: /giveme <item> [count]";
-
-		std::string item;
-		std::string count_str = "1";
-		const size_t sp = param.find_last_of(" \t");
-		if (sp == std::string::npos) {
-			item = param;
-		} else {
-			item = param.substr(0, sp);
-			count_str = param.substr(sp + 1);
-		}
-
-		u16 count = 1;
-		try {
-			const unsigned long parsed = std::stoul(count_str);
-			count = parsed > 0xFFFF ? 0xFFFF : static_cast<u16>(parsed);
-		} catch (const std::exception &) {
-			return L"-!- /giveme: invalid count '" + utf8_to_wide(count_str)
-					+ L"'.";
-		}
-		if (count == 0)
-			count = 1;
-
-		if (!checkPriv(name, "privs"))
-			return L"-!- /giveme: requires the 'privs' privilege.";
-
-		PlayerSAO *playersao = player->getPlayerSAO();
-		if (!playersao)
-			return L"-!- /giveme: player not fully in game.";
-
-		if (!m_itemdef->isKnown(item))
-			return L"-!- /giveme: unknown item '" + utf8_to_wide(item)
-					+ L"'.";
-
-		{
-			EnvAutoLock envlock(this);
-			Inventory *inv = playersao->getInventory();
-			if (!inv)
-				return L"-!- /giveme: player has no inventory.";
-			const ItemStack stack(item, count, 0, m_itemdef);
-			const ItemStack leftover = inv->addItem("main", stack);
-			if (!leftover.empty())
-				return L"-!- /giveme: inventory full, "
-						+ std::to_wstring(leftover.count)
-						+ L" item(s) could not be given.";
-		}
-
-		actionstream << "Factuanti: /giveme " << item << " x" << count
-				<< " to " << name << std::endl;
-		return L"-!- Gave " + std::to_wstring(count) + L"x "
-				+ utf8_to_wide(item) + L" to " + utf8_to_wide(name) + L".";
-	}
-#endif
 
 	// Line to send
 	std::wstring line;

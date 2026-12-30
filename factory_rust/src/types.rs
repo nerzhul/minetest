@@ -862,6 +862,110 @@ mod persistence_pod_layout_tests {
         assert_eq!(std::mem::size_of::<FactoryPersistenceStatusPod>(), 40);
         assert_eq!(std::mem::align_of::<FactoryPersistenceStatusPod>(), 8);
     }
+
+    #[test]
+    fn container_pod_layout() {
+        // Inventory-rust-authority Increment 1c: the container FFI family.
+        assert_eq!(std::mem::size_of::<FactoryContainerSlotPod>(), 12);
+        assert_eq!(std::mem::align_of::<FactoryContainerSlotPod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryContainerInfoPod>(), 12);
+        assert_eq!(std::mem::align_of::<FactoryContainerInfoPod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryContainerListSpecPod>(), 8);
+        assert_eq!(std::mem::align_of::<FactoryContainerListSpecPod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryContainerActionPod>(), 32);
+        assert_eq!(std::mem::align_of::<FactoryContainerActionPod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryContainerActionResultPod>(), 20);
+        assert_eq!(std::mem::align_of::<FactoryContainerActionResultPod>(), 4);
+        // The C++-facing constants pin the sim-side contract (no drift).
+        assert_eq!(
+            FACTUANTI_CONTAINER_ACTION_TAKE,
+            crate::sim::ContainerAction::TAKE
+        );
+        assert_eq!(
+            FACTUANTI_CONTAINER_ACTION_PUT,
+            crate::sim::ContainerAction::PUT
+        );
+        assert_eq!(
+            FACTUANTI_CONTAINER_ACTION_MOVE,
+            crate::sim::ContainerAction::MOVE
+        );
+        assert_eq!(
+            FACTUANTI_CONTAINER_STATUS_APPLIED,
+            crate::sim::ContainerActionResult::APPLIED
+        );
+        assert_eq!(
+            FACTUANTI_CONTAINER_STATUS_REFUSED,
+            crate::sim::ContainerActionResult::REFUSED
+        );
+        assert_eq!(
+            FACTUANTI_CONTAINER_STATUS_INVALID,
+            crate::sim::ContainerActionResult::INVALID
+        );
+    }
+
+    #[test]
+    fn player_pod_layout() {
+        // Inventory-rust-authority Increment 2a: the player inventory FFI
+        // family.
+        assert_eq!(std::mem::size_of::<FactoryPlayerActionPod>(), 56);
+        assert_eq!(std::mem::align_of::<FactoryPlayerActionPod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryPlayerActionResultPod>(), 24);
+        assert_eq!(std::mem::align_of::<FactoryPlayerActionResultPod>(), 4);
+        assert_eq!(std::mem::size_of::<FactoryPlayerListSpecPod>(), 20);
+        assert_eq!(std::mem::align_of::<FactoryPlayerListSpecPod>(), 4);
+        // The C++-facing constants pin the sim-side contract (no drift).
+        assert_eq!(
+            FACTUANTI_PLAYER_ACTION_TAKE,
+            crate::sim::PlayerInventoryAction::TAKE
+        );
+        assert_eq!(
+            FACTUANTI_PLAYER_ACTION_PUT,
+            crate::sim::PlayerInventoryAction::PUT
+        );
+        assert_eq!(
+            FACTUANTI_PLAYER_ACTION_MOVE,
+            crate::sim::PlayerInventoryAction::MOVE
+        );
+        assert_eq!(
+            FACTUANTI_PLAYER_STATUS_APPLIED,
+            crate::sim::PlayerActionResult::APPLIED
+        );
+        assert_eq!(
+            FACTUANTI_PLAYER_STATUS_REFUSED,
+            crate::sim::PlayerActionResult::REFUSED
+        );
+        assert_eq!(
+            FACTUANTI_PLAYER_STATUS_INVALID,
+            crate::sim::PlayerActionResult::INVALID
+        );
+        // Increment 2b-iii: the player craft FFI pod + status contract.
+        assert_eq!(std::mem::size_of::<FactoryPlayerCraftResultPod>(), 24);
+        assert_eq!(std::mem::align_of::<FactoryPlayerCraftResultPod>(), 4);
+        assert_eq!(
+            FACTUANTI_CRAFT_STATUS_MATCHED,
+            crate::sim::craft_status::MATCHED
+        );
+        assert_eq!(
+            FACTUANTI_CRAFT_STATUS_NO_MATCH,
+            crate::sim::craft_status::NO_MATCH
+        );
+        assert_eq!(
+            FACTUANTI_CRAFT_STATUS_APPLIED,
+            crate::sim::craft_status::APPLIED
+        );
+        assert_eq!(
+            FACTUANTI_CRAFT_STATUS_REFUSED_NO_MATCH,
+            crate::sim::craft_status::REFUSED_NO_MATCH
+        );
+        assert_eq!(
+            FACTUANTI_CRAFT_STATUS_REFUSED_RESULT_FULL,
+            crate::sim::craft_status::REFUSED_RESULT_FULL
+        );
+        assert_eq!(
+            FACTUANTI_CRAFT_STATUS_REFUSED_NO_INVENTORY,
+            crate::sim::craft_status::REFUSED_NO_INVENTORY
+        );
+    }
 }
 
 /// The typed inventory-edit veto query (F02 step 5): one NODEMETA list of a
@@ -880,4 +984,226 @@ pub struct FactoryInventoryVetoPod {
     pub item_id: u16,
     pub count: u16,
     pub _pad2: u32,
+}
+
+// === Container content FFI family (inventory-rust-authority Increment 1c) ===
+//
+// The Rust store is the SOLE authority for container content (roadmap
+// amendment A1): machine input/output lists and the non-machine
+// `has_inventory` nodes (`factuanti:chest`). The native `NodeMetadata`
+// inventories are transport mirrors rebuilt from these PODs. Every field is
+// ABI-mirrored C++-side in `factory_bridge.h` — keep both in lockstep (the
+// C++ `static_assert`s and `container_pod_layout` pin the sizes).
+
+/// Container action codes (`FactoryContainerActionPod::action`).
+/// The consumer is the C++ side (`factory_bridge.h` mirrors them); the Rust
+/// side pins the values against the sim constants in `container_pod_layout`.
+#[allow(dead_code)] // C++-contract mirror, pinned by the cross-check test
+pub const FACTUANTI_CONTAINER_ACTION_TAKE: u32 = 0;
+/// Player-side source → container (the C++ supplies the source stack).
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_CONTAINER_ACTION_PUT: u32 = 1;
+/// Container list → container list.
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_CONTAINER_ACTION_MOVE: u32 = 2;
+
+/// Container apply result statuses (`FactoryContainerActionResultPod::status`).
+/// `APPLIED` may carry a partial `moved` (the capacity rule); `REFUSED` means
+/// the addressed container/list/slot does not exist; `INVALID` means the
+/// action itself is malformed (unknown code, zero count, incompatible exact
+/// slot, item id outside the registry domain).
+#[allow(dead_code)] // C++-contract mirrors, pinned by the cross-check test
+pub const FACTUANTI_CONTAINER_STATUS_APPLIED: u32 = 0;
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_CONTAINER_STATUS_REFUSED: u32 = 1;
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_CONTAINER_STATUS_INVALID: u32 = 2;
+
+/// One authoritative container slot as read from the Rust store. The mirror
+/// rebuild maps `item_id` to the native item name through `factory_item_name`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FactoryContainerSlotPod {
+    pub item_id: u32,
+    pub count: u32,
+    pub wear: u32,
+}
+
+/// Container list layout in STORE order: the list count and the sizes, index
+/// 0 = "input", 1 = "output" (the native convention — the same selector the
+/// batch transfer fields use). The domain is at most two lists (the node
+/// registry's `inventory_input_size`/`inventory_output_size`); a machine reads
+/// as its fixed sim-side `[ItemStack; 4]` lists (4/4) — the native registry
+/// size may be smaller (the coal generator's 1-slot fuel list), and the
+/// caller reads with the NATIVE list size.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FactoryContainerInfoPod {
+    pub list_count: u32,
+    pub sizes: [u32; 2],
+}
+
+/// One list spec of the container-create entry: `list_index` (0 = "input",
+/// 1 = "output") and its `size` in slots (1..=65535; 0 refuses — a container
+/// without lists is not a container).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FactoryContainerListSpecPod {
+    pub list_index: u32,
+    pub size: u32,
+}
+
+/// A player action against a Rust-authoritative container (Increment 1f).
+/// The transfer-field contract follows `FactoryBatchOpPod`: `from_list` /
+/// `to_list` select the container lists (0 = "input", 1 = "output");
+/// `from_slot` / `to_slot` are -1 = first fitting/empty slot (merge rule),
+/// >= 0 = exact slot (out-of-range refuses, never clamps).
+///
+/// - `TAKE`: container slot → player (the player store stays native until
+///   Increment 2; the C++ applies `moved` on the native side). `from_slot`
+///   must be exact (>= 0).
+/// - `PUT`: player → container. `from_list` must be -1 (the player side);
+///   `item_id`/`count`/`wear` carry the source stack (the C++ reads it from
+///   the native player store); `to_slot` -1 = merge/first-empty, >= 0 exact.
+/// - `MOVE`: container → container. Both sides addressed; the move is atomic
+///   (only what fits at the destination leaves the source).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FactoryContainerActionPod {
+    pub action: u32,
+    pub from_list: i32,
+    pub from_slot: i32,
+    pub to_list: i32,
+    pub to_slot: i32,
+    /// PUT: the source stack identity (from the native player store).
+    pub item_id: u32,
+    pub count: u32,
+    pub wear: u32,
+}
+
+/// The result of a container action apply. `moved` is the ACTUAL moved count
+/// (never the request); `leftover` is the PUT amount that did not fit (the
+/// C++ returns it to the player's native store); `moved_item_id`/
+/// `moved_wear` identify what left the container (TAKE/MOVE).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FactoryContainerActionResultPod {
+    pub status: u32,
+    pub moved: u32,
+    pub moved_item_id: u32,
+    pub moved_wear: u32,
+    pub leftover: u32,
+}
+
+// === Player inventory FFI family (inventory-rust-authority Increment 2a) =====
+//
+// The Rust store is the SOLE authority for player inventory content (roadmap
+// amendment A2): the engine's `RemotePlayer::inventory` is the transport
+// mirror. The C++ ABI mirrors land in `factory_bridge.h` with the 2b wiring;
+// the `static_assert`s in test_factuanti.cpp and `player_pod_layout` pin both
+// sides.
+
+/// Player action codes (`FactoryPlayerActionPod::action`).
+/// `TAKE`: extract from the player list (the caller re-inserts the stack
+/// elsewhere — a container take under one transaction — or drops it).
+#[allow(dead_code)] // C++-contract mirror, pinned by the cross-check test
+pub const FACTUANTI_PLAYER_ACTION_TAKE: u32 = 0;
+/// `PUT`: insert the external source stack into the player list.
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_PLAYER_ACTION_PUT: u32 = 1;
+/// `MOVE`: move within the player's lists (atomic).
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_PLAYER_ACTION_MOVE: u32 = 2;
+
+/// Player action result statuses (`FactoryPlayerActionResultPod::status`).
+/// `APPLIED` may carry a partial `moved` (the capacity rule); `REFUSED` means
+/// the addressed player/list/slot does not exist; `INVALID` means the action
+/// itself is malformed (unknown code, zero/oversized count, registry-unknown
+/// PUT item, incompatible addressing).
+#[allow(dead_code)] // C++-contract mirrors, pinned by the cross-check test
+pub const FACTUANTI_PLAYER_STATUS_APPLIED: u32 = 0;
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_PLAYER_STATUS_REFUSED: u32 = 1;
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_PLAYER_STATUS_INVALID: u32 = 2;
+
+/// One player action against the authoritative player inventory (Increment
+/// 2b). The lists are addressed BY NAME (NUL-terminated, the engine's
+/// dynamic list names — `main`, `craft`, `craftpreview`, `craftresult`,
+/// detached lists); a buffer that is not NUL-terminated within its 16 bytes
+/// fails closed (INVALID). A slot of -1 is the merge/first-empty rule, >= 0
+/// is exact (out-of-range refuses, never clamps).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FactoryPlayerActionPod {
+    pub action: u32,
+    pub from_list: [u8; 16],
+    pub from_slot: i32,
+    pub to_list: [u8; 16],
+    pub to_slot: i32,
+    /// PUT: the external source stack identity.
+    pub item_id: u32,
+    pub count: u32,
+    pub wear: u32,
+}
+
+/// The result of a player action apply (the FFI maps it from
+/// `PlayerActionResult`). `moved` is the ACTUAL moved count; `leftover` is
+/// the PUT amount that did not fit; `moved_item_id`/`moved_wear` identify
+/// what left the source (TAKE/MOVE); `swapped` is 1 when the MOVE executed
+/// the engine's exact-slot swap rule (the FULL stacks were exchanged —
+/// `moved` then carries the full source stack count), 0 otherwise.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FactoryPlayerActionResultPod {
+    pub status: u32,
+    pub moved: u32,
+    pub moved_item_id: u32,
+    pub moved_wear: u32,
+    pub leftover: u32,
+    pub swapped: u32,
+}
+
+/// One list spec of the player-inventory create bootstrap: the list `name`
+/// (NUL-terminated, 16 bytes) and its `size` in slots (1..=65535; 0 refuses —
+/// a player inventory without lists is not an inventory).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FactoryPlayerListSpecPod {
+    pub name: [u8; 16],
+    pub size: u32,
+}
+
+/// Player craft result statuses (`FactoryPlayerCraftResultPod::status`).
+/// These mirror `sim::player_inventory::craft_status` exactly (the FFI passes
+/// the status through) — the cross-check test pins both sides. `MATCHED`/
+/// `NO_MATCH` are the predict (read-only) outcomes; `APPLIED`/`REFUSED_*`
+/// are the apply (one craft iteration) outcomes.
+#[allow(dead_code)] // C++-contract mirrors, pinned by the cross-check test
+pub const FACTUANTI_CRAFT_STATUS_MATCHED: u32 = 1;
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_CRAFT_STATUS_NO_MATCH: u32 = 2;
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_CRAFT_STATUS_APPLIED: u32 = 3;
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_CRAFT_STATUS_REFUSED_NO_MATCH: u32 = 4;
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_CRAFT_STATUS_REFUSED_RESULT_FULL: u32 = 5;
+#[allow(dead_code)] // C++-contract mirror
+pub const FACTUANTI_CRAFT_STATUS_REFUSED_NO_INVENTORY: u32 = 6;
+
+/// The result of a player craft predict/apply (the FFI maps it from
+/// `CraftOutcome`, Increment 2b-iii). `output_item_id`/`output_count` are the
+/// matched recipe's output identity (`output_wear` is always 0 — a fresh
+/// craft); `crafted` is 1 when an apply iteration executed; `replacement_count`
+/// is always 0 (the Factuanti craft registry defines no replacement items).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FactoryPlayerCraftResultPod {
+    pub status: u32,
+    pub crafted: u32,
+    pub output_item_id: u32,
+    pub output_count: u32,
+    pub output_wear: u32,
+    pub replacement_count: u32,
 }

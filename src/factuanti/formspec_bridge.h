@@ -66,16 +66,11 @@ bool validateSessionSubmit(FactoryBridge *bridge, uint16_t peer_id,
 std::string getFormspecForNode(FactoryBridge *bridge,
 		ServerEnvironment *env, v3s16 pos, const std::string &player);
 
-/// Synchronise les inventaires d'une machine depuis la node metadata
-/// (listes "input"/"output") vers le core Rust. Retourne false si le node
-/// n'est pas une machine (chest/fluides : la metadata est le seul
-/// stockage, pas de sync nécessaire).
-bool syncMachineInventories(FactoryBridge *bridge,
-		ServerEnvironment *env, v3s16 pos);
-
-/// F02 step 6: sync the machine inventories (native → mirror) and serialize
-/// the submitted fields into "key=value\n" lines. The Server routes the
-/// accepted submit through the canonical drained batch
+/// F02 step 6: serialize the submitted fields into "key=value\n" lines.
+/// Increment 1f (inventory-rust-authority amendment A1): no native→sim sync
+/// anymore — player container actions are routed through the Rust authority
+/// at the packet handler, so the sim store is already current here. The
+/// Server routes the accepted submit through the canonical drained batch
 /// (OP_KIND_FORMSPEC_SUBMIT); this function no longer applies the fields
 /// directly (the legacy submit FFI is gone from this path). Returns the
 /// serialized fields (empty when the submit cannot be serialized).

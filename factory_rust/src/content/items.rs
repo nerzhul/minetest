@@ -843,6 +843,40 @@ mod tests {
         assert!(reg.stack_max_of(65535).is_none());
     }
 
+    /// Inventory-rust-authority 2e: the name<->id mapping is a bijection over
+    /// the registry — every entry resolves back to its own id through both
+    /// directions, the lookup APIs agree on the same entry, and no entry
+    /// occupies the reserved "unknown" sentinel (0, what `name_to_id` returns
+    /// for a miss). A duplicate name would break the forward direction here.
+    #[test]
+    fn every_entry_round_trips_name_and_id() {
+        let reg = ItemRegistry::load();
+        for item in reg.all() {
+            assert_ne!(item.id, 0, "id 0 is the reserved unknown sentinel");
+            assert!(!item.name.is_empty(), "entry id {} has no name", item.id);
+            // name -> id resolves to this entry's id...
+            assert_eq!(
+                reg.name_to_id(item.name),
+                item.id,
+                "name lookup for {}",
+                item.name
+            );
+            // ...and id -> name resolves back to this entry's name.
+            assert_eq!(
+                reg.id_to_name(item.id),
+                item.name,
+                "id lookup for {}",
+                item.id
+            );
+            // The two lookup APIs agree on the same entry.
+            assert_eq!(reg.get(item.id).map(|g| g.name), Some(item.name));
+            assert_eq!(reg.get_by_name(item.name).map(|g| g.id), Some(item.id));
+        }
+        // Unknown names/ids resolve to the sentinel — never to a real entry.
+        assert_eq!(reg.name_to_id("factuanti:definitely_not_an_item"), 0);
+        assert_eq!(reg.id_to_name(65535), "");
+    }
+
     /// F03 §4: the dropdown ordering is the registry sorted by id — it must
     /// include every real entry (no gap placeholders) and the sparse high
     /// ids a dense `1..len` iteration would have omitted.
@@ -887,6 +921,10 @@ mod tests {
         assert_eq!(reg.name_to_id("factuanti:miner_mk1"), 300);
         assert_eq!(reg.name_to_id("factuanti:belt_mk1"), 310);
         assert_eq!(reg.name_to_id("factuanti:chest"), 320);
+        // Sand: a dig drop (the terrain default drops the node itself), so
+        // it is obtainable and derives with its allocated id + node limit.
+        assert_eq!(reg.name_to_id("factuanti:sand"), 322);
+        assert_eq!(reg.stack_max_of(322), Some(99));
         // Derived entries carry the node stack limit.
         assert_eq!(reg.stack_max_of(300), Some(99));
         assert_eq!(reg.stack_max_of(320), Some(99));
@@ -894,6 +932,7 @@ mod tests {
         // water/dirt terrain is mapgen-only).
         assert_eq!(reg.name_to_id("factuanti:ore_iron"), 0);
         assert_eq!(reg.name_to_id("factuanti:water_source"), 0);
+        assert_eq!(reg.name_to_id("factuanti:dirt"), 0);
         // No duplicate ids in the unified registry.
         let mut ids: Vec<u16> = reg.all().iter().map(|i| i.id).collect();
         let n = ids.len();

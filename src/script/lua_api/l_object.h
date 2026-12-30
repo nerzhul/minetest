@@ -88,21 +88,6 @@ private:
 	// get_hp(self)
 	static int l_get_hp(lua_State *L);
 
-	// get_inventory(self)
-	static int l_get_inventory(lua_State *L);
-
-	// get_wield_list(self)
-	static int l_get_wield_list(lua_State *L);
-
-	// get_wield_index(self)
-	static int l_get_wield_index(lua_State *L);
-
-	// get_wielded_item(self)
-	static int l_get_wielded_item(lua_State *L);
-
-	// set_wielded_item(self, item, skip_anim)
-	static int l_set_wielded_item(lua_State *L);
-
 	// set_armor_groups(self, groups)
 	static int l_set_armor_groups(lua_State *L);
 

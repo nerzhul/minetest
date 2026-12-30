@@ -41,9 +41,9 @@ port=${FACTUANTI_PORT:-39253}
 # The stock-protocol test peer's identity. The auth entry is seeded with the
 # SAME password so the driver logs in through the real SRP path (the auth
 # database is opened at server start, so the seed must precede the server).
-# 'interact' gates INTERACT/inventory actions; 'give' gates the builtin's
-# /giveme chat command (builtin/game/chat.lua — it shadows the server's
-# native /giveme handler).
+# 'interact' gates INTERACT/inventory actions; 'give' gates the /giveme and
+# /give chat commands (Rust registry entries — the generic command
+# transport dispatches them before the builtin chat hook).
 driver_name=E2eDriver
 driver_password=e2e-secret
 driver_privs=interact,give,privs
@@ -162,6 +162,20 @@ if [ "$ready" -eq 1 ]; then
 		else
 			driver_status=FAIL
 			echo "driver cycle scenario FAILED (see output above)"
+		fi
+		# Increment 3e runtime row: the drop → item-entity → pickup loop
+		# through the builtin path — the routed Drop fires item_OnDrop
+		# (the builtin spawns the entity) + the Rust TAKE, and the punch
+		# routes through core.item_pickup → core.add_item_to_player →
+		# the Rust adapter (the live Lua → Rust inventory bridge).
+		echo "== driver scenario: drop-pickup =="
+		if "$driver" --host 127.0.0.1 --port "$port" \
+				--name "$driver_name" --password "$driver_password" \
+				--scenario drop_pickup --results-log "$results"; then
+			:
+		else
+			driver_status=FAIL
+			echo "driver drop-pickup scenario FAILED (see output above)"
 		fi
 		# NOTE: no water-flow e2e step — water is a terrain-role node and
 		# the F01/F10 placement gate refuses to place non-placeable nodes

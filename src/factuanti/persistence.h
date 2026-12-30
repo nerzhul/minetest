@@ -169,6 +169,14 @@ public:
 	uint32_t applyPlayerWrites(const FactoryPlayerWritePod *writes,
 			uint32_t count);
 
+	/// Rebuild the transport mirrors of the batch-touched container positions
+	/// from the Rust-authoritative store (inventory-rust-authority Increment
+	/// 1d / roadmap amendment A1). Runs INSIDE the still-open write
+	/// transaction (the container read entries are `_locked`) with the
+	/// environment locked; positions without a Rust store are left untouched.
+	void rebuildTouchedContainerMirrors(
+			const std::vector<FactoryBatchOpPod> &hints);
+
 	/// Grouped durable save of the touched map blocks (one database; the
 	/// engine save is acknowledged only after its durable write succeeds).
 	/// Returns false when any block failed.
