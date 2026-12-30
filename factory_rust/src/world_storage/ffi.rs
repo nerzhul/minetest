@@ -901,6 +901,10 @@ pub unsafe extern "C" fn factory_world_auth_create(
     if input.is_null() {
         return ERR_INVALID;
     }
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread writes auth on
+    // join while the Emerge threads load blocks.
+    let _storage_guard = super::storage_lock();
     let Some(mut entry) = auth_input_to_entry(&*input) else {
         return ERR_INVALID;
     };
@@ -931,6 +935,10 @@ pub unsafe extern "C" fn factory_world_auth_save(
     if input.is_null() {
         return ERR_INVALID;
     }
+    // Serialize the single sqlite connection (rusqlite's Connection is
+    // !Sync — concurrent borrows panic): the server thread writes auth
+    // (privilege changes, session end) while the Emerge threads load/save.
+    let _storage_guard = super::storage_lock();
     let Some(mut entry) = auth_input_to_entry(&*input) else {
         return ERR_INVALID;
     };
