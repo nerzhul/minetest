@@ -62,6 +62,14 @@ pub const PHASE_OBJECTIVES: [&[PhaseObjective]; 6] = [
             done: ObjectiveDone::Quest(14),
         },
         PhaseObjective {
+            text: "Craft a purifier",
+            done: ObjectiveDone::Quest(16),
+        },
+        PhaseObjective {
+            text: "Purify ore -> concentrate + gangue in the purifier",
+            done: ObjectiveDone::Quest(17),
+        },
+        PhaseObjective {
             text: "Craft a generator",
             done: ObjectiveDone::Quest(15),
         },
@@ -70,7 +78,7 @@ pub const PHASE_OBJECTIVES: [&[PhaseObjective]; 6] = [
             done: ObjectiveDone::Quest(5),
         },
         PhaseObjective {
-            text: "Smelt a first ingot — furnace: iron ore + coal fuel",
+            text: "Smelt a first ingot — furnace: concentrate + coal fuel",
             done: ObjectiveDone::Quest(3),
         },
         PhaseObjective {

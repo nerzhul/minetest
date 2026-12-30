@@ -218,6 +218,21 @@ pub fn load_quests() -> Result<Vec<QuestDef>, QuestLoadError> {
             kind: QuestKind::ItemCrafted(item_id("factuanti:generator_coal")?),
             target: 1,
         },
+        QuestDef {
+            id: 16,
+            title: "First purifier",
+            description: "Craft a purifier at the craft grid (6 stone).",
+            kind: QuestKind::ItemCrafted(item_id("factuanti:purifier_mk1")?),
+            target: 1,
+        },
+        QuestDef {
+            id: 17,
+            title: "First concentrate",
+            description:
+                "Run the purifier: 4 raw ore become the metal concentrate the furnace smelts.",
+            kind: QuestKind::ItemProduced(item_id("factuanti:iron_ore")?),
+            target: 1,
+        },
     ];
     for def in &defs {
         validate(def)?;

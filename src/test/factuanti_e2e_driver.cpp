@@ -3222,7 +3222,7 @@ private:
 		static const char *kPhaseP0Hud =
 				"Phase 0 — Survival · 0/4 objectives";
 		static const char *kPhaseP1Hud =
-				"Phase 1 — Coal & Tier-1 · 1/6 objectives";
+				"Phase 1 — Coal & Tier-1 · 1/8 objectives";
 		static const char *kRefusalLine =
 				"Pickaxe required — bare hands cannot mine stone or ore.";
 		static const char *kLockedLine =
@@ -3873,7 +3873,7 @@ private:
 		// The phase HUD switches to P1 (contract §7.6: the guidance phase
 		// derives from the same milestone set and never bypasses the
 		// server enforcement). At the M0 moment the completed-P1-objective
-		// count is 1/6: the coal feat is the only P1 objective done.
+		// count is 1/8: the coal feat is the only P1 objective done.
 		if (!waitFor([this] {
 				for (const auto &entry : m_huds)
 					if (entry.second.type == HUD_ELEM_TEXT &&

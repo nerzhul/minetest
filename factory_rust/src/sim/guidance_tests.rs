@@ -147,7 +147,7 @@ fn guidance_view_tracks_objective_progress() {
     sim.completed_milestones.insert(0);
     let view2 = sim.guidance_view("erin");
     assert_eq!(view2.phase, 1);
-    assert_eq!(view2.obj_total, 6, "P1 has six objectives");
+    assert_eq!(view2.obj_total, 8, "P1 has eight objectives");
     assert_eq!(view2.obj_done, 0);
 }
 
@@ -378,6 +378,10 @@ fn craft_objectives_carry_registry_recipe_summary() {
     );
     assert_eq!(
         guidance::objective_display_text(&sim, &p1[2]),
+        "Craft a purifier — 6x stone at the craft grid (I)"
+    );
+    assert_eq!(
+        guidance::objective_display_text(&sim, &p1[4]),
         "Craft a generator — 9x stone at the craft grid (I)"
     );
     // A milestone-backed objective (M0) carries no recipe suffix.
