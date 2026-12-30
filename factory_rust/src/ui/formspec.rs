@@ -132,8 +132,8 @@ pub fn build_guide_formspec(sim: &FactorySim, player: &str) -> Option<String> {
     fs.push_str("background[0,0;9,10;factuanti_ui_guide_panel.png]");
     // Pastel-family styling: cream labels on the dusty panel, soft slate
     // button (formspec v1 has no per-element color, only style selectors).
-    fs.push_str("style[label;textcolor=#F2EDE4;]");
-    fs.push_str("style[button;textcolor=#FFFFFF;bgcolor=#4A5568;]");
+    fs.push_str("style[label;textcolor=#F2EDE4]");
+    fs.push_str("style[button;textcolor=#FFFFFF;bgcolor=#4A5568]");
     fs.push_str("label[0,0.45;Factuanti — progression guide]");
     fs.push_str(&format!(
         "label[0,1.5;{}]",
@@ -989,5 +989,25 @@ mod tests {
                 fs
             );
         }
+    }
+
+    #[test]
+    fn formspec_guide_styles_have_no_trailing_semicolon() {
+        let sim = FactorySim::new(2);
+        let fs = build_guide_formspec(&sim, "p").unwrap();
+        // The client's style parser splits the element on ';' — a trailing
+        // semicolon yields an empty token and a "Property missing value"
+        // error (and the style is not applied). The exact strings below only
+        // match when no trailing ';' is emitted.
+        assert!(
+            fs.contains("style[label;textcolor=#F2EDE4]"),
+            "label style: {}",
+            fs
+        );
+        assert!(
+            fs.contains("style[button;textcolor=#FFFFFF;bgcolor=#4A5568]"),
+            "button style: {}",
+            fs
+        );
     }
 }
