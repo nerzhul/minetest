@@ -66,6 +66,21 @@ static void convertTileDef(const TileDefPod &pod, TileDef &out)
 	}
 }
 
+// --- Conversion SoundSpecPod → SoundSpec engine ----------------------------
+//
+// Nom null/"" = non défini : on retourne un SoundSpec vide et l'appelant
+// conserve le défaut ContentFeatures (sound_dig = "__group" →
+// default_dig_<groupe>, les autres sont vides). Pitch 0 (invalide pour
+// OpenAL) retombe sur 1.0.
+
+static SoundSpec convertSoundSpec(const SoundSpecPod &pod)
+{
+	if (!pod.name || pod.name[0] == '\0')
+		return SoundSpec();
+	return SoundSpec(pod.name, pod.gain, false, 0.0f,
+			pod.pitch > 0.0f ? pod.pitch : 1.0f, 0.0f);
+}
+
 // --- Callbacks appelés par le Rust pour chaque définition --------------------
 
 static NodeDefManager *g_nodedef_target = nullptr;
@@ -144,6 +159,15 @@ extern "C" void nodeRegisterCallback(const NodeDefPod *pod)
 	if (pod->post_effect_color != 0)
 		f.post_effect_color = video::SColor(pod->post_effect_color);
 	f.sunlight_propagates = pod->sunlight_propagates;
+
+	// Sounds wave : palette sonore du node (games/factuanti/sounds/).
+	// sound_dig garde le défaut ContentFeatures ("__group" →
+	// default_dig_<groupe>) quand le pod ne fournit pas de nom.
+	SoundSpec snd_dig = convertSoundSpec(pod->sound_dig);
+	if (snd_dig.exists())
+		f.sound_dig = snd_dig;
+	f.sound_dug = convertSoundSpec(pod->sound_dug);
+	f.sound_footstep = convertSoundSpec(pod->sound_footstep);
 
 	// Liquids carry light (paramtype = "light", the minetest_game
 	// convention): the liquid mesh borrows the light of the node above when
@@ -239,6 +263,17 @@ extern "C" void nodeRegisterCallback(const NodeDefPod *pod)
 				itemdef.description = pod->description;
 			itemdef.stack_max = 99;
 			itemdef.node_placement_prediction = pod->name;
+			// Sounds wave : le son de placement est lu sur l'ItemDefinition
+			// de l'item TENU (game.cpp selected_def.sound_place) — c'est
+			// l'item node, donc on le porte ici. Sérialisé vers le client
+			// par ItemDefinition::serialize (sound_place/sound_place_failed).
+			SoundSpec snd_place = convertSoundSpec(pod->sound_place);
+			if (snd_place.exists())
+				itemdef.sound_place = snd_place;
+			SoundSpec snd_place_failed =
+					convertSoundSpec(pod->sound_place_failed);
+			if (snd_place_failed.exists())
+				itemdef.sound_place_failed = snd_place_failed;
 			g_nodeitem_target->registerItem(itemdef);
 		}
 	}

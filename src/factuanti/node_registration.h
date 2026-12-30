@@ -57,6 +57,18 @@ struct TileDefPod {
 	float animation_length;       // secondes par frame
 };
 
+// Sound playback spec (sounds wave) — miroit du SoundSpec engine
+// (src/sound_spec.h) : name = basename du media sans extension (null/"" =
+// non défini — le défaut engine s'applique), gain/pitch scalent la lecture.
+// Le bridge C++ copie la name pendant le callback et sérialise
+// name/gain/pitch/fade vers le client avec les defs node/item. Miroir
+// #[repr(C)] de factory_rust/src/types.rs SoundSpecPod — 16 octets.
+struct SoundSpecPod {
+	const char *name;
+	float gain;
+	float pitch;
+};
+
 struct NodeDefPod {
 	const char *name;             // requis, ex: "factuanti:miner_mk1"
 	const char *description;
@@ -133,6 +145,17 @@ struct NodeDefPod {
 	// node (mapgen propagateSunlight). True for the liquids so the
 	// underwater view is lit instead of black under the tint.
 	bool sunlight_propagates;
+	// Sounds wave : palette sonore du node (assignée par matériau côté Rust
+	// — voir factory_rust/src/nodes.rs assign_sounds et
+	// games/factuanti/SOUNDS.md). Nom null/"" = non défini (défaut
+	// engine). Mappés sur ContentFeatures.sound_dig/sound_dug/
+	// sound_footstep et sur l'ItemDefinition de l'item node
+	// (sound_place/sound_place_failed).
+	SoundSpecPod sound_dig;
+	SoundSpecPod sound_dug;
+	SoundSpecPod sound_footstep;
+	SoundSpecPod sound_place;
+	SoundSpecPod sound_place_failed;
 };
 
 struct ItemDefPod {

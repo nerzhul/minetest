@@ -3237,7 +3237,12 @@ void Server::fillMediaCache()
 	fs::GetRecursiveDirs(paths,
 		porting::path_user + DIR_DELIM "textures" DIR_DELIM "server");
 	fs::GetRecursiveDirs(paths,
-		m_gamespec.path + DIR_DELIM "textures");
+		m_gamespec.path + DIR_DELIM + "textures");
+	// Game-level sounds: mods get <mod>/sounds via getModsMediaPaths, but a
+	// game that loads no mods (Factuanti) still needs its own sounds/ served
+	// — same media protocol, no client change.
+	fs::GetRecursiveDirs(paths,
+		m_gamespec.path + DIR_DELIM + "sounds");
 	m_modmgr->getModsMediaPaths(paths);
 
 	// Collect media file information from paths into cache

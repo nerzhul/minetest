@@ -387,6 +387,11 @@ historical PASS line is not current evidence).
       P1-A S3); the early-game slice ends at ingots + first automation by design.
 - [ ] **Stage 7 — Deep progression (electronics → solar/oil → nuclear → rocket)**: out of
       scope (roadmap §5, P2-B waves).
+- [ ] **Sound pass (human ear, any stage)**: chop a trunk (wood dig loop → wood break →
+      sapling), mine stone/ore with the pickaxe (loop → break), place blocks (material
+      thud + refused-place bonk), footsteps on dirt/stone/wood/metal, jump + damage sounds.
+      The assets live in `games/factuanti/sounds/` (see `SOUNDS.md`); this is the only
+      acceptance item no headless harness can verify.
 
 A human Tier-3 run of Stages 0–5 follows §1–§2 exactly (the Tier 0 path stops at M0, §1);
 any friction found becomes a fix-forward increment (roadmap §4).

@@ -750,9 +750,37 @@ mod tests {
     /// liquid_* + post_effect_color) after `diggable` — 224 bytes.
     #[test]
     fn dig_pod_layout() {
-        use crate::types::{ItemDefPod, NodeDefPod};
-        assert_eq!(std::mem::size_of::<NodeDefPod>(), 224);
+        use crate::types::{ItemDefPod, NodeDefPod, SoundSpecPod};
+        assert_eq!(std::mem::size_of::<NodeDefPod>(), 304);
         assert_eq!(std::mem::align_of::<NodeDefPod>(), 8);
+        // Sounds wave: the sound specs appended after `sunlight_propagates`.
+        assert_eq!(std::mem::size_of::<SoundSpecPod>(), 16);
+        assert_eq!(std::mem::align_of::<SoundSpecPod>(), 8);
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, sound_dig),
+            224,
+            "ABI: NodeDefPod::sound_dig (sounds wave)"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, sound_dug),
+            240,
+            "ABI: NodeDefPod::sound_dug (sounds wave)"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, sound_footstep),
+            256,
+            "ABI: NodeDefPod::sound_footstep (sounds wave)"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, sound_place),
+            272,
+            "ABI: NodeDefPod::sound_place (sounds wave)"
+        );
+        assert_eq!(
+            std::mem::offset_of!(NodeDefPod, sound_place_failed),
+            288,
+            "ABI: NodeDefPod::sound_place_failed (sounds wave)"
+        );
         assert_eq!(
             std::mem::offset_of!(NodeDefPod, drop_item_id),
             150,

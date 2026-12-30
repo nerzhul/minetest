@@ -95,15 +95,21 @@ static_assert(sizeof(FactoryPlayerCraftResultPod) == 24,
 
 // NodeDefPod (phase 1 + groupes factory_fluid/logistics phases 4b/5b +
 // forest & tools wave dig_immediate/drop_chance + water wave liquid
-// fields) : 224 octets (les champs i16 absorbent le padding),
-// group_factory_fluid à l'offset 134, group_factory_logistics à l'offset
-// 136, drop_item_id à l'offset 150 (phase 6), dig_immediate 152,
-// drop_chance_item_id 154, drop_chance_percent 156, diggable 157,
-// tiles_special 160 (water wave), liquid_alternative_flowing 192,
-// liquid_alternative_source 200, liquid_type 208, liquid_move_physics
-// 209, liquid_viscosity 210, liquid_renewable 211, liquid_range 212,
-// post_effect_color 216 (mesuré côté Rust #[repr(C)] — dig_pod_layout).
-static_assert(sizeof(NodeDefPod) == 224, "ABI: NodeDefPod");
+// fields + sounds wave sound_* specs) : 304 octets (les champs i16
+// absorbent le padding), group_factory_fluid à l'offset 134,
+// group_factory_logistics à l'offset 136, drop_item_id à l'offset 150
+// (phase 6), dig_immediate 152, drop_chance_item_id 154,
+// drop_chance_percent 156, diggable 157, tiles_special 160 (water wave),
+// liquid_alternative_flowing 192, liquid_alternative_source 200,
+// liquid_type 208, liquid_move_physics 209, liquid_viscosity 210,
+// liquid_renewable 211, liquid_range 212, post_effect_color 216
+// (mesuré côté Rust #[repr(C)] — dig_pod_layout), sunlight_propagates
+// 220 (water lighting wave), sound_dig 224, sound_dug 240,
+// sound_footstep 256, sound_place 272, sound_place_failed 288
+// (sounds wave).
+static_assert(sizeof(SoundSpecPod) == 16, "ABI: SoundSpecPod");
+static_assert(alignof(SoundSpecPod) == 8, "ABI: SoundSpecPod align");
+static_assert(sizeof(NodeDefPod) == 304, "ABI: NodeDefPod");
 static_assert(offsetof(NodeDefPod, diggable) == 157,
 		"ABI: NodeDefPod::diggable offset");
 static_assert(offsetof(NodeDefPod, group_factory_fluid) == 134,
@@ -139,6 +145,17 @@ static_assert(offsetof(NodeDefPod, post_effect_color) == 216,
 		"ABI: NodeDefPod::post_effect_color offset");
 static_assert(offsetof(NodeDefPod, sunlight_propagates) == 220,
 		"ABI: NodeDefPod::sunlight_propagates offset (water lighting wave)");
+// Sounds wave: the sound specs appended after `sunlight_propagates`.
+static_assert(offsetof(NodeDefPod, sound_dig) == 224,
+		"ABI: NodeDefPod::sound_dig offset (sounds wave)");
+static_assert(offsetof(NodeDefPod, sound_dug) == 240,
+		"ABI: NodeDefPod::sound_dug offset (sounds wave)");
+static_assert(offsetof(NodeDefPod, sound_footstep) == 256,
+		"ABI: NodeDefPod::sound_footstep offset (sounds wave)");
+static_assert(offsetof(NodeDefPod, sound_place) == 272,
+		"ABI: NodeDefPod::sound_place offset (sounds wave)");
+static_assert(offsetof(NodeDefPod, sound_place_failed) == 288,
+		"ABI: NodeDefPod::sound_place_failed offset (sounds wave)");
 
 // ItemDefPod (forest & tools wave : tool_maxlevel/tool_uses/
 // tool_punch_interval/tool_dig_times après item_type) : 56 octets.
@@ -730,6 +747,56 @@ TEST_CASE("Factuanti: registration nodes/items depuis Rust", "[factuanti]")
 			nodedef->getId("factuanti:water_source"));
 	CHECK(nodedef->getId("mapgen_dirt_with_grass") ==
 			nodedef->getId("factuanti:dirt_with_grass"));
+
+	delete itemdef;
+	delete nodedef;
+}
+
+TEST_CASE("Factuanti: les sons de matériau sont câblés sur les nodes",
+		"[factuanti]")
+{
+	IWritableItemDefManager *itemdef = createItemDefManager();
+	NodeDefManager *nodedef = createNodeDefManager();
+	REQUIRE(nodedef);
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+
+	// Tronc d'arbre : famille bois (son de sciage + casse + pas)
+	const ContentFeatures &trunk =
+			nodedef->get(nodedef->getId("factuanti:tree_trunk"));
+	CHECK(trunk.sound_dig.name == "factuanti_dig_wood");
+	CHECK(trunk.sound_dug.name == "factuanti_dug_wood");
+	CHECK(trunk.sound_footstep.name == "factuanti_step_wood");
+	// Le dig est tronqué (il se répète à chaque cycle de punch)
+	CHECK(trunk.sound_dig.gain > 0.5f);
+	CHECK(trunk.sound_dig.gain < 0.6f);
+
+	// Machine : métal industriel
+	const ContentFeatures &miner =
+			nodedef->get(nodedef->getId("factuanti:miner_mk1"));
+	CHECK(miner.sound_dig.name == "factuanti_dig_machine");
+	CHECK(miner.sound_dug.name == "factuanti_dug_machine");
+	CHECK(miner.sound_footstep.name == "factuanti_step_metal");
+
+	// Minerais : son de pioche sur la roche (métal)
+	const ContentFeatures &iron =
+			nodedef->get(nodedef->getId("factuanti:ore_iron"));
+	CHECK(iron.sound_dig.name == "factuanti_dig_metal");
+	CHECK(iron.sound_dug.name == "factuanti_dug_metal");
+
+	// Node absent de la table : le défaut engine est conservé
+	// (sound_dig = "__group" → default_dig_<groupe>, silencieux ici)
+	const ContentFeatures &lava =
+			nodedef->get(nodedef->getId("factuanti:lava_source"));
+	CHECK(lava.sound_dig.name == "__group");
+	CHECK(!lava.sound_dug.exists());
+
+	// Le son de placement est porté par l'ItemDefinition de l'item node
+	// (c'est l'item TENU que game.cpp lit pour le son de pose)
+	const ItemDefinition &stone_item = itemdef->get("factuanti:stone");
+	CHECK(stone_item.sound_place.name == "factuanti_place_stone");
+	CHECK(stone_item.sound_place_failed.name == "factuanti_place_failed");
+	const ItemDefinition &trunk_item = itemdef->get("factuanti:tree_trunk");
+	CHECK(trunk_item.sound_place.name == "factuanti_place_wood");
 
 	delete itemdef;
 	delete nodedef;

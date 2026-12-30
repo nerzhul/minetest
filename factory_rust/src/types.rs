@@ -55,6 +55,29 @@ pub struct TileDefPod {
     pub animation_length: f32,
 }
 
+/// Sound playback spec (sounds wave). Mirrors the engine `SoundSpec`
+/// (src/sound_spec.h): name = the media file basename without extension
+/// (null/"" = unset — the engine default applies), gain/pitch scale playback.
+/// The C++ bridge copies the name during the registration callback and
+/// serializes name/gain/pitch/fade to the client with the node/item defs.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SoundSpecPod {
+    pub name: *const c_char,
+    pub gain: f32,
+    pub pitch: f32,
+}
+
+impl Default for SoundSpecPod {
+    fn default() -> Self {
+        SoundSpecPod {
+            name: std::ptr::null(),
+            gain: 1.0,
+            pitch: 1.0,
+        }
+    }
+}
+
 /// POD definition of a node, passed from Rust to C++.
 ///
 /// # Safety
@@ -212,6 +235,27 @@ pub struct NodeDefPod {
     /// propagate). True for the liquids: without it the sun never reaches
     /// the underwater view and the swim view reads black under the tint.
     pub sunlight_propagates: bool,
+
+    // === Sounds wave: the material sound palette ============================
+    //
+    // Assigned per node by `assign_sounds` in nodes.rs (name → material
+    // table); the C++ bridge maps them onto ContentFeatures.sound_* and the
+    // node item's ItemDefinition.sound_place*. Null names = unset (the
+    // engine defaults apply). See games/factuanti/SOUNDS.md.
+    /// `ContentFeatures.sound_dig` — the repeated punch sound while mining.
+    pub sound_dig: SoundSpecPod,
+
+    /// `ContentFeatures.sound_dug` — played once when the node breaks.
+    pub sound_dug: SoundSpecPod,
+
+    /// `ContentFeatures.sound_footstep` — walking on the node.
+    pub sound_footstep: SoundSpecPod,
+
+    /// `ItemDefinition.sound_place` of the node's item — placement thud.
+    pub sound_place: SoundSpecPod,
+
+    /// `ItemDefinition.sound_place_failed` — refused-placement bonk.
+    pub sound_place_failed: SoundSpecPod,
 }
 
 /// Default pod values: the hand-diggable default (`dig_immediate = 2`, the
@@ -259,6 +303,14 @@ impl Default for NodeDefPod {
             liquid_range: 0,
             post_effect_color: 0,
             sunlight_propagates: false,
+            // Sounds wave: unset by default — assign_sounds() fills the
+            // palette per material; the guard test rejects a diggable node
+            // left without sounds.
+            sound_dig: SoundSpecPod::default(),
+            sound_dug: SoundSpecPod::default(),
+            sound_footstep: SoundSpecPod::default(),
+            sound_place: SoundSpecPod::default(),
+            sound_place_failed: SoundSpecPod::default(),
         }
     }
 }

@@ -41,12 +41,166 @@ fn empty_tile() -> TileDefPod {
     }
 }
 
+// --- Sounds wave: the material sound palette --------------------------------
+//
+// Assets: games/factuanti/sounds/ (synthesized — see games/factuanti/SOUNDS.md). The
+// engine plays them from ContentFeatures.sound_dig/sound_dug/sound_footstep
+// and the node item's ItemDefinition.sound_place/sound_place_failed; the
+// names cross the bridge through the SoundSpecPod tail of NodeDefPod.
+//
+// Playback gains: dig sounds re-trigger every dig-animation cycle (~0.286 s,
+// src/client/camera.cpp) and footsteps fire per view-bob step, so both are
+// trimmed; break/place sounds are one-shots near unity. The three player
+// feedback sounds (player_jump/damage/falling_damage) carry their own gain —
+// hardcoded 0.5 in src/client/sound_maker.cpp.
+
+const GAIN_DIG: f32 = 0.55;
+const GAIN_DUG: f32 = 0.9;
+const GAIN_STEP: f32 = 0.4;
+const GAIN_PLACE: f32 = 0.75;
+const GAIN_PLACE_FAILED: f32 = 0.7;
+
+/// The sound set of one material family. An empty `step` means no footstep
+/// sound (the engine then stays silent while walking on the node).
+struct MatSounds {
+    dig: &'static str,
+    dug: &'static str,
+    step: &'static str,
+    place: &'static str,
+}
+
+const MAT_DIRT: MatSounds = MatSounds {
+    dig: "dirt",
+    dug: "dirt",
+    step: "dirt",
+    place: "stone",
+};
+const MAT_SAND: MatSounds = MatSounds {
+    dig: "sand",
+    dug: "sand",
+    step: "sand",
+    place: "stone",
+};
+const MAT_STONE: MatSounds = MatSounds {
+    dig: "stone",
+    dug: "stone",
+    step: "stone",
+    place: "stone",
+};
+const MAT_WOOD: MatSounds = MatSounds {
+    dig: "wood",
+    dug: "wood",
+    step: "wood",
+    place: "wood",
+};
+const MAT_LEAVES: MatSounds = MatSounds {
+    dig: "leaves",
+    dug: "leaves",
+    step: "leaves",
+    place: "wood",
+};
+const MAT_METAL: MatSounds = MatSounds {
+    dig: "metal",
+    dug: "metal",
+    step: "metal",
+    place: "metal",
+};
+const MAT_MACHINE: MatSounds = MatSounds {
+    dig: "machine",
+    dug: "machine",
+    step: "metal",
+    place: "metal",
+};
+
+/// Material family per node name (None = no sound set: the liquids —
+/// diggable = false — and anything not listed). The guard test at the bottom
+/// of this file rejects a diggable node missing from this table, so new
+/// nodes cannot ship silent.
+fn sound_material(name: &str) -> Option<MatSounds> {
+    let mat = match name {
+        // Terrain
+        "factuanti:dirt" | "factuanti:dirt_with_grass" => MAT_DIRT,
+        "factuanti:sand" => MAT_SAND,
+        "factuanti:stone"
+        | "factuanti:cobble"
+        | "factuanti:ore_limestone"
+        | "factuanti:ore_silica"
+        | "factuanti:ore_coal" => MAT_STONE,
+        // Forest
+        "factuanti:tree_trunk" => MAT_WOOD,
+        "factuanti:tree_leaves" | "factuanti:tree_sapling" => MAT_LEAVES,
+        // Ore deposits (pickaxe-on-rock ring)
+        "factuanti:ore_iron"
+        | "factuanti:ore_copper"
+        | "factuanti:ore_silver"
+        | "factuanti:ore_gold"
+        | "factuanti:ore_uranium" => MAT_METAL,
+        // Factory machines and logistics
+        "factuanti:miner_mk1"
+        | "factuanti:furnace_mk1"
+        | "factuanti:assembler_mk1"
+        | "factuanti:belt_mk1"
+        | "factuanti:power_pole"
+        | "factuanti:generator_coal"
+        | "factuanti:chest"
+        | "factuanti:pipe"
+        | "factuanti:pump"
+        | "factuanti:tank"
+        | "factuanti:boiler"
+        | "factuanti:steam_turbine"
+        | "factuanti:sorter"
+        | "factuanti:merger"
+        | "factuanti:splitter"
+        | "factuanti:electric_furnace"
+        | "factuanti:mixer"
+        | "factuanti:refinery"
+        | "factuanti:enricher"
+        | "factuanti:purifier_mk1"
+        | "factuanti:solar_panel"
+        | "factuanti:wind_turbine"
+        | "factuanti:battery" => MAT_MACHINE,
+        // Liquids: silent by design — the waters are not diggable, the lava
+        // source is a static mapgen placeholder with no material sound; no
+        // footstep in water in v1.
+        _ => return None,
+    };
+    Some(mat)
+}
+
+fn snd(name: &str, gain: f32) -> SoundSpecPod {
+    SoundSpecPod {
+        name: store_string(name),
+        gain,
+        pitch: 1.0,
+    }
+}
+
+/// Fills the sound specs of every node that has a material family. Called at
+/// the end of `get_node_definitions` — the string pointers live in the same
+/// thread-local storage as the tiles/descriptions (valid for the whole FFI
+/// registration call).
+fn assign_sounds(defs: &mut [NodeDefPod]) {
+    for pod in defs.iter_mut() {
+        let name = c_ptr_to_string(pod.name);
+        let Some(m) = sound_material(&name) else {
+            continue;
+        };
+        pod.sound_dig = snd(&format!("factuanti_dig_{}", m.dig), GAIN_DIG);
+        pod.sound_dug = snd(&format!("factuanti_dug_{}", m.dug), GAIN_DUG);
+        if !m.step.is_empty() {
+            pod.sound_footstep = snd(&format!("factuanti_step_{}", m.step), GAIN_STEP);
+        }
+        pod.sound_place = snd(&format!("factuanti_place_{}", m.place), GAIN_PLACE);
+        pod.sound_place_failed = snd("factuanti_place_failed", GAIN_PLACE_FAILED);
+    }
+}
+
 /// Returns all the game's node definitions.
 ///
 /// The pointers in the returned structs are valid until the next call to
 /// this function (thread-local storage).
 pub fn get_node_definitions() -> Vec<NodeDefPod> {
-    vec![
+    let mut defs = vec![
         // Machines
         NodeDefPod {
             name: store_string("factuanti:miner_mk1"),
@@ -1302,7 +1456,9 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             drop_item_id: -1, // the sapling itself
             ..NodeDefPod::default()
         },
-    ]
+    ];
+    assign_sounds(&mut defs);
+    defs
 }
 
 /// Returns all the game's item definitions.
@@ -1393,4 +1549,47 @@ fn node_info_map() -> &'static HashMap<String, NodeFactuantiInfo> {
 /// Factuanti info of a node by its name (None if unknown).
 pub fn node_info(name: &str) -> Option<&'static NodeFactuantiInfo> {
     node_info_map().get(name)
+}
+
+#[cfg(test)]
+mod sounds_tests {
+    use super::*;
+
+    /// Sounds wave contract: every diggable node carries the full material
+    /// sound set (dig + break + place, plus a footstep sound when walkable);
+    /// the liquids (diggable = false) stay silent. A new node missing from
+    /// the sound_material table fails here instead of shipping silent.
+    #[test]
+    fn diggable_nodes_have_sounds() {
+        let defs = get_node_definitions();
+        let mut checked = 0;
+        for def in &defs {
+            // Liquid-drawtype nodes stay silent by design — the waters are
+            // not diggable, and the lava source (a static mapgen placeholder
+            // that keeps the diggable default) has no material sound either.
+            if def.drawtype == NodeDrawType::Liquid
+                || def.drawtype == NodeDrawType::FloweringLiquid
+                || !def.diggable
+            {
+                continue;
+            }
+            let name = c_ptr_to_string(def.name);
+            assert!(!def.sound_dig.name.is_null(), "{name}: missing dig sound");
+            assert!(!def.sound_dug.name.is_null(), "{name}: missing break sound");
+            assert!(
+                !def.sound_place.name.is_null(),
+                "{name}: missing place sound"
+            );
+            if def.walkable {
+                assert!(
+                    !def.sound_footstep.name.is_null(),
+                    "{name}: walkable node missing footstep sound"
+                );
+            }
+            checked += 1;
+        }
+        // Sanity: the table covers the game's diggable content (44 nodes,
+        // the 5 liquid-drawtype nodes excluded).
+        assert!(checked >= 35, "too few diggable nodes checked: {checked}");
+    }
 }

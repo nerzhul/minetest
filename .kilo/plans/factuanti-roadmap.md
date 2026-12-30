@@ -30,6 +30,7 @@ cycle, drop-pickup and tier0-survival PASS**. `f11_chains` stalled at gold_wire=
 | `factuanti-11b-implementation-content.md` | Design reference F10–F19; F27/F28 sections pending | Reference; its status banners are historical |
 | `factuanti-11c-implementation-world-systems.md` | Design reference F20–F26; F26 section pending | Reference; its status banners are historical |
 | `factuanti-guidance-hud.md` | Design reference for phases, HUDs, feats and machine ownership/access | Reference; no separate backlog |
+| `factuanti-sounds.md` | Sounds wave: design reference + work spec (29 synthesized assets, ABI sound fields, per-material assignment) | Reference; S1–S5 landed 2026-12-30 (human in-game sound pass pending, SURVIVAL.md §7); S6 (pitch jitter) open |
 | `factuanti-09-ffi-reference.md` | FFI/API reference | Living reference; E5 sync debt is explicit in its header |
 | `factuanti-10-code-reference.md` | C++/engine integration reference | Living reference; E5 sync debt is explicit in its header |
 | `games/factuanti/SURVIVAL.md` | Click-by-click player guide and human-run checklist | Player documentation; update with each playable increment |
