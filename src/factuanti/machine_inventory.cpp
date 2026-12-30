@@ -333,7 +333,7 @@ void pushPlayerListsToStore(FactoryHandle *handle, Inventory *native_inv,
 	if (!factory_player_inventory_at(handle, player_key.c_str()))
 		return; // the bootstrap has not run — nothing to sync
 
-	for (const InventoryList *list : native_inv->getLists()) {
+	for (InventoryList *list : native_inv->getLists()) {
 		const std::string list_name = list->getName();
 		const u32 size = list->getSize();
 		if (list_name.empty() || list_name.size() > 15 || size == 0 ||
@@ -341,28 +341,37 @@ void pushPlayerListsToStore(FactoryHandle *handle, Inventory *native_inv,
 			// Outside the FFI domain: fail closed, never guess.
 			continue;
 		}
+		// Quarantine registry-unknown items out of the native list FIRST:
+		// the store cannot represent them, and leaving them in place would
+		// skip the whole list — the store stays stale and the next
+		// store→native rebuild would clobber whatever the player picked up
+		// meanwhile. Each quarantined item is logged (non-obtainable
+		// terrain items, e.g. dirt_with_grass, cannot be held meaningfully
+		// anyway).
+		for (u32 i = 0; i < size; i++) {
+			const ItemStack &stack = list->getItem(i);
+			if (!stack.empty() && !stack.name.empty() &&
+					factory_item_id_from_name(stack.name.c_str()) == 0) {
+				warningstream << "Factuanti: player write-through: quarantined "
+						<< stack.count << "x '" << stack.name << "' from list '"
+						<< list_name << "' of '" << player_key
+						<< "' — unknown to the registry" << std::endl;
+				list->changeItem(i, ItemStack());
+			}
+		}
 		std::vector<FactoryContainerSlotPod> slots(size);
 		bool representable = true;
-		std::string unrepresentable;
 		for (u32 i = 0; i < size; i++) {
 			if (!slotPodFromStack(list->getItem(i), slots[i])) {
+				// Unreachable after the quarantine; fail closed anyway.
 				representable = false;
-				// Identify the item for the log (the skip is list-wide).
-				const ItemStack &st = list->getItem(i);
-				unrepresentable = st.name.empty()
-						? std::string("<unnamed>")
-						: st.name;
 				break;
 			}
 		}
 		if (!representable) {
-			// The store cannot represent registry-unknown items: the list
-			// stays divergent until the next bootstrap (logged, fail
-			// closed — never a silent half-push).
-			warningstream << "Factuanti: player write-through: list '"
-					<< list_name << "' of '" << player_key
-					<< "' holds item '" << unrepresentable
-					<< "' unknown to the registry — skipped" << std::endl;
+			warningstream << "Factuanti: player write-through: unrepresentable "
+					"slot in '" << list_name << "' of '" << player_key
+					<< "' — list skipped" << std::endl;
 			continue;
 		}
 		if (!factory_player_inventory_seed(handle, player_key.c_str(),

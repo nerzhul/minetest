@@ -988,7 +988,8 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 		drop_name = bridge->itemIdToName(info->drop_item_id);
 	}
 
-	if (!drop_name.empty() && itemdef->isKnown(drop_name)) {
+	if (!drop_name.empty() && itemdef->isKnown(drop_name) &&
+			factory_item_id_from_name(drop_name.c_str()) != 0) {
 		const ItemStack drop_stack(drop_name, 1, 0, itemdef);
 		Inventory *inv = digger->getInventory();
 		if (inv) {
@@ -999,6 +1000,13 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 						<< drop_name << " lost" << std::endl;
 			}
 		}
+	} else if (!drop_name.empty() && itemdef->isKnown(drop_name)) {
+		// Non-obtainable terrain node (item_ref None — dirt, dirt with
+		// grass, cobble): the store cannot represent the item, and a
+		// native self-drop would poison the write-through. Drop nothing.
+		verbosestream << "Factuanti: dig drop '" << drop_name
+				<< "' is not registry-representable — nothing dropped"
+				<< std::endl;
 	} else if (!drop_name.empty()) {
 		warningstream << "Factuanti: dig drop '" << drop_name
 				<< "' is not a known item" << std::endl;
