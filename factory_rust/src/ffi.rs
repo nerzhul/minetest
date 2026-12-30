@@ -1432,11 +1432,15 @@ fn parse_machine_recipe_submit(
         return None;
     }
     let machine_type = sim.machines.get(&pos)?.machine_type;
+    // The index list mirrors the formspec view: unlocked recipes only, so
+    // the client's row indices and the server's resolution stay consistent
+    // (locked entries are hidden in both — game design).
     let available: Vec<u16> = sim
         .recipes
         .all()
         .iter()
         .filter(|r| r.machine_type == machine_type)
+        .filter(|r| sim.is_recipe_unlocked(r.id))
         .map(|r| r.id)
         .collect();
     let mut recipe_id: Option<u16> = None;
@@ -1489,10 +1493,10 @@ fn parse_machine_recipe_submit(
         return Some(SubmitPoststate::MachineAccess { pos, access });
     }
     let recipe_id = recipe_id?; // no field → nothing to apply → refusal
-                                // F10 rule U2 revalidation: the index list stays stable (locked entries
-                                // are marked in the view, never renumbered), so a typed submit can
-                                // reference a locked recipe — refuse it here. The batch apply path
-                                // re-checks at set_machine_recipe (belt and suspenders).
+                                // F10 rule U2 revalidation: locked recipes are hidden from the view and
+                                // absent from the index list above, so a typed submit can only reach
+                                // unlocked recipes; the unlock check stays as belt and suspenders (the
+                                // batch apply path re-checks at set_machine_recipe).
     if !sim.is_recipe_unlocked(recipe_id) {
         return None;
     }
