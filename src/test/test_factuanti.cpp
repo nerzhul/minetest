@@ -1068,9 +1068,11 @@ TEST_CASE("Factuanti: FFI — formspecs via FFI brute", "[factuanti]")
 	CHECK(formspec.find("textlist[") != std::string::npos);
 	CHECK(formspec.find("button[0,6.0;8,0.8;set_recipe;") != std::string::npos);
 	CHECK(formspec.find("list[current_player;main;") != std::string::npos);
-	// Noms d'items depuis le registre Rust
-	CHECK(formspec.find("factuanti:iron_ore -> factuanti:iron_ingot") !=
-			std::string::npos);
+	// Lignes de recette au format rate/minute (les recettes verrouillées
+	// sont masquées ; le nom dépend du plafond de progression — le format
+	// est l'invariant stable ici).
+	CHECK(formspec.find("/min)") != std::string::npos);
+	CHECK(formspec.find("[locked]") == std::string::npos);
 
 	// Chest → formspec conteneur (pas de machine ni de fluide)
 	const char *chest_raw = factory_get_node_formspec(handle, 9, 0, 9,

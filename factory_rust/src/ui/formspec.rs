@@ -259,19 +259,20 @@ fn build_machine_formspec(
     if read_only {
         let mut fs = String::new();
         fs.push_str("size[9,6]");
-        fs.push_str(&format!("label[0,0;{} ({})", escape(&info.description), p));
+        fs.push_str(&format!("label[0,0;{} ({})]", escape(&info.description), p));
         fs.push_str(&format!(
             "label[0,0.4;State: {}]",
             state_text(machine.state)
+        ));
+        fs.push_str(&format!(
+            "label[4.5,0.4;Power: {} EU/t]",
+            machine.power_draw
         ));
         if let Some(r) = recipe {
             let pct = (machine.progress * 100)
                 .checked_div(r.time_ticks)
                 .map_or(0, |v| v.min(100));
-            fs.push_str(&format!(
-                "label[0,0.8;Progress: {}% ({}/{})]",
-                pct, machine.progress, r.time_ticks
-            ));
+            fs.push_str(&format!("label[0,0.8;Progress: {}%]", pct));
         }
         fs.push_str(&format!(
             "label[0,1.2;Access: {}]",
@@ -286,10 +287,14 @@ fn build_machine_formspec(
 
     let mut fs = String::new();
     fs.push_str("size[9,12]");
-    fs.push_str(&format!("label[0,0;{} ({})", escape(&info.description), p));
+    fs.push_str(&format!("label[0,0;{} ({})]", escape(&info.description), p));
     fs.push_str(&format!(
         "label[0,0.4;State: {}]",
         state_text(machine.state)
+    ));
+    fs.push_str(&format!(
+        "label[4.5,0.4;Power: {} EU/t]",
+        machine.power_draw
     ));
 
     // Barre de progression
@@ -297,10 +302,7 @@ fn build_machine_formspec(
         let pct = (machine.progress * 100)
             .checked_div(r.time_ticks)
             .map_or(0, |v| v.min(100));
-        fs.push_str(&format!(
-            "label[0,0.8;Progress: {}% ({}/{})]",
-            pct, machine.progress, r.time_ticks
-        ));
+        fs.push_str(&format!("label[0,0.8;Progress: {}%]", pct));
         fs.push_str("box[0,1.1;8,0.3;#334455]");
         let bar_width = (pct * 8) / 100;
         if bar_width > 0 {
@@ -341,6 +343,7 @@ fn build_machine_formspec(
         .all()
         .iter()
         .filter(|r| r.machine_type == machine.machine_type)
+        .filter(|r| sim.is_recipe_unlocked(r.id))
         .collect();
     if !available.is_empty() {
         fs.push_str("label[0,3.4;Recipe:]");
@@ -368,16 +371,19 @@ fn build_machine_formspec(
                     out_parts.push(fmt_slot(out.item, out.count));
                 }
             }
-            // F10 rule U2 (UX only): the index list stays stable — locked
-            // entries are marked, never removed or renumbered, so the
-            // server-side submit revalidation stays index-consistent.
-            let locked = !sim.is_recipe_unlocked(r.id);
+            // Locked recipes are hidden (game design: the list shows what
+            // the player can craft). The server resolves CHG:<idx> against
+            // the SAME unlocked-only list (parse_machine_recipe_submit), so
+            // the row indices stay consistent on both sides.
+            // Duration reads as a per-minute rate (1200 ticks = 1 minute).
+            let rate = (1200 + r.time_ticks / 2)
+                .checked_div(r.time_ticks)
+                .unwrap_or(0);
             items.push(escape(&format!(
-                "{} -> {} ({} ticks){}",
+                "{} -> {} ({}/min)",
                 in_parts.join(" + "),
                 out_parts.join(" + "),
-                r.time_ticks,
-                if locked { " [locked]" } else { "" }
+                rate
             )));
         }
         fs.push_str(&format!(
@@ -718,18 +724,18 @@ mod tests {
         assert!(fs.contains("size["), "size: {}", fs);
         assert!(fs.contains("Furnace MK1 (10,5,-20)"), "title: {}", fs);
         assert!(fs.contains("State: Running"), "state: {}", fs);
-        assert!(fs.contains("Progress: 50% (30/60)"), "progress: {}", fs);
+        assert!(fs.contains("Progress: 50%"), "progress: {}", fs);
+        assert!(fs.contains("Power: 50 EU/t"), "power: {}", fs);
         assert!(fs.contains("box[0,1.1;4,0.3;#44ff44]"), "50% bar: {}", fs);
-        // nodemeta lists (native engine drag & drop) — the furnace's
-        // registered 4/4 lists render as 4x1 grids (aligned with the sim's
-        // durable 4×4 machine-inventory model).
+        // nodemeta lists (native engine drag & drop) — the mk1 furnace is
+        // a 1x1 machine: single-slot input and output grids.
         assert!(
-            fs.contains("list[nodemeta:10,5,-20;input;0,1.9;4,1;]"),
+            fs.contains("list[nodemeta:10,5,-20;input;0,1.9;1,1;]"),
             "input: {}",
             fs
         );
         assert!(
-            fs.contains("list[nodemeta:10,5,-20;output;4.5,1.9;4,1;]"),
+            fs.contains("list[nodemeta:10,5,-20;output;4.5,1.9;1,1;]"),
             "output: {}",
             fs
         );
@@ -740,10 +746,12 @@ mod tests {
             fs
         );
         assert!(
-            fs.contains("factuanti:iron_ore -> factuanti:iron_ingot (60 ticks)"),
+            fs.contains("factuanti:iron_ore -> factuanti:iron_ingot (20/min)"),
             "recipe: {}",
             fs
         );
+        // Locked recipes are hidden; nothing carries the old marker.
+        assert!(!fs.contains("[locked]"), "locked marker: {}", fs);
         assert!(
             fs.contains("button[0,6.0;8,0.8;set_recipe;Set Recipe]"),
             "button: {}",
@@ -755,6 +763,17 @@ mod tests {
             "player: {}",
             fs
         );
+    }
+
+    #[test]
+    fn formspec_machine_hides_locked_recipes() {
+        let mut sim = FactorySim::new(2);
+        // No progression unlock: only the tier-0 furnace recipes show.
+        let pos = bp(0, 0, 0);
+        sim.add_machine(pos, MachineType::Furnace);
+        let fs = build_node_formspec(&sim, pos, "factuanti:furnace_mk1").unwrap();
+        assert!(!fs.contains("[locked]"), "locked marker: {}", fs);
+        assert!(!fs.contains("silver_ore"), "locked recipe shown: {}", fs);
     }
 
     #[test]

@@ -863,10 +863,10 @@ TEST_CASE("Factuanti: F09 Tier-1 — F04 drained batch through the real "
 	REQUIRE(inv != nullptr);
 	InventoryList *input = inv->getList("input");
 	REQUIRE(input != nullptr);
-	CHECK(input->getSize() == 4); // the aligned registered size
+	CHECK(input->getSize() == 1); // the mk1 furnace is a 1x1 machine
 	InventoryList *output = inv->getList("output");
 	REQUIRE(output != nullptr);
-	CHECK(output->getSize() == 4);
+	CHECK(output->getSize() == 1);
 
 	// Seed the native input the way the player's inventory edit does
 	// (TOSERVER_INVENTORY_ACTION writes the nodemeta list natively), then

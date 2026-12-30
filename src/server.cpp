@@ -4382,8 +4382,9 @@ void Server::updateHeldHud(RemotePlayer *player)
 		playersao->getWieldedItem(&wielded, &hand);
 		if (!wielded.empty() &&
 				wielded.name.compare(0, 10, "factuanti:") == 0) {
-			texture = "factuanti_item_" + wielded.name.substr(10) +
-					".png";
+			const ItemDefinition &def = m_itemdef->get(wielded.name);
+			if (!def.inventory_image.name.empty())
+				texture = def.inventory_image.name;
 		}
 	}
 	SendHUDChange(player->getPeerId(), it->second, HUD_STAT_TEXT,

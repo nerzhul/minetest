@@ -112,8 +112,8 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             group_factory_fluid: 0,
             group_factory_logistics: 0,
             has_inventory: true,
-            inventory_input_size: 4,
-            inventory_output_size: 4,
+            inventory_input_size: 1,
+            inventory_output_size: 1,
             has_formspec: true,
             drop_item_id: -1,
             ..NodeDefPod::default()
