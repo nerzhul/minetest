@@ -2040,6 +2040,9 @@ TEST_CASE("Factuanti: F04 step 10 — chest gets real 8+8 lists through the "
 
 	NodeMetadata *meta = map.getNodeMetadata(pos);
 	REQUIRE(meta != nullptr);
+	// The server-formspec marker rides the chest meta (createMachineMetadata
+	// writes it for every has_formspec node).
+	CHECK(meta->getString("formspec_type") == "factory_machine");
 	Inventory *inv = meta->getInventory();
 	REQUIRE(inv != nullptr);
 	InventoryList *input = inv->getList("input");
@@ -2063,6 +2066,61 @@ TEST_CASE("Factuanti: F04 step 10 — chest gets real 8+8 lists through the "
 			MapNode(nodedef->getId("factuanti:stone")));
 	factuanti::storeNodeContainerMetadata(map, stone_pos,
 			"factuanti:stone", itemdef);
+	CHECK(map.getNodeMetadata(stone_pos) == nullptr);
+}
+
+TEST_CASE("Factuanti: meta-formspec write — the stock right-click mechanism",
+		"[factuanti]")
+{
+	DummyGameDef gamedef;
+	NodeDefManager *nodedef = gamedef.getWritableNodeDefManager();
+	IWritableItemDefManager *itemdef = gamedef.getWritableItemDefManager();
+	factuanti::registerNodesFromRust(nodedef, itemdef);
+
+	factuanti::FactoryBridge bridge;
+	REQUIRE(bridge.isInitialized());
+	FactoryHandle *handle = bridge.getHandle();
+
+	TestMap map(&gamedef);
+
+	// A machine node: the refresh writes the stamped Rust form into the
+	// node meta — the client's stock right-click path opens it (the vanilla
+	// chest mechanism).
+	const v3s16 furn_pos(5, 3, 5);
+	map.createBlockAt(furn_pos);
+	map.setNode(furn_pos, MapNode(nodedef->getId("factuanti:furnace_mk1")));
+	factuanti::storeNodeContainerMetadata(map, furn_pos,
+			"factuanti:furnace_mk1", itemdef);
+	CHECK(factory_add_machine(handle, furn_pos.X, furn_pos.Y, furn_pos.Z,
+			MTP_FURNACE));
+	factuanti::refreshNodeFormspecMeta(handle, map, furn_pos, nodedef,
+			itemdef);
+	NodeMetadata *meta = map.getNodeMetadata(furn_pos);
+	REQUIRE(meta != nullptr);
+	const std::string fs = meta->getString("formspec");
+	CHECK(fs.compare(0, 19, "formspec_version[1]") == 0);
+	CHECK(fs.find("list[nodemeta:") != std::string::npos);
+
+	// A chest (container form, no machine record) gets its form too.
+	const v3s16 chest_pos(7, 3, 7);
+	map.createBlockAt(chest_pos);
+	map.setNode(chest_pos, MapNode(nodedef->getId("factuanti:chest")));
+	factuanti::storeNodeContainerMetadata(map, chest_pos, "factuanti:chest",
+			itemdef);
+	factuanti::refreshNodeFormspecMeta(handle, map, chest_pos, nodedef,
+			itemdef);
+	meta = map.getNodeMetadata(chest_pos);
+	REQUIRE(meta != nullptr);
+	CHECK(!meta->getString("formspec").empty());
+
+	// A non-formspec node gets neither meta nor form.
+	const v3s16 stone_pos(9, 3, 9);
+	map.createBlockAt(stone_pos);
+	map.setNode(stone_pos, MapNode(nodedef->getId("factuanti:stone")));
+	factuanti::storeNodeContainerMetadata(map, stone_pos,
+			"factuanti:stone", itemdef);
+	factuanti::refreshNodeFormspecMeta(handle, map, stone_pos, nodedef,
+			itemdef);
 	CHECK(map.getNodeMetadata(stone_pos) == nullptr);
 }
 

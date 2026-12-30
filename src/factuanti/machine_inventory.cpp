@@ -66,8 +66,8 @@ bool createMachineMetadata(Map &map, v3s16 pos, const std::string &nodename,
 	const NodeFactuantiInfo *info = getNodeFactuantiInfo(nodename);
 	if (!info) {
 		// Unregistered node: cannot happen on the generic path (the Rust
-		// registry gate only fires for registered has_inventory nodes);
-		// defensive no-op.
+		// registry gate only fires for registered nodes); defensive
+		// no-op.
 		return false;
 	}
 
@@ -107,7 +107,7 @@ void storeNodeContainerMetadata(Map &map, v3s16 pos,
 	// the registry marks it has_inventory, independent of engine groups —
 	// factuanti:chest carries no factory group but has real 8+8 lists.
 	const NodeRegInfoPod reginfo =
-			factory_node_registration_info(nodename.c_str());
+		factory_node_registration_info(nodename.c_str());
 	if (!reginfo.has_inventory)
 		return;
 	createMachineMetadata(map, pos, nodename, itemdef);

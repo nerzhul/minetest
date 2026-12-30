@@ -15,6 +15,7 @@
 #include "factuanti/factory_bridge.h"
 #include "factuanti/factory_persistence.h"
 #include "factuanti/machine_inventory.h"
+#include "factuanti/formspec_bridge.h"
 
 #include "exceptions.h"
 #include "gamedef.h"
@@ -1144,6 +1145,8 @@ void NativePersistenceAdapter::rebuildTouchedContainerMirrors(
 	ServerMap &map = m_env->getServerMap();
 	const IItemDefManager *itemdef =
 			m_env->getGameDef()->getItemDefManager();
+	const NodeDefManager *nodedef =
+			m_env->getGameDef()->getNodeDefManager();
 	// The touched positions: every drained op carries its node position, and
 	// a transfer's destination (to_x/to_y/to_z) is a container endpoint too —
 	// both ride the same post-commit rebuild (amendment A1: the native
@@ -1166,8 +1169,14 @@ void NativePersistenceAdapter::rebuildTouchedContainerMirrors(
 				positions.push_back(dst);
 		}
 	}
-	for (const v3s16 &pos : positions)
+	for (const v3s16 &pos : positions) {
 		factuanti::rebuildContainerMirror(m_handle, map, pos, itemdef);
+		// Meta-formspec refresh (the stock right-click mechanism): a
+		// committed batch may have changed the machine state the node-shared
+		// form snapshot shows (progress, state) — the refresh is change-only.
+		factuanti::refreshNodeFormspecMeta(m_handle, map, pos, nodedef,
+				itemdef);
+	}
 }
 
 bool NativePersistenceAdapter::verifyStoreHash(uint32_t store_class,

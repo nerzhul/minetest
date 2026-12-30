@@ -2,6 +2,7 @@
 
 #include "environment.h"
 #include "factuanti/machine_inventory.h"
+#include "factuanti/formspec_bridge.h"
 #include "factuanti/node_registration.h"
 #include "factuanti/ore_registration.h"
 #include "factuanti/persistence.h"
@@ -258,6 +259,11 @@ void FactoryBridge::applyDelta(const SimDeltaPod &delta,
 		if (!name || !name[0])
 			break;
 		applyNodeChangeDelta(map, env->getGameDef(), pos, name);
+		// Meta-formspec (the stock right-click mechanism): a delta-placed
+		// node gets its Rust-built form in the node meta too.
+		factuanti::refreshNodeFormspecMeta(m_handle, map, pos,
+				env->getGameDef()->getNodeDefManager(),
+				env->getGameDef()->getItemDefManager());
 		// Container lifecycle (inventory-rust-authority Increment 1d): a
 		// delta-placed non-machine container node gets its Rust-
 		// authoritative store like a player-placed one — the map-event

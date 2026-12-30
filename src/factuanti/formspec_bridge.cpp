@@ -1,5 +1,6 @@
 #include "formspec_bridge.h"
 
+#include "node_registration.h"
 #include "remoteplayer.h"
 
 #include "gamedef.h"
@@ -290,6 +291,47 @@ void refreshOpenFormspecs(FactoryBridge *bridge, ServerEnvironment *env,
 		} else {
 			++i;
 		}
+	}
+}
+
+void refreshNodeFormspecMeta(FactoryHandle *handle, Map &map, v3s16 pos,
+		const NodeDefManager *nodedef, const IItemDefManager *itemdef)
+{
+	if (!handle || !nodedef || !itemdef)
+		return;
+	const MapNode node = map.getNode(pos);
+	const std::string name = nodedef->get(node).name;
+	const NodeFactuantiInfo *info = getNodeFactuantiInfo(name);
+	if (info == nullptr || !info->has_formspec)
+		return;
+	// The meta form is node-shared — build it with the machine owner as the
+	// viewer (unowned machines get the ownerless operable view; a non-owner
+	// submit stays refused by the Rust access gate in the batch).
+	std::string owner;
+	if (const char *o = factory_machine_owner(handle, pos.X, pos.Y, pos.Z))
+		owner = o;
+	std::string formspec;
+	if (const char *fs = factory_get_node_formspec_for(handle, pos.X,
+			pos.Y, pos.Z, name.c_str(), owner.c_str()))
+		formspec = fs;
+	if (formspec.empty())
+		return; // access-gated or unbuildable — keep the previous meta
+	formspec = stampFormspecVersion(formspec);
+	NodeMetadata *meta = map.getNodeMetadata(pos);
+	if (!meta) {
+		meta = new NodeMetadata(itemdef);
+		map.setNodeMetadata(pos, meta);
+	}
+	// Change-only write: an unchanged form never dirties the meta (the
+	// refresh rides the post-commit hook of every running machine). A real
+	// change dispatches the standard meta event — client NODEMETA sync and
+	// the map save flag come with it.
+	if (meta->getString("formspec") != formspec) {
+		meta->setString("formspec", formspec);
+		MapEditEvent event;
+		event.type = MEET_BLOCK_NODE_METADATA_CHANGED;
+		event.setPositionModified(pos);
+		map.dispatchEvent(event);
 	}
 }
 

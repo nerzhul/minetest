@@ -24,6 +24,9 @@
 #include <string>
 
 class ServerEnvironment;
+class Map;
+class NodeDefManager;
+class IItemDefManager;
 
 namespace factuanti {
 
@@ -76,6 +79,17 @@ std::string getFormspecForNode(FactoryBridge *bridge,
 /// serialized fields (empty when the submit cannot be serialized).
 std::string handleFormspecSubmit(FactoryBridge *bridge, ServerEnvironment *env,
 		v3s16 pos, const StringMap &fields, const std::string &player);
+
+/// Writes (or refreshes) the node meta `formspec` string — the stock
+/// right-click formspec mechanism (the vanilla chest pattern): the client
+/// opens the meta string on right-click (sneak bypasses). The form is built
+/// with the machine owner as the viewer (unowned machines get the ownerless
+/// operable view; a non-owner submit stays refused by the Rust access gate
+/// in the batch). Gated on the registry has_formspec flag; the write is
+/// change-only (an unchanged form never dirties the meta). Empty handle/map
+/// or a non-formspec node: silent no-op.
+void refreshNodeFormspecMeta(FactoryHandle *handle, Map &map, v3s16 pos,
+		const NodeDefManager *nodedef, const IItemDefManager *itemdef);
 
 /// Suivi des formspecs ouverts (pour le rafraîchissement).
 /// F02 step 1: stamp the fixed v1 formspec version tag. An existing leading

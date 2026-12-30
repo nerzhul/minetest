@@ -140,3 +140,18 @@ committed batch, read-only for the engine.
 7. **tier0 stone conservation** uses the per-dig 350 ms settle window and has
    been observed to flake once (a late yield escaping the window); the wood
    accounting already uses the immune observed-gain totals.
+8. **Machine/container formspec open (meta-formspec)** — landed 2026-12-30
+   after the root-cause diagnosis: the stock client sends INTERACT_PLACE for
+   every node right-click (INTERACT_USE only fires for `usable` items, which
+   the native registry never sets), so the server-side USE path was
+   unreachable from the real client since phase 5. The fix uses the stock
+   chest mechanism (rule §2.1 — no client change): the server writes the
+   Rust-built form into the node meta (`formspec` string — placement, owner
+   hook, and post-commit refresh, change-only); the client opens it on
+   right-click (sneak bypasses → placement); field submits ride
+   TOSERVER_NODEMETA_FIELDS, routed through the same canonical drained batch
+   (F02 step 6 security: priv, distance, Rust access gate). Evidence: the
+   cycle row now submits the recipe via NODEMETA_FIELDS end-to-end + the C++
+   meta-formspec test. Open: manual client confirmation of the stock open
+   path; sync-cost tuning if a running machine's meta refresh (commit
+   cadence) proves heavy.

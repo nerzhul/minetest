@@ -2184,6 +2184,40 @@ void Server::fixupNodePrediction(session_t peer_id, InteractAction action,
 	doNodePredictionFixup(pointed.node_abovesurface);
 }
 
+#ifdef BUILD_FACTUANTI_RUST
+bool Server::openFactuantiNodeFormspec(session_t peer_id, const v3s16 &p,
+		const std::string &player_name)
+{
+	if (!m_factory_bridge || !m_env)
+		return false;
+	// Cheap C++-side gate — only nodes that declare a formspec can open
+	// one, so terrain right-clicks never touch the FFI.
+	const MapNode node = m_env->getMap().getNode(p);
+	const factuanti::NodeFactuantiInfo *info =
+			factuanti::getNodeFactuantiInfo(m_nodedef->get(node).name);
+	if (info == nullptr || !info->has_formspec)
+		return false;
+	std::string formspec = factuanti::getFormspecForNode(m_factory_bridge.get(),
+			m_env, p, player_name);
+	if (formspec.empty()) {
+		// A formspec-declaring Factuanti node that yields no form is a bug
+		// worth seeing in the log, not silence. (A hidden form — the access
+		// gate refusing a non-owner — lands here too and is legitimate.)
+		actionstream << "Factuanti: interaction with factuanti node at "
+				<< p.X << "," << p.Y << "," << p.Z
+				<< " produced no formspec" << std::endl;
+		return false;
+	}
+	// F02 step 1: every emitted Factuanti form carries the fixed v1 tag
+	// (layouts stay byte-identical apart from it).
+	formspec = factuanti::stampFormspecVersion(formspec);
+	const std::string formname = factuanti::buildFormspecFormname(p);
+	SendShowFormspecMessage(peer_id, formspec, formname);
+	factuanti::trackFormspec(m_factory_bridge.get(), peer_id, p, formspec);
+	return true;
+}
+#endif
+
 void Server::handleCommand_Interact(NetworkPacket *pkt)
 {
 	InteractAction action;
@@ -2670,6 +2704,15 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 						// exists).
 						m_factory_bridge->notifyMachinePlacedBy(
 								outcome.place_to, player->getName());
+						// Owner-view refresh: the placement hook wrote the
+						// ownerless meta form (the owner was not set yet);
+						// now that the placer owns the machine, the node-
+						// shared form snapshot carries the owner controls
+						// (change-only write).
+						factuanti::refreshNodeFormspecMeta(
+								m_factory_bridge->getHandle(),
+								m_env->getMap(), outcome.place_to,
+								m_nodedef, m_itemdef);
 						prediction_success = had_prediction &&
 								outcome.prediction_matches;
 					} else {
@@ -2698,39 +2741,15 @@ void Server::handleCommand_Interact(NetworkPacket *pkt)
 
 	case INTERACT_USE: {
 #ifdef BUILD_FACTUANTI_RUST
-		// Factuanti (phase 5) : clic droit sur un node factory avec
-		// formspec — généré par la FFI Rust et envoyé via le mécanisme
-		// standard (TOCLIENT_SHOW_FORMSPEC). Le drag & drop des inventoires
-		// (listes nodemeta) est appliqué nativement par le moteur via
-		// TOSERVER_INVENTORY_ACTION — aucun hook supplémentaire.
-		if (pointed.type == POINTEDTHING_NODE && m_factory_bridge && m_env) {
-			const v3s16 p = pointed.node_undersurface;
-			std::string formspec = factuanti::getFormspecForNode(
-					m_factory_bridge.get(), m_env, p,
-					player->getName());
-			if (formspec.empty() &&
-					factuanti::getNodeFactuantiInfo(
-							m_nodedef->get(
-									m_env->getMap().getNode(p))
-									.name) != nullptr) {
-				// A Factuanti node that yields no formspec is a bug worth
-				// seeing in the log, not silence.
-				actionstream << "Factuanti: USE on factuanti node at "
-						<< p.X << "," << p.Y << "," << p.Z
-						<< " produced no formspec" << std::endl;
-			}
-			if (!formspec.empty()) {
-				// F02 step 1: every emitted Factuanti form carries the
-				// fixed v1 tag (layouts stay byte-identical apart from it).
-				formspec = factuanti::stampFormspecVersion(formspec);
-				const std::string formname =
-						factuanti::buildFormspecFormname(p);
-				SendShowFormspecMessage(peer_id, formspec, formname);
-				factuanti::trackFormspec(m_factory_bridge.get(), peer_id,
-						p, formspec);
-				return;
-			}
-		}
+		// Factuanti machine/container formspecs open here: INTERACT_USE on
+		// a node builds the pointed node's fresh Rust form and sends it
+		// back through TOCLIENT_SHOW_FORMSPEC (the has_formspec registry
+		// gate lives in openFactuantiNodeFormspec — terrain right-clicks
+		// never touch the FFI).
+		if (pointed.type == POINTEDTHING_NODE &&
+				openFactuantiNodeFormspec(peer_id, pointed.node_undersurface,
+						player->getName()))
+			return;
 #endif
 		std::optional<ItemStack> selected_item;
 		getWieldedItem(playersao, selected_item);
@@ -2857,6 +2876,45 @@ void Server::handleCommand_NodeMetaFields(NetworkPacket* pkt)
 	f32 d = playersao->getEyePosition().getDistanceFrom(node_pos);
 	if (!checkInteractDistance(player, d, "node metadata"))
 		return;
+
+#ifdef BUILD_FACTUANTI_RUST
+		// Factuanti node formspec (the stock meta-formspec mechanism):
+		// field submits from a right-click-opened node form arrive through
+		// TOSERVER_NODEMETA_FIELDS (empty formname) — route them through the
+		// same canonical drained batch as the INVENTORY_FIELDS submit path
+		// (F02 step 6). The Rust batch validates the fields and enforces the
+		// machine access level for the acting player. Game Lua is idle for
+		// the Factuanti surface.
+		if (m_factory_bridge && m_env) {
+			const MapNode node = m_env->getMap().getNode(p);
+			const factuanti::NodeFactuantiInfo *info = factuanti::
+					getNodeFactuantiInfo(m_nodedef->get(node).name);
+			if (info != nullptr && info->has_formspec) {
+				if (node.getContent() != CONTENT_IGNORE) {
+					const std::string serialized =
+							factuanti::handleFormspecSubmit(
+									m_factory_bridge.get(), m_env, p,
+									fields, player->getName());
+					if (m_persistence && !serialized.empty()) {
+						FactoryBatchOpPod op{};
+						op.kind = 5; // OP_KIND_FORMSPEC_SUBMIT
+						op.x = p.X;
+						op.y = p.Y;
+						op.z = p.Z;
+						const size_t n = serialized.size() < 256
+								? serialized.size()
+								: 256;
+						std::memcpy(op.fields, serialized.data(), n);
+						op.fields_len = (uint32_t) serialized.size();
+						std::vector<FactoryBatchOpPod> hints;
+						hints.push_back(op);
+						m_persistence->runDrainedBatch(hints);
+					}
+				}
+				return; // handled by the factory core (game Lua is idle)
+			}
+		}
+#endif
 
 	// If something goes wrong, this player is to blame
 	RollbackScopeActor rollback_scope(m_rollback,

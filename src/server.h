@@ -279,6 +279,13 @@ public:
 	/// bootstrap failure — the native apply runs and the safety net syncs).
 	bool routedCraftAction(ICraftAction &action, RemotePlayer *player,
 			PlayerSAO *playersao);
+	/// Opens the pointed node's fresh Rust-built formspec (Factuanti
+	/// machines, containers, logistics and fluid nodes) and sends it to the
+	/// player through TOCLIENT_SHOW_FORMSPEC. The has_formspec registry gate
+	/// keeps terrain right-clicks from touching the FFI. Returns true when a
+	/// form was sent. Called from the INTERACT_USE node path.
+	bool openFactuantiNodeFormspec(session_t peer_id, const v3s16 &p,
+			const std::string &player_name);
 	/// Write-through (native → store) for a player's inventory: push every
 	/// native list into the Rust-authoritative store (Increment 2b, amendment
 	/// A2). The hook at the native mutation sites the routing does not cover

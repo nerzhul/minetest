@@ -1820,6 +1820,13 @@ void Server::onMapEditEvent(const MapEditEvent &event)
 			// the helper is idempotent.
 			factuanti::storeNodeContainerMetadata(m_env->getMap(),
 					event.p, features.name, m_itemdef);
+			// Meta-formspec (the stock right-click mechanism): write the
+			// Rust-built form into the node meta so the client opens it on
+			// right-click. The placer's owner view follows the ownership
+			// hook (the INTERACT_PLACE path refreshes it right after the
+			// owner is set).
+			factuanti::refreshNodeFormspecMeta(m_factory_bridge->getHandle(),
+					m_env->getMap(), event.p, m_nodedef, m_itemdef);
 			// Container lifecycle (inventory-rust-authority Increment 1d /
 			// roadmap amendment A1): the non-machine `has_inventory` nodes
 			// (factuanti:chest) own a Rust-authoritative content store

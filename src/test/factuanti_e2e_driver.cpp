@@ -480,7 +480,11 @@ private:
 		send(TOSERVER_INTERACT, /*channel=*/0, /*reliable=*/true, pkt);
 	}
 
-	/// Mirror of Client::interact with INTERACT_USE (open a machine formspec).
+	/// TOSERVER_INTERACT with INTERACT_USE — drives the server's node
+	/// formspec open path: the USE branch builds the pointed node's fresh
+	/// Rust form and sends it back through TOCLIENT_SHOW_FORMSPEC. (The
+	/// stock client's node right-click sends INTERACT_PLACE; the USE open
+	/// is the server-side contract this driver verifies.)
 	void sendInteractUse(const PointedThing &pointed)
 	{
 		NetworkPacket pkt(TOSERVER_INTERACT, 1 + 2 + 0);
@@ -562,6 +566,26 @@ private:
 			pkt.putLongString(field.second);
 		}
 		send(TOSERVER_INVENTORY_FIELDS, /*channel=*/0, /*reliable=*/true,
+				pkt);
+	}
+
+	/// TOSERVER_NODEMETA_FIELDS — the stock meta-formspec submit path: the
+	/// client opens a node's meta formspec on right-click and sends pos +
+	/// empty formname + the fields (Client::sendNodemetaFields wire format).
+	/// The server routes Factuanti formspec nodes through the same canonical
+	/// drained batch as the INVENTORY_FIELDS submit path.
+	void sendNodeMetaFieldsSubmit(const v3s16 &pos,
+			const std::vector<std::pair<std::string, std::string>> &fields)
+	{
+		NetworkPacket pkt(TOSERVER_NODEMETA_FIELDS, 0);
+		pkt << pos;
+		pkt << std::string(); // formname: the meta path sends it empty
+		pkt << static_cast<u16>(fields.size());
+		for (const auto &field : fields) {
+			pkt << field.first;
+			pkt.putLongString(field.second);
+		}
+		send(TOSERVER_NODEMETA_FIELDS, /*channel=*/0, /*reliable=*/true,
 				pkt);
 	}
 
@@ -2564,10 +2588,13 @@ private:
 			}, 10000, "furnace formspec"))
 			return fail("furnace formspec never arrived");
 
-		// Select recipe 0 (iron_ore -> iron_ingot) through the F02 formspec
-		// submit path (the engine routes factuanti submits to
-		// handleFormspecSubmit; CHG:1 picks the first compatible recipe).
-		sendFormspecSubmit(furn_formname,
+		// Select recipe 0 (iron_ore -> iron_ingot) through the stock
+		// meta-formspec submit path (TOSERVER_NODEMETA_FIELDS — the route
+		// a right-click-opened node form uses; the server routes Factuanti
+		// submits to the same canonical drained batch; CHG:1 picks the
+		// first compatible recipe). The INVENTORY_FIELDS route keeps its
+		// coverage in the f11/steam rows.
+		sendNodeMetaFieldsSubmit(furn_pos,
 				{{"recipe_list", "CHG:1"}});
 
 		// Feed the machines. Coal is a PLAIN item (stack_max 999 from the
@@ -6140,7 +6167,8 @@ private:
 		return false;
 	}
 
-	/// INTERACT_USE aimed at a node (opens its machine formspec).
+	/// INTERACT_USE aimed at a node — opens its Factuanti formspec through
+	/// the server's USE open path (see sendInteractUse).
 	void interactUseAt(const v3s16 &pos)
 	{
 		const PointedThing pointed(pos, pos + v3s16(0, 1, 0), pos,
