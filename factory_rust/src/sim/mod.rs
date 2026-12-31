@@ -121,14 +121,26 @@ fn energy_burn_plan(machine: &Machine, heat_needed: u32) -> Vec<(usize, u16, u16
 /// purity via fuel_heat. Balance default.
 pub const EU_PER_FUEL_HEAT: u32 = GENERATOR_PRODUCTION_EU / BOIL_FUEL_HEAT;
 
+/// Joules one fuel unit of heat carries for the generator's paced burn.
+/// 5x `EU_PER_FUEL_HEAT` (rebalance 2026-12-31): at the old 25 J/heat a
+/// purified coal held 100 J, so one purification batch (1500 EU) ate 15
+/// coal and generators ran dry mid-batch — fuel was too weak against
+/// machine demand. At 125 J/heat (purified coal 500 J) a batch costs ~3
+/// coal, and the generator's joules-per-heat now matches the boiler ->
+/// turbine chain (1 heat -> 125 EU via steam), keeping both power paths
+/// aligned. Burn density only: `EU_PER_FUEL_HEAT` stays the grid's heat
+/// quantum (production granularity), so demand rounding is unchanged.
+pub const FUEL_JOULES_PER_HEAT: u32 = EU_PER_FUEL_HEAT * 5;
+
 /// Joule value of one fuel unit for the generator's paced burn (the boiler
 /// keeps the heat unit). Per-item overrides where the heat-equivalent would
-/// misprice the material — wood burns at 15 J, not the 25 J of a
-/// heat-equivalent unit (game design 2026-12-30).
+/// misprice the material — wood burns at 75 J (0.6x the heat-equivalent),
+/// the cheap-but-frantic early fuel (game design 2026-12-30, x5 on
+/// 2026-12-31).
 pub fn fuel_joules(item_id: u16) -> u32 {
     match item_id {
-        ITEM_WOOD => 15,
-        _ => fuel_heat(item_id) * EU_PER_FUEL_HEAT,
+        ITEM_WOOD => 75,
+        _ => fuel_heat(item_id) * FUEL_JOULES_PER_HEAT,
     }
 }
 
@@ -934,6 +946,7 @@ impl FactorySim {
         self.dynamic_generators.remove(&pos);
         let removed = self.power_grid.remove_node(pos).is_some();
         if removed {
+            self.trace_power_node_removal(pos, "remove_power_node");
             // F04 step 9 audit: see add_power_node — invalidate the stale tick.
             self.bump_generation();
         }
@@ -962,11 +975,29 @@ impl FactorySim {
     /// network totals the burn plan sees.
     fn sync_machine_power_demands(&mut self) {
         for (pos, machine) in self.machines.iter() {
+            // Self-heal: re-couple a machine whose power node went missing.
+            // A stray node removal would otherwise orphan the machine off
+            // the grid for good (2026-12-31 live repro: generators dropped
+            // off mid-run and never came back without a break+replace).
+            if self.power_grid.get_node(*pos).is_none() {
+                if machine.machine_type == MachineType::Generator {
+                    self.coal_generators.insert(*pos);
+                    let mut node = PowerNode::new_dynamic_generator(*pos, GENERATOR_PRODUCTION_EU);
+                    node.production = 0;
+                    self.power_grid.add_node(node);
+                } else {
+                    self.power_grid
+                        .add_node(PowerNode::new_consumer(*pos, machine.power_draw));
+                }
+            }
+            // A machine holding a completed cycle (cycle_pending) is done
+            // until the batch commits it — it must not keep drawing power.
             let wants_power = match machine.machine_type {
                 MachineType::Generator | MachineType::Boiler => false,
-                MachineType::Miner => machine.miner_target_item != 0,
+                MachineType::Miner => machine.miner_target_item != 0 && !machine.cycle_pending,
                 _ => {
                     machine.recipe_id != u16::MAX
+                        && !machine.cycle_pending
                         && self
                             .recipes
                             .get(machine.recipe_id)
@@ -981,6 +1012,24 @@ impl FactorySim {
         self.power_grid.recompute_totals();
     }
 
+    /// Debug trace (`FACTUANTI_TRACE=1`): name the caller that removes a
+    /// power node while a machine still lives at that position — the orphan
+    /// signature seen in the 2026-12-31 live repro.
+    fn trace_power_node_removal(&self, pos: BlockPos, via: &str) {
+        use std::sync::OnceLock;
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("FACTUANTI_TRACE").is_some()) {
+            return;
+        }
+        if self.machines.contains_key(&pos) {
+            eprintln!(
+                "FACTUANTI-TRACE power-node REMOVED via {via} at ({},{},{}) \
+                 while a machine still lives there (orphan signature)",
+                pos.x, pos.y, pos.z
+            );
+        }
+    }
+
     /// Power grid: ticks the batteries + updates each machine's powered
     /// state. Called in request_tick() BEFORE the snapshot (has_power is
     /// frozen into it).
@@ -988,6 +1037,91 @@ impl FactorySim {
         self.power_grid.tick();
         for (pos, machine) in self.machines.iter_mut() {
             machine.has_power = self.power_grid.is_machine_powered(*pos, DEFAULT_PRIORITY);
+        }
+    }
+
+    /// Debug trace (`FACTUANTI_TRACE=1`): once per server tick, log the live
+    /// state of every generator and purifier — state, progress against the
+    /// recipe, powered flag, fuel and production — so a machine that stops
+    /// advancing can be diagnosed straight from the server log (which hold
+    /// it is in, whether power arrives, how fast fuel burns) without opening
+    /// its formspec. Off by default; the env lookup is cached.
+    fn trace_burn_machines_if_enabled(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::OnceLock;
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("FACTUANTI_TRACE").is_some()) {
+            return;
+        }
+        static TICK: AtomicU64 = AtomicU64::new(0);
+        let tick = TICK.fetch_add(1, Ordering::Relaxed);
+        for (pos, m) in self.machines.iter() {
+            if !matches!(
+                m.machine_type,
+                MachineType::Generator | MachineType::Purifier
+            ) {
+                continue;
+            }
+            let fuel: u32 = m.input.iter().map(|s| s.count as u32).sum();
+            let slot_summary = |slots: &[ItemStack; 4]| -> String {
+                slots
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("{}x{}", s.count, s.item_id))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let in_summary = slot_summary(&m.input);
+            let out_summary = slot_summary(&m.output);
+            let production = self
+                .power_grid
+                .get_node(*pos)
+                .map(|n| n.production)
+                .unwrap_or(0);
+            let recipe_ticks = self
+                .recipes
+                .get(m.recipe_id)
+                .map(|r| r.time_ticks)
+                .unwrap_or(0);
+            // Grid context: which network the machine is on and what that
+            // network can deliver — this is what decides has_power.
+            let net = self.power_grid.get_network(*pos);
+            let (net_id, net_demand, net_prod, sat, members) = match net {
+                Some(n) => (
+                    n.id,
+                    n.total_demand,
+                    n.total_production,
+                    n.satisfaction,
+                    n.members.len(),
+                ),
+                None => (0, 0, 0, 0.0f32, 0),
+            };
+            eprintln!(
+                "FACTUANTI-TRACE tick={tick} pos=({},{},{}) type={:?} state={:?} \
+                 progress={}/{} has_power={} fuel={} in=[{}] out=[{}] production={} power_draw={} \
+                 recipe={} cycle_pending={} net={} demand={} prod={} sat={:.2} \
+                 members={}",
+                pos.x,
+                pos.y,
+                pos.z,
+                m.machine_type,
+                m.state,
+                m.progress,
+                recipe_ticks,
+                m.has_power,
+                fuel,
+                in_summary,
+                out_summary,
+                production,
+                m.power_draw,
+                m.recipe_id,
+                m.cycle_pending,
+                net_id,
+                net_demand,
+                net_prod,
+                sat,
+                members
+            );
         }
     }
 
@@ -2979,6 +3113,15 @@ impl FactorySim {
             return false; // nothing to simulate
         }
 
+        // Drain the single-slot results box before the updates + snapshot
+        // below. poll_deltas applies a step behind request_tick, so a result
+        // published by the previous worker would otherwise still be sitting in
+        // the box when the worker spawned below publishes over it — dropping
+        // that tick and making machines advance at half rate. Applying here
+        // also keeps the snapshot (and every update reading self.machines) on
+        // the latest committed state instead of one tick stale.
+        self.apply_results();
+
         // Phase 6: fluids first — boiler coal burning + turbine EU injected
         // into the power grid BEFORE the power tick (the networks recompute
         // with these productions). F04 step 12: the fluid deltas are
@@ -3007,6 +3150,10 @@ impl FactorySim {
         // Phase 4: power grid — batteries + machine powered state (before
         // the snapshot: has_power is frozen into it).
         self.update_machine_power();
+
+        // Debug trace (FACTUANTI_TRACE=1): per-tick live state of the burn
+        // machines, for diagnosing a stuck machine from the server log.
+        self.trace_burn_machines_if_enabled();
 
         // Snapshots for the task (the main thread keeps the reference state)
         let snapshot: HashMap<BlockPos, Machine> = self.machines.clone();

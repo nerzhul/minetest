@@ -449,6 +449,12 @@ fn recipe_specs() -> Vec<RecipeSpec> {
     const GRADES: [&str; 4] = ["impure", "normal", "rich", "pure"];
     for &(key, has_ore, concentrate) in RESOURCES.iter() {
         for (grade_idx, grade) in GRADES.iter().enumerate() {
+            // Pure-grade ore is never produced: a 100 % deposit yields its
+            // concentrate directly when mined (content/ores.rs raw_item_name),
+            // so raw pure ore never reaches the purifier.
+            if *grade == "pure" {
+                continue;
+            }
             let concentrate_count = (grade_idx + 1) as u16; // 1..4
             let gangue_count = 4 - concentrate_count; // 3..0
             let raw_name: String = if has_ore {

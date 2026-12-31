@@ -1024,10 +1024,11 @@ void Server::AsyncRunStep(float dtime, bool initial_step)
 		}
 	}
 
-	// Factuanti: rafraîchit les formspecs factory ouverts (~2 Hz à 20 TPS),
-	// uniquement si leur contenu a changé (progression, état, inventoires).
-	// Après applyDeltas : la vue metadata est à jour pour la sync.
-	if (m_factory_bridge && ++m_factory_formspec_counter >= 10) {
+	// Factuanti: refresh the open factory formspecs (~10 Hz at 20 TPS) so a
+	// running machine's progress bar moves smoothly. The resend itself is
+	// change-detected (refreshOpenFormspecs only sends when the formspec
+	// string differs), so idle forms cost nothing beyond a string rebuild.
+	if (m_factory_bridge && ++m_factory_formspec_counter >= 2) {
 		m_factory_formspec_counter = 0;
 		EnvAutoLock envlock(this);
 		factuanti::refreshOpenFormspecs(m_factory_bridge.get(), m_env,

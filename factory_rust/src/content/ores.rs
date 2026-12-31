@@ -246,25 +246,35 @@ pub fn deposit_init_candidate(
     })
 }
 
-/// Resolve a raw grade item id back to its ore deposit node name. The drill's
-/// target item is the raw grade variant of the deposit under it (the C++
-/// `updateMinerTarget` sets it from the node below), so the drained batch can
-/// recover the deposit identity from the miner target when the native metadata
-/// is not yet initialized (first-use init, guide 11a F07 step 3). FAILS
-/// CLOSED: an id that is not a registered raw grade item (`{raw_base}_{grade}`)
-/// yields `None` — never a guessed ore.
+/// Resolve a mined item id back to its ore deposit node name. The drill's
+/// target item is the item the deposit under it yields (the C++
+/// `updateMinerTarget` sets it from the node below): a raw grade variant for
+/// an impure/normal/rich deposit, or the concentrate for a pure one. The
+/// drained batch recovers the deposit identity from the miner target when the
+/// native metadata is not yet initialized (first-use init, guide 11a F07 step
+/// 3). FAILS CLOSED: an id that is neither a registered raw grade item
+/// (`{raw_base}_{grade}`) nor a deposit's concentrate yields `None` — never a
+/// guessed ore.
 pub fn ore_node_from_raw_item(item_id: u16) -> Option<&'static str> {
     let name = crate::content::item_registry().id_to_name(item_id);
-    if name.is_empty() {
-        return None;
-    }
-    // The raw item name is "{raw_item_base}_{grade}" (grade ∈ impure/normal/
-    // rich/pure); match the ore whose raw_item_base is the exact prefix.
-    for (node, raw_base) in ORE_RAW_ITEMS.iter() {
-        for grade in ["impure", "normal", "rich", "pure"] {
-            if name == format!("{raw_base}_{grade}") {
-                return Some(node);
+    if !name.is_empty() {
+        // The raw item name is "{raw_item_base}_{grade}" (grade ∈ impure/
+        // normal/rich/pure); match the ore whose raw_item_base is the exact
+        // prefix.
+        for (node, raw_base) in ORE_RAW_ITEMS.iter() {
+            for grade in ["impure", "normal", "rich", "pure"] {
+                if name == format!("{raw_base}_{grade}") {
+                    return Some(node);
+                }
             }
+        }
+    }
+    // A pure deposit yields its concentrate (the canonical base resource)
+    // directly, so the drill's target item can BE the concentrate. Map it back
+    // so first-use init recovers the deposit identity from the miner target.
+    for &(node, base_item) in ORE_BASE_RESOURCE_ITEMS.iter() {
+        if base_item == item_id {
+            return Some(node);
         }
     }
     None
@@ -441,14 +451,27 @@ pub fn is_ore_identity(node_name: &str) -> bool {
     parse_ore_identity(node_name).is_some()
 }
 
-/// Raw item matching a deposit and its purity, e.g. "factuanti:ore_iron" +
-/// 50 -> "factuanti:raw_iron_ore_normal". None when the ore is unknown.
-/// Resolves through the single `OreIdentity` authority.
+/// Item a deposit yields at `purity`, e.g. "factuanti:ore_iron" + 50 ->
+/// "factuanti:raw_iron_ore_normal". A pure deposit (100 %) yields its
+/// concentrate directly ("factuanti:iron_ore") — the raw-pure grade is never
+/// produced, so a pure deposit skips the purifier. None when the ore is
+/// unknown. Resolves through the single `OreIdentity` authority.
 pub fn raw_item_name(ore_name: &str, purity: u8) -> Option<String> {
     let identity = parse_ore_identity(ore_name)?;
-    let grade = if purity >= 100 {
-        "pure"
-    } else if purity >= 75 {
+    // Pure deposit: ready to use. The mined item is the concentrate (the
+    // canonical base resource — the same item the purifier refines the lower
+    // grades into), never a raw-pure grade.
+    if purity >= 100 {
+        let name = crate::content::item_registry().id_to_name(identity.base_resource_item);
+        // Fail closed: a base resource without a registered name is a content
+        // bug — never fall back to a guessed grade item.
+        return if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        };
+    }
+    let grade = if purity >= 75 {
         "rich"
     } else if purity >= 50 {
         "normal"
@@ -666,9 +689,10 @@ mod tests {
                 );
             }
         }
-        // A base resource id (factuanti:iron_ore = 10) and unknown ids are not
-        // raw grade items -> fail closed.
-        assert_eq!(ore_node_from_raw_item(10), None);
+        // A base resource id (factuanti:iron_ore = 10) is a pure deposit's
+        // concentrate: it maps back to its deposit (the drill targets the
+        // concentrate for a pure one). Unknown ids fail closed.
+        assert_eq!(ore_node_from_raw_item(10), Some("factuanti:ore_iron"));
         assert_eq!(ore_node_from_raw_item(0), None);
         assert_eq!(ore_node_from_raw_item(65535), None);
     }
@@ -725,9 +749,10 @@ mod tests {
             raw_item_name("factuanti:ore_iron", 50),
             Some("factuanti:raw_iron_ore_normal".to_string())
         );
+        // A pure deposit yields its concentrate directly (never raw-pure).
         assert_eq!(
             raw_item_name("factuanti:ore_iron", 100),
-            Some("factuanti:raw_iron_ore_pure".to_string())
+            Some("factuanti:iron_ore".to_string())
         );
         assert_eq!(
             raw_item_name("factuanti:ore_iron", 75),
@@ -736,6 +761,10 @@ mod tests {
         assert_eq!(
             raw_item_name("factuanti:ore_coal", 25),
             Some("factuanti:raw_coal_impure".to_string())
+        );
+        assert_eq!(
+            raw_item_name("factuanti:ore_coal", 100),
+            Some("factuanti:coal".to_string())
         );
         assert_eq!(
             raw_item_name("factuanti:ore_uranium", 75),
@@ -782,15 +811,13 @@ mod tests {
             Some("factuanti:raw_iron_ore_rich".to_string())
         );
 
-        // Exhaustion: the last unit withdraws and the node becomes stone.
+        // Exhaustion: the last unit withdraws and the node becomes stone. A
+        // pure deposit drops its concentrate directly (never raw-pure).
         let plan = plan_manual_dig(1, 100, "factuanti:ore_uranium", true);
         assert_eq!(plan.decision, OreDigDecision::Extract);
         assert_eq!(plan.new_remaining, 0);
         assert!(plan.exhausts);
-        assert_eq!(
-            plan.drop_name,
-            Some("factuanti:raw_uranium_ore_pure".to_string())
-        );
+        assert_eq!(plan.drop_name, Some("factuanti:uranium_ore".to_string()));
 
         // A deposit without a raw mapping is refused, not guessed.
         assert_eq!(

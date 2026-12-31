@@ -14,7 +14,7 @@
 
 use super::delta::{BeltItem, SimDelta};
 use super::logistics::LogisticsNode;
-use super::machine::{stack_limit, ItemStack, Machine};
+use super::machine::{fuel_heat, stack_limit, ItemStack, Machine, MachineType};
 use super::{BeltDirection, BlockPos};
 use std::collections::HashMap;
 
@@ -292,6 +292,14 @@ const EJECT_OFFSETS: [[i16; 3]; 6] = [
 /// uses it to PICK a target hint; the drained batch revalidates against the
 /// native input list and owns the actual insertion.
 pub fn machine_input_can_accept(machine: &Machine, item_id: u16, count: u16) -> bool {
+    // Generator fuel slots accept fuels only — the same rule the container
+    // insert path enforces (FactorySim::slot_accepts). Without it, ejection
+    // dumps non-fuel output (ore, gangue) into a neighbouring generator,
+    // where the burn plan skips it: the item vanishes from the source machine
+    // and is stranded in the generator (the "output de-pop" bug).
+    if machine.machine_type == MachineType::Generator && fuel_heat(item_id) == 0 {
+        return false;
+    }
     for slot in machine.input.iter() {
         if slot.is_empty() {
             return true;

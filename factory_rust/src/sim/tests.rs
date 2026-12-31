@@ -2945,7 +2945,9 @@ fn coal_generator_burns_at_the_paced_rate() {
     assert_eq!(sim.power_production_at(pos), 25, "capacity = deficit here");
     let fuel: u16 = sim.get_machine(pos).unwrap().input[0].count;
     assert_eq!(fuel, 1, "first tick produces without consuming yet");
-    for _ in 0..3 {
+    // 19 more ticks: at 25 EU/tick the accumulator (coal 500 J) pays for the
+    // single coal burn on tick 20.
+    for _ in 0..19 {
         sim.tick_blocking();
     }
     // The batch owns the decrement — the sim-only path applies the emitted
@@ -2982,9 +2984,9 @@ fn coal_generator_idle_keeps_its_fuel() {
 fn fuel_joules_priced_per_item() {
     // Generator joule values (paced burn): the heat-equivalent by default,
     // per-item overrides where the heat unit would misprice the material.
-    assert_eq!(crate::sim::fuel_joules(ITEM_COAL), 100);
-    assert_eq!(crate::sim::fuel_joules(crate::sim::ITEM_WOOD), 15);
-    assert_eq!(crate::sim::fuel_joules(crate::sim::ITEM_CHARCOAL), 50);
+    assert_eq!(crate::sim::fuel_joules(ITEM_COAL), 500);
+    assert_eq!(crate::sim::fuel_joules(crate::sim::ITEM_WOOD), 75);
+    assert_eq!(crate::sim::fuel_joules(crate::sim::ITEM_CHARCOAL), 250);
 }
 
 #[test]
@@ -3016,7 +3018,11 @@ fn coal_generator_fueled_produces_and_consumes() {
         0,
     );
 
-    sim.tick_blocking();
+    // 5 ticks: at 100 EU/tick the accumulator (coal 500 J) pays for one coal
+    // burn on tick 5.
+    for _ in 0..5 {
+        sim.tick_blocking();
+    }
     assert_eq!(
         sim.power_production_at(pos),
         100,
@@ -3024,7 +3030,7 @@ fn coal_generator_fueled_produces_and_consumes() {
     );
     assert!(sim.total_eu_produced() >= 100, "EU counted when produced");
 
-    // Exactly one coal consumed per tick (10 -> 9). The batch owns the
+    // Exactly one coal consumed over 5 ticks (10 -> 9). The batch owns the
     // decrement — apply the emitted hint (the projection is read-only).
     apply_burn_hints(&mut sim);
     let coal_left: u16 = sim
@@ -3114,7 +3120,9 @@ fn active_machine_draws_grid_power() {
         0,
     );
 
-    for _ in 0..4 {
+    // 20 ticks: at 50 EU/tick the accumulator (coal 500 J) pays for two coal
+    // burns (ticks 10 and 20).
+    for _ in 0..20 {
         sim.tick_blocking();
     }
     apply_burn_hints(&mut sim);
@@ -3129,7 +3137,7 @@ fn active_machine_draws_grid_power() {
     assert_eq!(
         coal, 8,
         "an ACTIVE furnace (recipe + input) draws 50 EU/tick — the generator \
-         burns 2 coal over 4 ticks (coal left: {})",
+         burns 2 coal over 20 ticks (coal left: {})",
         coal
     );
 }
@@ -3605,6 +3613,63 @@ fn purifier_output_full_preserves_input() {
     );
 }
 
+/// The purifier detects its recipe from the input ore — there is no recipe
+/// selector on its formspec. The detected recipe must be recorded on the
+/// machine so the drained-batch commit (dry_run_cycle, which resolves the
+/// recipe from `recipe_id`) accepts the cycle. This is the real gameplay
+/// path: no `set_machine_recipe` call anywhere.
+#[test]
+fn purifier_auto_detects_recipe_without_selection() {
+    let mut sim = sim_with_threads();
+    // F10: mechanics tests exercise unlocked content (the gates are
+    // covered by the progression tests).
+    sim.unlock_all_progression();
+    let p = bp(0, 0, 0);
+    sim.add_machine(p, MachineType::Purifier);
+    power_machine(&mut sim, p);
+    sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_RAW_COAL_IMPURE,
+            count: 4,
+            wear: 0,
+        },
+        0,
+    );
+
+    let mut buffer = vec![SimDelta::dummy(); 256];
+    let mut cycles = 0;
+    for _ in 0..66 {
+        sim.tick_blocking();
+        let deltas = poll(&mut sim, &mut buffer);
+        cycles += deltas
+            .iter()
+            .filter(|d| d.delta_type == DeltaType::CycleComplete)
+            .count();
+    }
+    assert_eq!(cycles, 1, "the auto-detected recipe completes a cycle");
+
+    let machine = sim.machines.get(&p).unwrap();
+    let coal: u16 = machine
+        .output
+        .iter()
+        .filter(|s| s.item_id == ITEM_COAL)
+        .map(|s| s.count)
+        .sum();
+    let gangue: u16 = machine
+        .output
+        .iter()
+        .filter(|s| s.item_id == ITEM_GANGUE)
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(coal, 1, "1 concentrate produced without recipe selection");
+    assert_eq!(gangue, 3, "3 gangue produced in the same cycle");
+    assert!(
+        machine.input.iter().all(|s| s.is_empty()),
+        "the input is consumed once"
+    );
+}
+
 #[test]
 fn mixer_concrete_with_gangue() {
     let mut sim = sim_with_threads();
@@ -3614,8 +3679,8 @@ fn mixer_concrete_with_gangue() {
     let p = bp(0, 0, 0);
     sim.add_machine(p, MachineType::Mixer);
     power_machine(&mut sim, p);
-    // Recette 68 : 1 ciment + 2 gangue → 2 béton (agrégat gangue)
-    assert!(sim.set_machine_recipe(p, 68));
+    // Recipe 60: 1 cement + 2 gangue -> 2 concrete (gangue aggregate).
+    assert!(sim.set_machine_recipe(p, 60));
     sim.machine_put_input(
         p,
         ItemStack {
@@ -3762,6 +3827,35 @@ fn fuel_table_purity_yield() {
     // — 4x the items per heat, the SAME EU per heat), charcoal at 2.
     assert_eq!(fuel_heat(super::machine::ITEM_WOOD), 1);
     assert_eq!(fuel_heat(super::machine::ITEM_CHARCOAL), 2);
+}
+
+#[test]
+fn generator_input_rejects_non_fuel_ejection() {
+    // The ejection probe must enforce the generator's fuel-only input rule —
+    // the same rule FactorySim::slot_accepts applies to player inserts.
+    // Without it, eject_machine_outputs dumps non-fuel machine output (ore,
+    // gangue) into an adjacent generator's input, where the burn plan skips
+    // it: the items vanish from the source machine (the "output de-pop").
+    let bp = BlockPos { x: 0, y: 0, z: 0 };
+    let gen = super::machine::Machine::new(bp, MachineType::Generator);
+    // Empty input: room exists, but non-fuel is still refused.
+    assert!(
+        !super::belt::machine_input_can_accept(&gen, ITEM_IRON_ORE, 1),
+        "ore must not be ejected into a generator fuel slot"
+    );
+    assert!(
+        !super::belt::machine_input_can_accept(&gen, ITEM_GANGUE, 1),
+        "gangue must not be ejected into a generator fuel slot"
+    );
+    // Fuel is still accepted into the empty slot.
+    assert!(super::belt::machine_input_can_accept(&gen, ITEM_COAL, 1));
+    // Non-generator machines are unaffected: an empty slot accepts anything.
+    let furnace = super::machine::Machine::new(bp, MachineType::Furnace);
+    assert!(super::belt::machine_input_can_accept(
+        &furnace,
+        ITEM_IRON_ORE,
+        1
+    ));
 }
 
 #[test]
@@ -4012,4 +4106,92 @@ fn container_add_take_rules_use_registry_limits() {
     assert_eq!(leftover.count, 2);
     let taken = c.take_item("input", 0, 999);
     assert_eq!(taken.count, 999);
+}
+
+/// A recipe machine mid-cycle PAUSES when the grid loses power: progress is
+/// held (not reset) and the inputs are NOT consumed (consumption happens at
+/// the cycle commit, not at the start). Restoring power resumes from the
+/// held progress — nothing is wasted by an interruption.
+#[test]
+fn machine_pauses_and_resumes_when_power_is_cut() {
+    let mut sim = sim_with_threads();
+    sim.unlock_all_progression();
+    let gen = bp(0, 0, 0);
+    let pur = bp(1, 0, 0);
+    sim.add_machine(gen, MachineType::Generator);
+    sim.add_machine(pur, MachineType::Purifier);
+    let recipe = sim
+        .recipes
+        .all()
+        .iter()
+        .find(|r| r.machine_type == MachineType::Purifier)
+        .expect("a purifier recipe")
+        .clone();
+    assert!(sim.set_machine_recipe(pur, recipe.id));
+    sim.machine_put_input(
+        pur,
+        ItemStack {
+            item_id: recipe.inputs[0].item,
+            count: 4,
+            wear: 0,
+        },
+        0,
+    );
+    sim.machine_put_input(
+        gen,
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 100,
+            wear: 0,
+        },
+        0,
+    );
+
+    // Powered: progress advances.
+    for _ in 0..10 {
+        sim.tick_blocking();
+    }
+    let held = sim.get_machine(pur).unwrap().progress;
+    assert!(held > 0, "progress advances while powered (got {})", held);
+
+    // Power cut: empty the generator's fuel.
+    sim.machines.get_mut(&gen).unwrap().input[0] = ItemStack {
+        item_id: 0,
+        count: 0,
+        wear: 0,
+    };
+    for _ in 0..5 {
+        sim.tick_blocking();
+    }
+    let m = sim.get_machine(pur).unwrap();
+    assert_eq!(
+        m.progress, held,
+        "progress HELD while unpowered (was {})",
+        held
+    );
+    assert!(
+        super::machine::inputs_satisfied(&m.input, &recipe),
+        "inputs must NOT be consumed mid-cycle"
+    );
+
+    // Power restored: refuel and resume from the held progress.
+    sim.machine_put_input(
+        gen,
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 100,
+            wear: 0,
+        },
+        0,
+    );
+    for _ in 0..5 {
+        sim.tick_blocking();
+    }
+    let m = sim.get_machine(pur).unwrap();
+    assert!(
+        m.progress > held,
+        "resumes from held progress (held {} now {})",
+        held,
+        m.progress
+    );
 }

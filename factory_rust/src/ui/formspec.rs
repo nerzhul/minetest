@@ -240,6 +240,17 @@ fn access_text(access: crate::sim::MachineAccess) -> &'static str {
     }
 }
 
+/// Progress-bar fill width over the 8-unit track, as a smooth float string.
+/// The fraction (clamped to 0..=1) is scaled to the track width and formatted
+/// with sub-integer precision, trailing zeros trimmed (4.000 -> "4",
+/// 4.133 -> "4.133"), so the bar moves continuously between refreshes instead
+/// of stepping in whole units. The integer `pct` label stays for readable text.
+fn progress_fill_width(fraction: f64) -> String {
+    let width = fraction.clamp(0.0, 1.0) * 8.0;
+    let s = format!("{:.3}", width);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 fn build_machine_formspec(
     sim: &FactorySim,
     machine: &Machine,
@@ -298,16 +309,24 @@ fn build_machine_formspec(
         machine.power_draw
     ));
 
-    // Barre de progression
+    // Progress bar: an integer percent label plus a smooth float fill across
+    // the 8-unit track (sub-step motion between refreshes).
     if let Some(r) = recipe {
         let pct = (machine.progress * 100)
             .checked_div(r.time_ticks)
             .map_or(0, |v| v.min(100));
         fs.push_str(&format!("label[0,0.8;Progress: {}%]", pct));
         fs.push_str("box[0,1.1;8,0.3;#334455]");
-        let bar_width = (pct * 8) / 100;
-        if bar_width > 0 {
-            fs.push_str(&format!("box[0,1.1;{},0.3;#44ff44]", bar_width));
+        let fraction = if r.time_ticks > 0 {
+            f64::from(machine.progress.min(r.time_ticks)) / f64::from(r.time_ticks)
+        } else {
+            0.0
+        };
+        if fraction > 0.0 {
+            fs.push_str(&format!(
+                "box[0,1.1;{},0.3;#44ff44]",
+                progress_fill_width(fraction)
+            ));
         }
     }
 
@@ -346,7 +365,13 @@ fn build_machine_formspec(
         .filter(|r| r.machine_type == machine.machine_type)
         .filter(|r| sim.is_recipe_unlocked(r.id))
         .collect();
-    if !available.is_empty() {
+    if machine.machine_type == MachineType::Purifier {
+        // Game design: the purifier auto-detects its recipe from the input
+        // ore — there is no manual recipe selection. Incoherent input (mixed
+        // ores, pure ore, or non-ore) blocks it instead of running.
+        fs.push_str("label[0,3.4;Recipe: auto-detected from the input ore]");
+        fs.push_str("label[0,3.9;Mixed or non-purifiable input blocks the machine.]");
+    } else if !available.is_empty() {
         fs.push_str("label[0,3.4;Recipe:]");
         let mut items = Vec::new();
         for r in &available {
@@ -429,10 +454,16 @@ fn build_generator_formspec(sim: &FactorySim, info: &NodeFactuantiInfo, pos: Blo
         if production > 0 {
             if let Some(unit_eu) = current_fuel_joules(sim, pos) {
                 let acc = u64::from(sim.gen_burn_accumulator(pos));
-                let pct = ((acc * 100) / u64::from(unit_eu)).min(100);
-                let bar_width = (pct * 8) / 100;
-                if bar_width > 0 {
-                    fs.push_str(&format!("box[0,1.4;{},0.3;#ffaa33]", bar_width));
+                let fraction = if unit_eu > 0 {
+                    (acc.min(u64::from(unit_eu)) as f64) / (unit_eu as f64)
+                } else {
+                    0.0
+                };
+                if fraction > 0.0 {
+                    fs.push_str(&format!(
+                        "box[0,1.4;{},0.3;#ffaa33]",
+                        progress_fill_width(fraction)
+                    ));
                 }
             }
         }
@@ -503,11 +534,18 @@ fn build_fluid_formspec(
         "label[0,0.9;Level: {}% ({}/{})]",
         pct, volume, capacity
     ));
-    // Gauge
+    // Gauge: an integer percent label plus a smooth float fill across the track.
     fs.push_str("box[0,1.2;8,0.3;#334455]");
-    let bar_width = (pct * 8) / 100;
-    if bar_width > 0 {
-        fs.push_str(&format!("box[0,1.2;{},0.3;#44ccff]", bar_width));
+    let fraction = if capacity > 0 {
+        f64::from(volume.min(capacity)) / f64::from(capacity)
+    } else {
+        0.0
+    };
+    if fraction > 0.0 {
+        fs.push_str(&format!(
+            "box[0,1.2;{},0.3;#44ccff]",
+            progress_fill_width(fraction)
+        ));
     }
 
     if is_boiler && info.inventory_input_size > 0 {
@@ -740,6 +778,21 @@ mod tests {
         BlockPos { x, y, z }
     }
 
+    /// The smooth progress-bar fill: integer fractions trim to clean whole
+    /// numbers, sub-integer fractions keep three decimals (continuous motion
+    /// between refreshes), and out-of-range fractions clamp to the track ends.
+    #[test]
+    fn progress_fill_width_is_smooth_and_clamped() {
+        assert_eq!(progress_fill_width(0.5), "4");
+        assert_eq!(progress_fill_width(0.25), "2");
+        assert_eq!(progress_fill_width(1.0), "8");
+        assert_eq!(progress_fill_width(31.0 / 60.0), "4.133");
+        assert_eq!(progress_fill_width(0.1), "0.8");
+        // Clamped to the track ends.
+        assert_eq!(progress_fill_width(1.5), "8");
+        assert_eq!(progress_fill_width(-0.5), "0");
+    }
+
     #[test]
     fn formspec_requires_formspec_node() {
         let sim = FactorySim::new(2);
@@ -863,31 +916,33 @@ mod tests {
         let mut sim = FactorySim::new(2);
         let pos = bp(0, 0, 0);
         sim.add_machine(pos, MachineType::Generator);
-        // A 25 EU/tick deficit -> 100 J fuel consumed once per 4 ticks.
+        // A 25 EU/tick deficit -> 500 J fuel consumed once per 20 ticks.
         sim.add_power_node(bp(1, 0, 0), PowerNodeType::Consumer, 0, 25, 128, 0);
         sim.machine_put_input(
             pos,
             ItemStack {
-                item_id: 2, // purified coal (4 heat = 100 J)
+                item_id: 2, // purified coal (4 heat = 500 J)
                 count: 1,
                 wear: 0,
             },
             0,
         );
-        sim.tick_blocking();
+        // 10 ticks: the accumulator holds 250 of the coal's 500 J (no burn yet).
+        for _ in 0..10 {
+            sim.tick_blocking();
+        }
         let fs = build_node_formspec(&sim, pos, "factuanti:generator_coal").unwrap();
-        assert!(fs.contains("J — 1 per 4 ticks"), "burn rate: {}", fs);
-        // The burn-progress bar tracks the accumulator: after one tick at a
-        // 25 EU/tick deficit the accumulator holds 25 of the coal's 100 J,
-        // so the amber fill is 25% -> width 2 of the 8-wide track.
+        assert!(fs.contains("J — 1 per 20 ticks"), "burn rate: {}", fs);
+        // The burn-progress bar tracks the accumulator: 250/500 J = 50% ->
+        // width 4 of the 8-wide track.
         assert!(
             fs.contains("box[0,1.4;8,0.3;#334455]"),
             "burn bar track: {}",
             fs
         );
         assert!(
-            fs.contains("box[0,1.4;2,0.3;#ffaa33]"),
-            "burn bar fill 25%: {}",
+            fs.contains("box[0,1.4;4,0.3;#ffaa33]"),
+            "burn bar fill 50%: {}",
             fs
         );
     }

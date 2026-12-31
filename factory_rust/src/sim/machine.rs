@@ -185,6 +185,33 @@ pub fn inputs_satisfied(input: &[ItemStack; 4], recipe: &crate::sim::Recipe) -> 
     true
 }
 
+/// The purifier's recipe is DETECTED from its input, never selected (game
+/// design): exactly one distinct item that has a single-input purification
+/// recipe. `None` for an empty input, two ore types mixed, or an item the
+/// purifier does not refine (pure ore, non-ore) — the purifier blocks on it
+/// instead of guessing.
+fn detect_purifier_recipe<'r>(
+    input: &[ItemStack; 4],
+    recipes: &'r RecipeRegistry,
+) -> Option<&'r Recipe> {
+    let mut distinct: Vec<u16> = Vec::new();
+    for slot in input {
+        if !slot.is_empty() && !distinct.contains(&slot.item_id) {
+            distinct.push(slot.item_id);
+        }
+    }
+    if distinct.len() != 1 {
+        return None;
+    }
+    let item = distinct[0];
+    recipes.all().iter().find(|r| {
+        r.machine_type == MachineType::Purifier
+            && r.inputs.len() == 1
+            && r.inputs[0].is_used()
+            && r.inputs[0].item == item
+    })
+}
+
 /// F11 capacity rule, outputs: simulate placing EVERY aggregated output
 /// together (repeated ids combined) against the real registry ceilings —
 /// count-aware, distinct slots. `Err` means the complete output does not fit:
@@ -391,6 +418,13 @@ impl Machine {
             return;
         }
 
+        // The purifier auto-detects its recipe from the input ore (game design:
+        // no manual recipe selection); it runs on a separate path so every
+        // other machine's selected-recipe flow stays untouched.
+        if self.machine_type == MachineType::Purifier {
+            return self.tick_purifier(recipes, deltas);
+        }
+
         // Recipe selection: none selected keeps the idle-style states (the
         // power hold still applies); an unknown id fails closed (NoInput,
         // progress reset — an unresolvable recipe never runs).
@@ -416,7 +450,43 @@ impl Machine {
         if !inputs_satisfied(&self.input, recipe) {
             return self.reset_no_input(deltas);
         }
+        self.advance_cycle(recipe, deltas);
+    }
 
+    /// Purifier tick: the recipe is DETECTED from the input, never selected
+    /// (game design). A single coherent raw-ore input that has a purification
+    /// recipe runs it; an empty input idles; anything else — two ore types
+    /// mixed, or an item the purifier does not refine (pure ore, non-ore) —
+    /// BLOCKS: progress resets and the machine holds NoInput rather than
+    /// guessing at a recipe.
+    fn tick_purifier(&mut self, recipes: &RecipeRegistry, deltas: &mut Vec<SimDelta>) {
+        let Some(recipe) = detect_purifier_recipe(&self.input, recipes) else {
+            if self.input.iter().any(|s| !s.is_empty()) {
+                // Incoherent input: block (reset progress, hold NoInput).
+                return self.reset_no_input(deltas);
+            }
+            if !self.has_power && self.power_draw > 0 {
+                self.set_state(MachineState::NoPower, deltas);
+            } else {
+                self.set_state(MachineState::Idle, deltas);
+            }
+            return;
+        };
+        // Record the detected recipe: the drained-batch commit revalidates
+        // cycles through dry_run_cycle, which resolves the recipe from
+        // recipe_id. The assignment is automatic (never player-chosen) and
+        // re-runs on every coherent input, so a switch of ore type follows.
+        self.recipe_id = recipe.id;
+        if !inputs_satisfied(&self.input, recipe) {
+            // Coherent ore but below the batch size — wait for more.
+            return self.reset_no_input(deltas);
+        }
+        self.advance_cycle(recipe, deltas);
+    }
+
+    /// Shared progression for every recipe machine: the NoPower hold, then
+    /// advance one tick (or re-evaluate a cycle held at time_ticks).
+    fn advance_cycle(&mut self, recipe: &Recipe, deltas: &mut Vec<SimDelta>) {
         // NoPower holds the current progress (nothing consumed, no state
         // fabrication beyond the hold itself).
         if !self.has_power && self.power_draw > 0 {

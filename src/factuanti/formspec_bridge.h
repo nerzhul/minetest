@@ -13,7 +13,7 @@
 //   sans hook ni champ de formspec.
 // - Textlist/boutons : TOSERVER_INVENTORY_FIELDS avec notre formname →
 //   handleFormspecSubmit (sync inventoires metadata→Rust + recette).
-// - Rafraîchissement périodique : refreshOpenFormspecs (Server, ~2 Hz)
+// - Rafraîchissement périodique : refreshOpenFormspecs (Server, ~10 Hz)
 //   renvoie le formspec uniquement si son contenu a changé.
 
 #include "factory_bridge.h"

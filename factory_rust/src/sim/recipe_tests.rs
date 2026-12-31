@@ -57,8 +57,8 @@ const STONE: u16 = 3;
 const ID_IRON_FURNACE: u16 = 0;
 const ID_STEEL_FURNACE: u16 = 4;
 const ID_CONCRETE_STONE: u16 = 18;
-const ID_CONCRETE_GANGUE: u16 = 68;
-const ID_CHARCOAL: u16 = 69;
+const ID_CONCRETE_GANGUE: u16 = 60;
+const ID_CHARCOAL: u16 = 61;
 
 fn spec(
     inputs: Vec<(&'static str, u16)>,
@@ -106,7 +106,7 @@ fn content_ids_are_stable_and_the_table_is_complete() {
     assert!(recipes.get(ID_CONCRETE_GANGUE).is_some());
     assert!(recipes.get(ID_CHARCOAL).is_some());
     assert!(
-        recipes.get(70).is_none(),
+        recipes.get(62).is_none(),
         "no recipe past the published table"
     );
 }

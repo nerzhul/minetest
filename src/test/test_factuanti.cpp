@@ -1454,7 +1454,7 @@ TEST_CASE("Factuanti: item brut selon la pureté du gisement", "[factuanti]")
 	CHECK(factuanti::oreNameToRawItemName("factuanti:ore_iron", 50) ==
 			"factuanti:raw_iron_ore_normal");
 	CHECK(factuanti::oreNameToRawItemName("factuanti:ore_iron", 100) ==
-			"factuanti:raw_iron_ore_pure");
+			"factuanti:iron_ore");
 	CHECK(factuanti::oreNameToRawItemName("factuanti:ore_iron", 75) ==
 			"factuanti:raw_iron_ore_rich");
 	CHECK(factuanti::oreNameToRawItemName("factuanti:ore_coal", 25) ==
@@ -1537,7 +1537,7 @@ TEST_CASE("Factuanti: FFI — conservative manual digging plan (F07/6b.2)",
 		CHECK(raw("factuanti:ore_coal", 25) == "factuanti:raw_coal_impure");
 		CHECK(raw("factuanti:ore_coal", 50) == "factuanti:raw_coal_normal");
 		CHECK(raw("factuanti:ore_coal", 75) == "factuanti:raw_coal_rich");
-		CHECK(raw("factuanti:ore_coal", 100) == "factuanti:raw_coal_pure");
+		CHECK(raw("factuanti:ore_coal", 100) == "factuanti:coal");
 		CHECK(raw("factuanti:ore_future", 50).empty());
 	}
 }
