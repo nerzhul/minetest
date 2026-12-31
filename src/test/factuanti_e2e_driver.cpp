@@ -2471,9 +2471,82 @@ private:
 					"the main list");
 		}
 
+		// 4. Container destruction drops (game design 2026-12-30): a chest
+		//    loaded with coal returns its contents to the player's inventory
+		//    when dug — the mirror contents are collected BEFORE the removal
+		//    destroys the authoritative Rust store, and drop through the same
+		//    direct-to-inventory path as the node's own drop.
+		{
+			const content_t chest_content = contentId("factuanti:chest");
+			if (chest_content == CONTENT_IGNORE)
+				return fail("drop-pickup: factuanti:chest missing from "
+						"the server nodedef");
+			if (!giveItem("factuanti:chest", 1))
+				return fail("drop-pickup: chest giveme did not land");
+			if (!giveItem("factuanti:pickaxe_wood", 1))
+				return fail("drop-pickup: pickaxe giveme did not land");
+			if (!waitFor([this] {
+					return mainItemCount("factuanti:chest") >= 1 &&
+							mainItemCount("factuanti:pickaxe_wood") >= 1;
+				}, 10000, "giveme bootstrap"))
+				return fail("drop-pickup: the giveme bootstrap did not "
+						"land");
+
+			// The harness reuses one server + world across the driver
+			// scenarios: the feet node may hold a previous scenario's
+			// placement (the spike's chest). Clear it first (a dig on an
+			// air node is a no-op), then place deterministically at feet —
+			// the spawn scan guarantees the node above the feet is air.
+			const v3s16 feet = feetNode();
+			const u16 pick =
+					static_cast<u16>(std::max<s16>(0, pickaxeWield()));
+			const content_t feet_content = nodeContentAt(feet);
+			if (feet_content != CONTENT_IGNORE &&
+					!isPassableContent(feet_content)) {
+				log("drop-pickup: clearing the feet node (content=" +
+						std::to_string(feet_content) + ")");
+				digNodeAt(feet, 1100, nullptr, pick);
+			}
+
+			m_expect_place_pos = feet;
+			const s16 chest_slot = ensureHotbarSlot("factuanti:chest");
+			if (chest_slot < 0)
+				return fail("drop-pickup: chest vanished from the "
+						"inventory after giveme");
+			v3s16 chest_pos;
+			if (!placeNode(static_cast<u16>(chest_slot), feet,
+					feet + v3s16(0, 1, 0), chest_content, 15000, "chest",
+					&chest_pos))
+				return fail("drop-pickup: chest placement not confirmed");
+
+			// Load 3 coal into the chest's input list.
+			if (!moveToMachine(item, 3, chest_pos))
+				return fail("drop-pickup: the coal load into the chest "
+						"failed");
+			if (!waitFor([this, chest_pos, item] {
+					return machineItemCount(chest_pos, item) == 3;
+				}, 10000, "the chest mirror holds the coal"))
+				return fail("drop-pickup: the chest mirror never showed "
+						"the coal");
+
+			// Dig it: the wooden pickaxe covers the chest's cracky-3 group
+			// (0.9 s dig time; the pacing clears the dig-time gate).
+			const u32 coal_after_load = mainItemCount(item);
+			if (digNodeAt(chest_pos, 1100, nullptr, pick) !=
+					DigOutcome::Removed)
+				return fail("drop-pickup: the chest dig was refused");
+			if (!waitFor([this, item, coal_after_load] {
+					return mainItemCount(item) >= coal_after_load + 3;
+				}, 10000, "the chest contents returned"))
+				return fail("drop-pickup: the chest contents did not "
+						"return to the main list");
+			log("drop-pickup: container drop verified — 3 '" + item +
+					"' returned from the dug chest");
+		}
+
 		std::ostringstream detail;
 		detail << "item=" << item << " entity_id=" << entity_id
-			 << " main_before=" << before;
+			 << " main_before=" << before << " container_drop=ok";
 		record(true, elapsedMsSince(t_start), m_record_scenario,
 				detail.str());
 

@@ -978,7 +978,32 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 
 	// --- Non-ore Factuanti nodes: remove-and-drop dig -----------------------
 	// removeNodeWithEvent dispatches MEET_REMOVENODE -> Rust simulation
-	// cleanup (machines/belts/logistics/power/fluids).
+	// cleanup (machines/belts/logistics/power/fluids), which destroys the
+	// authoritative container store — so the container mirror contents must
+	// be collected BEFORE the removal. The node metadata is the transport
+	// mirror of the container lists (rebuildContainerMirror keeps it fresh),
+	// and the contents drop with the node into the digger's inventory (game
+	// design 2026-12-30: a destroyed machine/chest returns what it held,
+	// same direct-to-inventory path as the node's own drop below).
+	std::vector<ItemStack> container_drops;
+	{
+		NodeMetadata *meta = map.getNodeMetadata(pos);
+		Inventory *meta_inv = meta ? meta->getInventory() : nullptr;
+		if (meta_inv) {
+			static const char *const CONTAINER_LISTS[2] = {"input", "output"};
+			for (const char *list_name : CONTAINER_LISTS) {
+				InventoryList *list = meta_inv->getList(list_name);
+				if (!list)
+					continue;
+				for (u32 i = 0; i < list->getSize(); i++) {
+					const ItemStack &stack = list->getItem(i);
+					if (!stack.empty())
+						container_drops.push_back(stack);
+				}
+			}
+		}
+	}
+
 	map.removeNodeWithEvent(pos);
 
 	std::string drop_name;
@@ -1035,6 +1060,24 @@ FactuantiDigResult digFactuantiNode(ServerEnvironment *env, PlayerSAO *digger,
 								<< " lost" << std::endl;
 					}
 				}
+			}
+		}
+	}
+
+	// Container contents: every non-empty mirror slot drops with the node
+	// (game design 2026-12-30). Same direct-to-inventory path as the node's
+	// own drop; a full inventory loses the leftovers with a warning, exactly
+	// as the node drop above does.
+	if (!container_drops.empty()) {
+		Inventory *inv = digger->getInventory();
+		for (const ItemStack &stack : container_drops) {
+			if (!inv)
+				break;
+			const ItemStack leftover = inv->addItem("main", stack);
+			if (!leftover.empty()) {
+				warningstream << "Factuanti: inventory full while digging "
+						<< name << " — " << leftover.count << " "
+						<< stack.name << " lost" << std::endl;
 			}
 		}
 	}
