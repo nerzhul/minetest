@@ -1482,9 +1482,17 @@ pub fn get_item_definitions() -> Vec<ItemDefPod> {
         // capabilities (item_type = 1 → ITEM_TOOL on the C++ side, which
         // builds the ToolCapabilities from these fields).
         let tool = crate::content::items::tool_spec(item.name);
+        // Tooltip description: display name on the first line, lore below
+        // when the item has one (the tooltip renders multi-line).
+        let lore = crate::content::items::item_lore(item.name);
+        let description = if lore.is_empty() {
+            item.display_name.to_string()
+        } else {
+            format!("{}\n{}", item.display_name, lore)
+        };
         defs.push(ItemDefPod {
             name: store_string(item.name),
-            description: store_string(item.display_name),
+            description: store_string(&description),
             inventory_image: store_string(item.texture),
             stack_max: item.stack_max,
             item_type: if tool.is_some() { 1 } else { 0 },

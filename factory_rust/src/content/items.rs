@@ -42,6 +42,37 @@ pub struct ToolSpec {
 
 /// The tool spec of an item name (None for a plain item). The single source
 /// for the C++ ToolCapabilities build (nodes.rs get_item_definitions).
+/// Per-item lore line (game design 2026-12-30): the inventory tooltip
+/// renders the item definition's description, multi-line — the registration
+/// composes `display_name + "\n" + lore` so the tooltip shows the name on
+/// the first line and the description below. Empty lore keeps the plain
+/// display name. Extend this table to describe more items.
+pub fn item_lore(name: &str) -> &'static str {
+    match name {
+        "factuanti:coal" => "Fuel (100 J) — purified coal concentrate, the generator's dense fuel.",
+        "factuanti:wood" => {
+            "Fuel (15 J) — raw wood, hand-chopped fuel and the first pickaxe material."
+        }
+        "factuanti:charcoal" => "Fuel (50 J) — refined wood fuel, furnace-ready.",
+        "factuanti:raw_coal_impure" => {
+            "Fuel (25 J) — impure-grade raw coal; purify it into concentrate."
+        }
+        "factuanti:raw_coal_normal" => {
+            "Fuel (50 J) — normal-grade raw coal; purify it into concentrate."
+        }
+        "factuanti:raw_coal_rich" => {
+            "Fuel (75 J) — rich-grade raw coal; purify it into concentrate."
+        }
+        "factuanti:raw_coal_pure" => {
+            "Fuel (100 J) — pure-grade raw coal; purify it into concentrate."
+        }
+        "factuanti:stone" => "Basic building and machine block.",
+        "factuanti:raw_iron_ore_impure" => "Impure-grade raw iron ore — purify it before smelting.",
+        "factuanti:iron_ore" => "Purified iron concentrate — the furnace smelts it into ingots.",
+        _ => "",
+    }
+}
+
 pub fn tool_spec(name: &str) -> Option<ToolSpec> {
     match name {
         // Wood: leveldiff 1 (no division) — 0.45 s terrain (vs 0.5 hand),
