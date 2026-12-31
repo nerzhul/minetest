@@ -42,6 +42,48 @@ fn poll(sim: &mut FactorySim, buffer: &mut [SimDelta]) -> Vec<SimDelta> {
     buffer[..n].to_vec()
 }
 
+/// Test-only stand-in for the drained batch's fuel decrement. In production
+/// the C++ drained batch owns the authoritative fuel decrement (it seeds its
+/// overlay from the sim store, decrements per `EnergyBurn` hint, and the
+/// commit reconciles the mirror). `tick_blocking` (tests/benchmarks only)
+/// does not run that batch, and the burn projections are deliberately
+/// read-only (the projection computes the plan + emits the hint; the batch
+/// decrements). A sim-only test therefore applies the emitted `EnergyBurn`
+/// hints to the machine mirror itself, so it observes the single authoritative
+/// decrement exactly as production does — never a double spend.
+fn apply_burn_deltas(sim: &mut FactorySim, deltas: &[SimDelta]) {
+    for delta in deltas.iter() {
+        if delta.delta_type != DeltaType::EnergyBurn {
+            continue;
+        }
+        // SAFETY: EnergyBurn is a POD payload (delta_type discriminates the
+        // active union field); the same pattern the turbine/steam tests use.
+        let burn = unsafe { delta.payload.energy_burn };
+        if burn.slot < 0 {
+            continue;
+        }
+        let slot = burn.slot as usize;
+        if let Some(machine) = sim.machines.get_mut(&delta.pos) {
+            if slot < machine.input.len() {
+                machine.input[slot].count = machine.input[slot].count.saturating_sub(burn.count);
+                if machine.input[slot].count == 0 {
+                    machine.input[slot].item_id = 0;
+                    machine.input[slot].wear = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Drain the delta queue and apply its `EnergyBurn` hints to the mirror.
+/// Tests that also need another delta type (e.g. the steam chain's turbine
+/// output) poll once and call [`apply_burn_deltas`] on the same buffer.
+fn apply_burn_hints(sim: &mut FactorySim) {
+    let mut buffer = vec![SimDelta::dummy(); 512];
+    let n = sim.poll_deltas(&mut buffer);
+    apply_burn_deltas(sim, &buffer[..n]);
+}
+
 #[test]
 fn add_and_remove_machine() {
     let mut sim = sim_with_threads();
@@ -2155,6 +2197,14 @@ fn fluid_steam_chain_end_to_end() {
         sim.tick_blocking();
     }
 
+    // Poll ONCE: the buffer carries both the boils' energy-burn hints and the
+    // turbine's power output. Apply the burn hints to the mirror (the batch
+    // decrement stand-in — the projection is read-only), then read the turbine
+    // EU from the same buffer.
+    let mut buffer = vec![SimDelta::dummy(); 512];
+    let n = sim.poll_deltas(&mut buffer);
+    apply_burn_deltas(&mut sim, &buffer[..n]);
+
     // The boiler must have boiled (coal consumed).
     let coal_left: u32 = sim
         .machines
@@ -2177,8 +2227,6 @@ fn fluid_steam_chain_end_to_end() {
     );
 
     // The turbine must have produced EU (steam arrived and was consumed).
-    let mut buffer = vec![SimDelta::dummy(); 512];
-    let n = sim.poll_deltas(&mut buffer);
     let eu: u32 = buffer[..n]
         .iter()
         .filter(|d| d.delta_type == DeltaType::TurbinePowerOutput)
@@ -2779,6 +2827,9 @@ fn milestone_produce_power_fires() {
     // nothing. Fuel it with purified coal (4 heat/tick = 1 coal/tick, 100
     // EU/tick) so 100 ticks reach the 10 000 EU Electrification milestone.
     sim.add_machine(bp(0, 0, 0), MachineType::Generator);
+    // A consumer on the network: the demand-gated burn only fires while the
+    // grid is in deficit.
+    sim.add_power_node(bp(1, 0, 0), PowerNodeType::Consumer, 0, 100, 128, 0);
     sim.machine_put_input(
         bp(0, 0, 0),
         ItemStack {
@@ -2871,12 +2922,90 @@ fn coal_generator_unfueled_produces_nothing() {
 }
 
 #[test]
+fn coal_generator_burns_at_the_paced_rate() {
+    // Burner capacity model (game design 2026-12-30): a 100 J fuel under a
+    // 25 EU/tick deficit produces 25 EU/tick and consumes ONE unit every
+    // 4 ticks (accumulator) — gradual, visible consumption, never a stack
+    // vanishing at once.
+    let mut sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    sim.add_machine(pos, MachineType::Generator);
+    sim.add_power_node(bp(1, 0, 0), PowerNodeType::Consumer, 0, 25, 128, 0);
+    sim.machine_put_input(
+        pos,
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 1,
+            wear: 0,
+        },
+        0,
+    );
+
+    sim.tick_blocking();
+    assert_eq!(sim.power_production_at(pos), 25, "capacity = deficit here");
+    let fuel: u16 = sim.get_machine(pos).unwrap().input[0].count;
+    assert_eq!(fuel, 1, "first tick produces without consuming yet");
+    for _ in 0..3 {
+        sim.tick_blocking();
+    }
+    // The batch owns the decrement — the sim-only path applies the emitted
+    // hint to observe it (the projection is read-only).
+    apply_burn_hints(&mut sim);
+    let fuel: u16 = sim.get_machine(pos).unwrap().input[0].count;
+    assert_eq!(fuel, 0, "the unit is consumed once the accumulator pays");
+}
+
+#[test]
+fn coal_generator_idle_keeps_its_fuel() {
+    // No consumer on the network -> no deficit -> no burn, fuel kept.
+    let mut sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    sim.add_machine(pos, MachineType::Generator);
+    sim.machine_put_input(
+        pos,
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 5,
+            wear: 0,
+        },
+        0,
+    );
+    for _ in 0..10 {
+        sim.tick_blocking();
+    }
+    let fuel: u16 = sim.get_machine(pos).unwrap().input[0].count;
+    assert_eq!(fuel, 5, "idle generator keeps its fuel");
+    assert_eq!(sim.power_production_at(pos), 0, "no deficit, no production");
+}
+
+#[test]
+fn fuel_joules_priced_per_item() {
+    // Generator joule values (paced burn): the heat-equivalent by default,
+    // per-item overrides where the heat unit would misprice the material.
+    assert_eq!(crate::sim::fuel_joules(ITEM_COAL), 100);
+    assert_eq!(crate::sim::fuel_joules(crate::sim::ITEM_WOOD), 15);
+    assert_eq!(crate::sim::fuel_joules(crate::sim::ITEM_CHARCOAL), 50);
+}
+
+#[test]
+fn item_lore_covers_the_core_materials() {
+    // Tooltip lore (game design 2026-12-30): the core materials carry a
+    // description line; unknown items keep the plain display name.
+    assert!(!crate::content::items::item_lore("factuanti:coal").is_empty());
+    assert!(!crate::content::items::item_lore("factuanti:iron_ore").is_empty());
+    assert_eq!(crate::content::items::item_lore("factuanti:unknown"), "");
+}
+
+#[test]
 fn coal_generator_fueled_produces_and_consumes() {
     // F05/6.4: a fueled generator produces EU and consumes its coal through
     // the inventory path (4 heat = 1 purified coal -> 100 EU per tick).
     let mut sim = sim_with_threads();
     let pos = bp(0, 0, 0);
     sim.add_machine(pos, MachineType::Generator);
+    // A consumer on the network: the demand-gated burn only fires while the
+    // grid is in deficit.
+    sim.add_power_node(bp(1, 0, 0), PowerNodeType::Consumer, 0, 100, 128, 0);
     sim.machine_put_input(
         pos,
         ItemStack {
@@ -2895,7 +3024,9 @@ fn coal_generator_fueled_produces_and_consumes() {
     );
     assert!(sim.total_eu_produced() >= 100, "EU counted when produced");
 
-    // Exactly one coal consumed per tick (10 -> 9).
+    // Exactly one coal consumed per tick (10 -> 9). The batch owns the
+    // decrement — apply the emitted hint (the projection is read-only).
+    apply_burn_hints(&mut sim);
     let coal_left: u16 = sim
         .get_machine(pos)
         .unwrap()
@@ -2904,6 +3035,103 @@ fn coal_generator_fueled_produces_and_consumes() {
         .map(|s| if s.item_id == ITEM_COAL { s.count } else { 0 })
         .sum();
     assert_eq!(coal_left, 9, "one coal consumed per production tick");
+}
+
+/// Regression (2026-12-30): machine grid demand is synced from the processing
+/// intent — an idle furnace (no recipe, no input) draws NOTHING, so the
+/// generator keeps its fuel. Before the fix the consumer demand was static
+/// (set at placement): every placed machine was a permanent load and the
+/// generator burned fuel for machines doing no work.
+#[test]
+fn idle_machine_does_not_draw_grid_power() {
+    let mut sim = sim_with_threads();
+    let gen = bp(0, 0, 0);
+    let idle_furnace = bp(1, 0, 0); // adjacent -> same power network
+    sim.add_machine(gen, MachineType::Generator);
+    // Idle furnace: placed, but no recipe selected and no input.
+    sim.add_machine(idle_furnace, MachineType::Furnace);
+    sim.machine_put_input(
+        gen,
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 10,
+            wear: 0,
+        },
+        0,
+    );
+
+    // 4 ticks: IF the idle furnace drew its static 50 EU demand, the
+    // accumulator (50/tick) would pay for 2 coal burns (ticks 2 and 4).
+    for _ in 0..4 {
+        sim.tick_blocking();
+    }
+    apply_burn_hints(&mut sim);
+
+    let coal: u16 = sim
+        .get_machine(gen)
+        .unwrap()
+        .input
+        .iter()
+        .map(|s| if s.item_id == ITEM_COAL { s.count } else { 0 })
+        .sum();
+    assert_eq!(
+        coal, 10,
+        "an idle (no recipe, no input) furnace must NOT draw grid power — the \
+         generator keeps its fuel (coal left: {})",
+        coal
+    );
+}
+
+/// The fix gates the demand, it does not remove it: a furnace that WANTS to
+/// run (recipe selected + inputs satisfied) draws its 50 EU/tick and the
+/// generator burns for it (2 coal over 4 ticks at a 50 EU deficit).
+#[test]
+fn active_machine_draws_grid_power() {
+    let mut sim = sim_with_threads();
+    sim.unlock_all_progression();
+    let gen = bp(0, 0, 0);
+    let furnace = bp(1, 0, 0);
+    sim.add_machine(gen, MachineType::Generator);
+    sim.add_machine(furnace, MachineType::Furnace);
+    let ore = sim.recipes.get(0).expect("recipe 0").inputs[0].item;
+    assert!(sim.set_machine_recipe(furnace, 0));
+    sim.machine_put_input(
+        furnace,
+        ItemStack {
+            item_id: ore,
+            count: 1,
+            wear: 0,
+        },
+        0,
+    );
+    sim.machine_put_input(
+        gen,
+        ItemStack {
+            item_id: ITEM_COAL,
+            count: 10,
+            wear: 0,
+        },
+        0,
+    );
+
+    for _ in 0..4 {
+        sim.tick_blocking();
+    }
+    apply_burn_hints(&mut sim);
+
+    let coal: u16 = sim
+        .get_machine(gen)
+        .unwrap()
+        .input
+        .iter()
+        .map(|s| if s.item_id == ITEM_COAL { s.count } else { 0 })
+        .sum();
+    assert_eq!(
+        coal, 8,
+        "an ACTIVE furnace (recipe + input) draws 50 EU/tick — the generator \
+         burns 2 coal over 4 ticks (coal left: {})",
+        coal
+    );
 }
 
 #[test]
@@ -3119,6 +3347,9 @@ fn boiler_consumes_coal_per_boil() {
     for _ in 0..(BOIL_TEMPERATURE as u32 + 60) {
         sim.tick_blocking();
     }
+    // Le batch possède le décrément — applique le hint d'ébullition (la
+    // projection est lecture seule).
+    apply_burn_hints(&mut sim);
 
     // Le charbon a été consommé (1 par ébullition)
     let coal: u16 = sim
@@ -3610,6 +3841,9 @@ fn boiler_boils_with_impure_coal() {
     for _ in 0..(BOIL_TEMPERATURE as u32 + 5) {
         sim.tick_blocking();
     }
+    // Le batch possède le décrément — applique le hint d'ébullition (la
+    // projection est lecture seule).
+    apply_burn_hints(&mut sim);
 
     let boiler = sim.fluid_grid.get_node(bp(0, 0, 0)).unwrap();
     assert_eq!(

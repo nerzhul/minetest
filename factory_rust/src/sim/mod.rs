@@ -88,7 +88,7 @@ pub fn daylight_factor(time_of_day: f32) -> f32 {
 /// F05/B1: the energy-burn PLAN for `heat_needed` heat units — the
 /// `(slot, item_id, count)` stacks a fueled machine would consume, in slot
 /// order, up to the heat budget. Pure computation (no mutation): the caller
-/// either applies it (`apply_energy_burn_plan`, the mirror projection) or emits
+/// either consumes it (the paced burner model) or emits
 /// it as a drained-batch hint (the authoritative native decrement). A
 /// non-fuel stack is skipped; the budget is never overspent.
 fn energy_burn_plan(machine: &Machine, heat_needed: u32) -> Vec<(usize, u16, u16)> {
@@ -102,42 +102,35 @@ fn energy_burn_plan(machine: &Machine, heat_needed: u32) -> Vec<(usize, u16, u16
         if per_item == 0 || stack.count == 0 {
             continue;
         }
-        // How many units of this stack fit the remaining heat budget?
-        let by_heat = need / per_item;
+        // How many units of this stack fit the remaining heat budget? A
+        // partial heat budget still burns one whole unit (fuel items are
+        // indivisible) — the grid absorbs the surplus EU.
+        let by_heat = need.div_ceil(per_item);
         let count = by_heat.min(stack.count as u32) as u16;
         if count == 0 {
             continue;
         }
         plan.push((slot, stack.item_id, count));
-        need -= per_item * count as u32;
+        need = need.saturating_sub(per_item * count as u32);
     }
     plan
 }
 
-/// Applies a `energy_burn_plan` to the machine mirror (decrements the planned
-/// stacks; empties a slot that reaches zero). The mirror projection only —
-/// the native store is mutated exclusively by the drained batch.
-fn apply_energy_burn_plan(machine: &mut Machine, plan: &[(usize, u16, u16)]) {
-    for &(slot, item, count) in plan {
-        let stack = &mut machine.input[slot];
-        if stack.item_id != item {
-            continue; // defensive: the plan was computed from this mirror
-        }
-        stack.count = stack.count.saturating_sub(count);
-        if stack.count == 0 {
-            *stack = ItemStack::EMPTY;
-        }
-    }
-}
-
-/// F05/6.4: fuel heat a coal generator consumes per production tick (one
-/// boil-equivalent, same unit as the boiler). Balance default.
-const GEN_FUEL_HEAT_PER_TICK: u32 = BOIL_FUEL_HEAT;
-
 /// EU produced per unit of fuel heat consumed. Purified coal (4 heat) yields
 /// GENERATOR_PRODUCTION_EU per tick; raw coal yields proportionally to its
 /// purity via fuel_heat. Balance default.
-const EU_PER_FUEL_HEAT: u32 = GENERATOR_PRODUCTION_EU / BOIL_FUEL_HEAT;
+pub const EU_PER_FUEL_HEAT: u32 = GENERATOR_PRODUCTION_EU / BOIL_FUEL_HEAT;
+
+/// Joule value of one fuel unit for the generator's paced burn (the boiler
+/// keeps the heat unit). Per-item overrides where the heat-equivalent would
+/// misprice the material — wood burns at 15 J, not the 25 J of a
+/// heat-equivalent unit (game design 2026-12-30).
+pub fn fuel_joules(item_id: u16) -> u32 {
+    match item_id {
+        ITEM_WOOD => 15,
+        _ => fuel_heat(item_id) * EU_PER_FUEL_HEAT,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct BlockPos {
@@ -231,6 +224,10 @@ pub struct FactorySim {
     /// (coal in the input inventory) in update_coal_generators, not by the
     /// day/night cycle. Their power node starts at zero: no free power.
     coal_generators: HashSet<BlockPos>,
+    /// Per-generator burn accumulator (EU produced since the last fuel
+    /// unit was consumed) — the paced-consumption buffer of the burner
+    /// capacity model. Runtime state only (not persisted).
+    gen_burn_acc: std::collections::HashMap<BlockPos, u32>,
 
     /// Positions of boilers (coal burning — tick_boilers).
     boiler_positions: HashSet<BlockPos>,
@@ -298,6 +295,7 @@ impl FactorySim {
             time_of_day: 0.5, // noon by default (sun at zenith)
             dynamic_generators: HashSet::new(),
             coal_generators: HashSet::new(),
+            gen_burn_acc: std::collections::HashMap::new(),
             boiler_positions: HashSet::new(),
             completed_milestones: HashSet::new(),
             quests: QuestBook::new(),
@@ -427,6 +425,22 @@ impl FactorySim {
     /// is REFUSED. The content rules are the slot functions in container.rs
     /// (single source, shared with the machine arrays). A real mutation
     /// bumps the generation; a no-op (empty-source take) does not.
+    /// Per-slot insertion rule for container lists (game design
+    /// 2026-12-30): the generator's fuel slot accepts fuels only — a
+    /// non-fuel item inserted there would sit unreachable (the burn plan
+    /// skips it), so the insert is refused instead. Generic hook: further
+    /// per-slot rules plug in here. Every other list stays open (stock
+    /// container semantics).
+    fn slot_accepts(&self, pos: BlockPos, list: i32, item_id: u32) -> bool {
+        if list != 0 {
+            return true; // output list: no restriction
+        }
+        match self.machines.get(&pos) {
+            Some(m) if m.machine_type == MachineType::Generator => fuel_heat(item_id as u16) != 0,
+            _ => true,
+        }
+    }
+
     pub fn apply_container_action(
         &mut self,
         pos: BlockPos,
@@ -460,6 +474,7 @@ impl FactorySim {
                     || !list_ok(action.to_list)
                     || action.to_slot < -1
                     || !item_known
+                    || !self.slot_accepts(pos, action.to_list, action.item_id)
                 {
                     result.status = ContainerActionResult::INVALID;
                     return result;
@@ -468,6 +483,7 @@ impl FactorySim {
             ContainerAction::MOVE => {
                 if !list_ok(action.from_list)
                     || action.from_slot < 0
+                    || !self.slot_accepts(pos, action.to_list, action.item_id)
                     || !list_ok(action.to_list)
                     || action.to_slot < -1
                 {
@@ -932,6 +948,39 @@ impl FactorySim {
         self.power_grid.network_count()
     }
 
+    /// Sync every machine's grid consumer demand with its processing intent
+    /// (game design 2026-12-30): a machine draws `power_draw` ONLY while it
+    /// actually wants to run — recipe selected + inputs satisfied (recipe
+    /// machines), or a deposit target set (miner). Generators and boilers are
+    /// not consumers (boilers burn fuel directly; generators produce).
+    ///
+    /// The consumer demand used to be static (set at placement, summed by
+    /// `recompute` with no state gate), so EVERY placed machine was a
+    /// permanent grid load — a generator kept burning fuel for idle machines
+    /// that did no work. Idle machines now draw nothing. Called before the
+    /// coal generators read the deficit; `recompute_totals` refreshes the
+    /// network totals the burn plan sees.
+    fn sync_machine_power_demands(&mut self) {
+        for (pos, machine) in self.machines.iter() {
+            let wants_power = match machine.machine_type {
+                MachineType::Generator | MachineType::Boiler => false,
+                MachineType::Miner => machine.miner_target_item != 0,
+                _ => {
+                    machine.recipe_id != u16::MAX
+                        && self
+                            .recipes
+                            .get(machine.recipe_id)
+                            .is_some_and(|recipe| machine::inputs_satisfied(&machine.input, recipe))
+                }
+            };
+            let demand = if wants_power { machine.power_draw } else { 0 };
+            if let Some(node) = self.power_grid.get_node_mut(*pos) {
+                node.demand = demand;
+            }
+        }
+        self.power_grid.recompute_totals();
+    }
+
     /// Power grid: ticks the batteries + updates each machine's powered
     /// state. Called in request_tick() BEFORE the snapshot (has_power is
     /// frozen into it).
@@ -1140,32 +1189,31 @@ impl FactorySim {
                     node.temperature = 0;
                     node.volume += steam; // simplification: steam stays at the node
 
-                    // Consume the fuel through the energy-burn HINT path
-                    // (the generator's pattern): the drained batch owns the
-                    // authoritative native decrement + the mirror
-                    // reconciliation, so the engine metadata (the formspec
-                    // fuel list) stops diverging from the Rust mirror.
+                    // The fire keeps converting while fuel and volume last.
+                    // The burn PLAN is computed read-only (which stacks cover
+                    // BOIL_FUEL_HEAT) and published as hints; the sim store is
+                    // NOT decremented here — the drained batch owns the
+                    // authoritative fuel decrement (it seeds its overlay from
+                    // this store and decrements per hint, then the commit
+                    // reconciles the mirror to the native poststate).
+                    // Decrementing here too double-spent the coal (boil +
+                    // batch), exactly the generator's former bug.
                     //
                     // The hint rides the PUBLIC delta queue, NOT the
                     // generation-gated tick results: the boil's state changes
-                    // (the fluid conversion + the fuel projection below) are
-                    // applied unconditionally and the gate never rolls them
-                    // back, so the hint must publish with them. A gated hint
-                    // is dropped whenever any external mutation (the 2 Hz
-                    // formspec sync, a committed batch) lands during the tick
-                    // window — and a lost hint freezes the native fuel
-                    // accounting forever (increment-0 spike: coal_left frozen
-                    // at its loaded value while the boils happened). The hint
-                    // stays advisory: the drained batch validates native-wins
-                    // + CAS-revalidates, and the commit reconciles the mirror
-                    // to the native poststate (idempotent — never a second
-                    // blind decrement).
-                    let plan = match self.machines.get_mut(&pos) {
-                        Some(machine) => {
-                            let plan = energy_burn_plan(machine, BOIL_FUEL_HEAT);
-                            apply_energy_burn_plan(machine, &plan);
-                            plan
-                        }
+                    // (the fluid conversion) are applied unconditionally and
+                    // the gate never rolls them back, so the hint must publish
+                    // with them. A gated hint is dropped whenever any external
+                    // mutation (the 2 Hz formspec sync, a committed batch)
+                    // lands during the tick window — and a lost hint freezes
+                    // the native fuel accounting forever (increment-0 spike:
+                    // coal_left frozen at its loaded value while the boils
+                    // happened). The hint stays advisory: the drained batch
+                    // validates native-wins + CAS-revalidates, and the commit
+                    // reconciles the mirror to the native poststate (idempotent
+                    // — never a second blind decrement).
+                    let plan = match self.machines.get(&pos) {
+                        Some(machine) => energy_burn_plan(machine, BOIL_FUEL_HEAT),
                         None => Vec::new(),
                     };
                     for &(slot, item, count) in &plan {
@@ -1235,20 +1283,67 @@ impl FactorySim {
         }
         let positions: Vec<BlockPos> = self.coal_generators.iter().copied().collect();
         for pos in positions {
+            // Burner capacity model (game design 2026-12-30): while fuel sits
+            // in the slot the burner provides its capacity — the min of the
+            // network deficit (demand beyond what the OTHER producers of that
+            // network cover) and the generator cap — every tick. The fuel
+            // itself is consumed at the paced rate: one whole unit once the
+            // accumulator reaches the unit's joule value (heat x
+            // EU_PER_FUEL_HEAT), so consumption is gradual and visible
+            // instead of a stack vanishing at once. No fuel -> no production
+            // and the fuel stays. (Computed before the machine borrow.)
+            let deficit_eu = self
+                .power_deficit_heat(pos)
+                .saturating_mul(EU_PER_FUEL_HEAT);
+            let cap = deficit_eu.min(GENERATOR_PRODUCTION_EU);
             let mut production = 0u32;
             if let Some(machine) = self.machines.get_mut(&pos) {
-                // Compute the burn plan, apply it to the mirror (projection)
-                // and emit one hint per consumed stack.
-                let plan = energy_burn_plan(machine, GEN_FUEL_HEAT_PER_TICK);
-                for &(slot, item, count) in &plan {
-                    deltas.push(SimDelta::energy_burn(pos, slot as i16, item, count));
-                }
-                apply_energy_burn_plan(machine, &plan);
-                let heat: u32 = plan
+                let has_fuel = machine
+                    .input
                     .iter()
-                    .map(|&(_, item, count)| fuel_heat(item) * count as u32)
-                    .sum();
-                production = heat * EU_PER_FUEL_HEAT;
+                    .any(|s| s.item_id != 0 && s.count != 0 && fuel_heat(s.item_id) != 0);
+                if cap == 0 || !has_fuel {
+                    if !has_fuel {
+                        self.gen_burn_acc.insert(pos, 0);
+                    }
+                } else {
+                    production = cap;
+                    let mut acc = self.gen_burn_acc.get(&pos).copied().unwrap_or(0) + cap;
+                    // Compute the burn PLAN (read-only): which slots and how
+                    // many whole units the accumulator covers (slot order). The
+                    // sim store is NOT decremented here — the drained batch owns
+                    // the authoritative fuel decrement (it seeds its overlay from
+                    // this store, decrements per hint, and the commit reconciles
+                    // the mirror). Decrementing here too double-spent the fuel:
+                    // the projection took n and the batch re-took n from the
+                    // already-decremented store, burning ~2x the paced rate.
+                    let mut burned: Vec<(usize, u16, u16)> = Vec::new();
+                    for (slot, stack) in machine.input.iter().enumerate() {
+                        if acc == 0 {
+                            break;
+                        }
+                        let heat = fuel_heat(stack.item_id);
+                        if heat == 0 || stack.count == 0 {
+                            continue;
+                        }
+                        let unit_eu = fuel_joules(stack.item_id);
+                        let id = stack.item_id;
+                        let mut remaining = stack.count;
+                        let mut n = 0u16;
+                        while acc >= unit_eu && remaining > 0 && n < u16::MAX {
+                            acc -= unit_eu;
+                            remaining -= 1;
+                            n += 1;
+                        }
+                        if n > 0 {
+                            burned.push((slot, id, n));
+                        }
+                    }
+                    for &(slot, item, count) in &burned {
+                        deltas.push(SimDelta::energy_burn(pos, slot as i16, item, count));
+                    }
+                    self.gen_burn_acc.insert(pos, acc);
+                }
             }
             self.total_eu_produced += production as u64;
             if let Some(node) = self.power_grid.get_node_mut(pos) {
@@ -1256,6 +1351,30 @@ impl FactorySim {
             }
         }
         deltas
+    }
+
+    /// Heat-equivalent of the power-network deficit at `pos`: the network
+    /// demand not covered by the OTHER producers of that network (this
+    /// generator's own previous production is excluded — it is being
+    /// recomputed). A generator with no deficit (satisfied grid, or no
+    /// network at all) burns nothing.
+    fn power_deficit_heat(&self, pos: BlockPos) -> u32 {
+        let net = match self.power_grid.get_network(pos) {
+            Some(n) => n,
+            None => return 0,
+        };
+        let mut covered = 0u32;
+        for &member in &net.members {
+            if member == pos {
+                continue;
+            }
+            if let Some(node) = self.power_grid.get_node(member) {
+                covered = covered.saturating_add(node.production);
+            }
+        }
+        let deficit = net.total_demand.saturating_sub(covered);
+        // Ceil division: a partial EU deficit still burns one heat unit.
+        deficit.div_ceil(EU_PER_FUEL_HEAT)
     }
 
     /// Time of day (0.0-1.0) — FFI factory_set_time_of_day (called by the
@@ -1606,6 +1725,15 @@ impl FactorySim {
             .get_node(pos)
             .map(|n| n.production)
             .unwrap_or(0)
+    }
+
+    /// The coal generator's burn accumulator at `pos`: the EU accumulated
+    /// toward consuming the next fuel unit (the paced-burn remainder, always
+    /// below the unit's joule value). The generator formspec's burn-progress
+    /// bar reads it — the bar fills as the accumulator climbs toward the next
+    /// unit and re-arms each time a unit burns (game design 2026-12-30).
+    pub fn gen_burn_accumulator(&self, pos: BlockPos) -> u32 {
+        self.gen_burn_acc.get(&pos).copied().unwrap_or(0)
     }
 
     /// Total EU produced so far — the ProducePower milestone counter (F05).
@@ -2861,6 +2989,11 @@ impl FactorySim {
 
         // Phase 6: dynamic generators (solar x day/night cycle).
         self.update_dynamic_generators();
+
+        // Machine power demand follows the processing intent (idle machines
+        // draw nothing) — synced BEFORE the coal generators read the deficit,
+        // so fuel burns only for machines actually working.
+        self.sync_machine_power_demands();
 
         // F05/6.4: fuel-driven coal generators — production starts at zero
         // and EU is counted only when actually produced (no free-power

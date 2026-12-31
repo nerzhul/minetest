@@ -358,6 +358,17 @@ impl PowerGridManager {
         }
     }
 
+    /// Recompute every network's totals (production/demand/storage) after
+    /// external edits to node fields — no battery charge/discharge side
+    /// effects. `tick` folds this into its own pass; the generators read the
+    /// totals in between, so demand synced from machine intent must be
+    /// visible within the same tick.
+    pub fn recompute_totals(&mut self) {
+        for network in self.networks.values_mut() {
+            network.recompute(&self.nodes);
+        }
+    }
+
     /// Network tick: updates battery charges/discharges.
     pub fn tick(&mut self) {
         let network_ids: Vec<u32> = self.networks.keys().copied().collect();

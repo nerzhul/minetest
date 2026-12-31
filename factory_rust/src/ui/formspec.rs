@@ -13,6 +13,7 @@
 
 use crate::content;
 use crate::nodes::{node_info, NodeFactuantiInfo};
+use crate::sim::fuel_heat;
 use crate::sim::{BlockPos, FactorySim, FluidType, Machine, MachineState, MachineType};
 
 /// Escapes a string for inclusion in a formspec.
@@ -413,8 +414,29 @@ fn build_generator_formspec(sim: &FactorySim, info: &NodeFactuantiInfo, pos: Blo
     fs.push_str(&format!("label[0,0.5;Production: {} EU/tick]", production));
     if info.inventory_input_size > 0 {
         let (fw, fh) = grid_dims(info.inventory_input_size);
-        fs.push_str("label[0,1.4;Fuel:]");
-        fs.push_str(&format!("list[nodemeta:{};input;0,1.7;{},{};]", p, fw, fh));
+        // Burn rate (game design 2026-12-30): the fuel's joule value and
+        // the paced consumption rate at the current production, so the
+        // player can place fuel against the grid deficit.
+        fs.push_str(&format!(
+            "label[0,1.0;{}]",
+            fuel_burn_label(sim, pos, production)
+        ));
+        // Burn-progress bar (game design 2026-12-30): the accumulator's fill
+        // toward the next fuel unit — the current consumption, re-arming each
+        // time a unit burns. Track always; the amber fill only while the
+        // generator is actually producing (a deficit drives the burn).
+        fs.push_str("box[0,1.4;8,0.3;#334455]");
+        if production > 0 {
+            if let Some(unit_eu) = current_fuel_joules(sim, pos) {
+                let acc = u64::from(sim.gen_burn_accumulator(pos));
+                let pct = ((acc * 100) / u64::from(unit_eu)).min(100);
+                let bar_width = (pct * 8) / 100;
+                if bar_width > 0 {
+                    fs.push_str(&format!("box[0,1.4;{},0.3;#ffaa33]", bar_width));
+                }
+            }
+        }
+        fs.push_str(&format!("list[nodemeta:{};input;0,1.8;{},{};]", p, fw, fh));
         fs.push_str("label[0,3.0;Inventory:]");
         fs.push_str("list[current_player;main;0,3.3;8,4;]");
     } else {
@@ -423,6 +445,40 @@ fn build_generator_formspec(sim: &FactorySim, info: &NodeFactuantiInfo, pos: Blo
     }
 
     fs
+}
+
+/// Fuel label of the generator formspec: the first fuel in the slot with
+/// its joule value and the paced consumption rate at the current production
+/// (1 unit per ceil(joules / production) ticks).
+fn fuel_burn_label(sim: &FactorySim, pos: BlockPos, production: u32) -> String {
+    let Some(machine) = sim.get_machine(pos) else {
+        return "Fuel: (no machine)".to_string();
+    };
+    let Some(stack) = machine
+        .input
+        .iter()
+        .find(|s| s.item_id != 0 && s.count != 0 && fuel_heat(s.item_id) != 0)
+    else {
+        return "Fuel: (empty)".to_string();
+    };
+    let name = crate::content::item_registry()
+        .id_to_name(stack.item_id)
+        .to_string();
+    let unit_eu = crate::sim::fuel_joules(stack.item_id);
+    let ticks = unit_eu.div_ceil(production.max(1));
+    format!("Fuel: 1x {} = {} J — 1 per {} ticks", name, unit_eu, ticks)
+}
+
+/// The joule value of the generator's current fuel (the first fuel stack in
+/// the input), or `None` when the slot holds no fuel. Used by the burn-progress
+/// bar to scale the accumulator fill toward the next unit.
+fn current_fuel_joules(sim: &FactorySim, pos: BlockPos) -> Option<u32> {
+    let machine = sim.get_machine(pos)?;
+    let stack = machine
+        .input
+        .iter()
+        .find(|s| s.item_id != 0 && s.count != 0 && fuel_heat(s.item_id) != 0)?;
+    Some(crate::sim::fuel_joules(stack.item_id))
 }
 
 /// Formspec of a fluid node: level gauge (+ fuel slot for the boiler).
@@ -779,12 +835,92 @@ mod tests {
     #[test]
     fn formspec_machine_nopower_state() {
         let mut sim = FactorySim::new(2);
+        sim.unlock_all_progression();
         let pos = bp(0, 0, 0);
         sim.add_machine(pos, MachineType::Furnace);
-        // No power -> NoPower
+        // A furnace that WANTS to run (recipe + input) with no power source
+        // shows NoPower. An idle machine (no recipe) draws no demand at all
+        // and shows Idle — see idle_machine_does_not_draw_grid_power in the
+        // sim tests.
+        let ore = sim.recipes.get(0).expect("recipe 0").inputs[0].item;
+        assert!(sim.set_machine_recipe(pos, 0));
+        sim.machine_put_input(
+            pos,
+            ItemStack {
+                item_id: ore,
+                count: 1,
+                wear: 0,
+            },
+            0,
+        );
         sim.tick_blocking();
         let fs = build_node_formspec(&sim, pos, "factuanti:furnace_mk1").unwrap();
         assert!(fs.contains("State: No Power!"), "state: {}", fs);
+    }
+
+    #[test]
+    fn formspec_generator_shows_the_burn_rate() {
+        let mut sim = FactorySim::new(2);
+        let pos = bp(0, 0, 0);
+        sim.add_machine(pos, MachineType::Generator);
+        // A 25 EU/tick deficit -> 100 J fuel consumed once per 4 ticks.
+        sim.add_power_node(bp(1, 0, 0), PowerNodeType::Consumer, 0, 25, 128, 0);
+        sim.machine_put_input(
+            pos,
+            ItemStack {
+                item_id: 2, // purified coal (4 heat = 100 J)
+                count: 1,
+                wear: 0,
+            },
+            0,
+        );
+        sim.tick_blocking();
+        let fs = build_node_formspec(&sim, pos, "factuanti:generator_coal").unwrap();
+        assert!(fs.contains("J — 1 per 4 ticks"), "burn rate: {}", fs);
+        // The burn-progress bar tracks the accumulator: after one tick at a
+        // 25 EU/tick deficit the accumulator holds 25 of the coal's 100 J,
+        // so the amber fill is 25% -> width 2 of the 8-wide track.
+        assert!(
+            fs.contains("box[0,1.4;8,0.3;#334455]"),
+            "burn bar track: {}",
+            fs
+        );
+        assert!(
+            fs.contains("box[0,1.4;2,0.3;#ffaa33]"),
+            "burn bar fill 25%: {}",
+            fs
+        );
+    }
+
+    #[test]
+    fn formspec_generator_burn_bar_idle_no_fill() {
+        let mut sim = FactorySim::new(2);
+        let pos = bp(0, 0, 0);
+        sim.add_machine(pos, MachineType::Generator);
+        // No consumer -> no deficit -> production 0 -> the burn bar shows no
+        // fill even though the slot holds fuel: the bar reflects the current
+        // consumption, which is zero while the generator is idle.
+        sim.machine_put_input(
+            pos,
+            ItemStack {
+                item_id: 2,
+                count: 5,
+                wear: 0,
+            },
+            0,
+        );
+        sim.tick_blocking();
+        let fs = build_node_formspec(&sim, pos, "factuanti:generator_coal").unwrap();
+        assert!(
+            fs.contains("box[0,1.4;8,0.3;#334455]"),
+            "burn bar track still present: {}",
+            fs
+        );
+        assert!(
+            !fs.contains("#ffaa33"),
+            "idle generator shows no burn fill: {}",
+            fs
+        );
     }
 
     #[test]
@@ -792,6 +928,9 @@ mod tests {
         let mut sim = FactorySim::new(2);
         let pos = bp(0, 0, 0);
         sim.add_machine(pos, MachineType::Generator);
+        // A consumer on the network: the demand-gated burn only fires while
+        // the grid is in deficit.
+        sim.add_power_node(bp(1, 0, 0), PowerNodeType::Consumer, 0, 100, 128, 0);
         // F05/6.4: production is fuel-driven (starts at zero). Fuel it with
         // coal and tick so the formspec shows the actual produced output.
         sim.machine_put_input(
@@ -809,7 +948,7 @@ mod tests {
         assert!(fs.contains("Production: 100 EU/tick"), "production: {}", fs);
         assert!(fs.contains("Fuel:"), "fuel: {}", fs);
         assert!(
-            fs.contains("list[nodemeta:0,0,0;input;0,1.7;1,1;]"),
+            fs.contains("list[nodemeta:0,0,0;input;0,1.8;1,1;]"),
             "slot: {}",
             fs
         );
