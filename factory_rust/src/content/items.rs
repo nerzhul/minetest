@@ -16,8 +16,6 @@ pub struct GameItem {
     pub display_name: &'static str,
     pub texture: &'static str,
     pub stack_max: u32,
-    // Progression tier; not consumed yet (recipes are not tier-gated).
-    #[allow(dead_code)]
     pub tier: u8,
 }
 

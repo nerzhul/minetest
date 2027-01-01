@@ -82,7 +82,7 @@ pub const PHASE_OBJECTIVES: [&[PhaseObjective]; 6] = [
             done: ObjectiveDone::Quest(3),
         },
         PhaseObjective {
-            text: "Smelt steel — iron + coal in the furnace",
+            text: "Smelt steel — iron + coal in the mk2 furnace (tier 2)",
             done: ObjectiveDone::Quest(4),
         },
     ],

@@ -523,6 +523,27 @@ pub unsafe extern "C" fn factory_set_recipe(
     .unwrap_or(false)
 }
 
+/// Test-only hook (same pattern as `factory_seed_machine_inventories_test_only`):
+/// completes a milestone directly so Catch2 tests can raise the progression
+/// ceiling. No production caller — the real path earns milestones through
+/// gameplay events (sim.check_milestones).
+///
+/// # Safety
+/// `handle` valid.
+#[no_mangle]
+pub unsafe extern "C" fn factory_test_complete_milestone(
+    handle: *mut FactoryHandle,
+    milestone_id: u8,
+) -> bool {
+    let Some(mut sim) = sim_lock(handle) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        sim.test_complete_milestone(milestone_id)
+    }))
+    .unwrap_or(false)
+}
+
 // F04 step 12: the per-machine inventory FFI family (factory_machine_put_input
 // / take_output / count) is DELETED — direct mirror mutations outside the
 // drained batch were a second game-rules path. Machine inventory moves ride

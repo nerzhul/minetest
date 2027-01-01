@@ -167,6 +167,13 @@ static bool seedFurnace(FactoryHandle *handle, const v3s16 &pos,
 {
 	if (!factory_add_machine(handle, pos.X, pos.Y, pos.Z, MTP_FURNACE))
 		return false;
+	// The furnace draws grid power (phase 4): generator at its position,
+	// else the cycle dry-run refuses NoPower.
+	if (!factory_add_power_node(handle, pos.X, pos.Y, pos.Z, 1 /*Generator*/,
+			100, 0, 128, 0))
+		return false;
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	if (!factory_set_recipe(handle, pos.X, pos.Y, pos.Z, 0))
 		return false;
 	SimItemStackPod in_buf[1] = {{10, 1, 0}};
@@ -392,6 +399,11 @@ TEST_CASE("Factuanti: F09 Tier-1 — F08 fresh world + batch round trip "
 	// Row: batch prepare/commit round trip.
 	const int16_t X = 5, Y = 70, Z = -9;
 	CHECK(factory_add_machine(handle, X, Y, Z, MTP_FURNACE));
+	// The furnace draws grid power (phase 4): generator at its position,
+	// else the cycle dry-run refuses NoPower.
+	CHECK(factory_add_power_node(handle, X, Y, Z, 1 /*Generator*/, 100, 0, 128, 0));
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, X, Y, Z, 0));
 	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
 	// par la sync native→miroir.
@@ -514,6 +526,12 @@ TEST_CASE("Factuanti: F09 Tier-1 — F04 CAS mismatch after prepared → "
 	// synthetic native pre-state of its block store.
 	const v3s16 pos(7, 70, -11);
 	CHECK(factory_add_machine(handle, pos.X, pos.Y, pos.Z, MTP_FURNACE));
+	// The furnace draws grid power (phase 4): generator at its position,
+	// else the cycle dry-run refuses NoPower.
+	CHECK(factory_add_power_node(handle, pos.X, pos.Y, pos.Z, 1 /*Generator*/,
+			100, 0, 128, 0));
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, pos.X, pos.Y, pos.Z, 0));
 	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
 	// par la sync native→miroir.
@@ -608,6 +626,12 @@ TEST_CASE("Factuanti: F09 Tier-1 — F08 crash after prepared → recovery plans
 
 	const v3s16 pos(9, 70, -13);
 	CHECK(factory_add_machine(handle, pos.X, pos.Y, pos.Z, MTP_FURNACE));
+	// The furnace draws grid power (phase 4): generator at its position,
+	// else the cycle dry-run refuses NoPower.
+	CHECK(factory_add_power_node(handle, pos.X, pos.Y, pos.Z, 1 /*Generator*/,
+			100, 0, 128, 0));
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, pos.X, pos.Y, pos.Z, 0));
 	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
 	// par la sync native→miroir.
@@ -813,6 +837,8 @@ TEST_CASE("Factuanti: F09 Tier-1 — real-Server fixture smoke + F01 placement "
 	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
 
 	// The machine now exists in the Rust sim.
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
 			furnace_pos.Z, 0));
 
@@ -853,6 +879,12 @@ TEST_CASE("Factuanti: F09 Tier-1 — F04 drained batch through the real "
 	// its nodemeta — the input/output lists at the registered 4/4 sizes
 	// (aligned with the sim's durable 4×4 machine-inventory model).
 	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
+	// The furnace draws grid power (phase 4): generator at its position,
+	// else the cycle dry-run refuses NoPower.
+	CHECK(factory_add_power_node(handle, furnace_pos.X, furnace_pos.Y,
+			furnace_pos.Z, 1 /*Generator*/, 100, 0, 128, 0));
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
 			furnace_pos.Z, 0));
 
@@ -1272,6 +1304,8 @@ TEST_CASE("Factuanti: F09 Tier-1 — F08 grouped map-save failure aborts the "
 
 	const v3s16 furnace_pos(11, 70, -17);
 	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
 			furnace_pos.Z, 0));
 
@@ -1336,6 +1370,8 @@ TEST_CASE("Factuanti: F09 Tier-1 — F02 veto allow path applies exactly once "
 
 	const v3s16 furnace_pos(11, 70, -17);
 	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
 			furnace_pos.Z, 0));
 
@@ -1421,6 +1457,8 @@ TEST_CASE("Factuanti: F09 Tier-1 — F02 node-form submit revalidated "
 
 	const v3s16 furnace_pos(11, 70, -17);
 	fixture.placeNode(furnace_pos, "factuanti:furnace_mk1");
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
 			furnace_pos.Z, 0));
 
@@ -1526,6 +1564,8 @@ TEST_CASE("Factuanti: F09 Tier-1 — F02 node-form submit revalidated "
 	submit(peer_ok, formname, {{"recipe_list", "CHG:2"}});
 	CHECK(committed_batches() > base);
 	// The machine still exists (the submit was applied, not refused).
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, furnace_pos.X, furnace_pos.Y,
 			furnace_pos.Z, 0));
 }

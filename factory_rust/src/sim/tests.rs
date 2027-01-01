@@ -3098,6 +3098,22 @@ fn steel_recipe_selection_gates_on_tier2_ceiling() {
 }
 
 #[test]
+fn test_complete_milestone_hook_validates_and_raises_ceiling() {
+    // Regression test for the Catch2-only hook: unknown ids are refused and
+    // real ids raise the ceiling exactly like gameplay-earned milestones.
+    let mut sim = sim_with_threads();
+    assert_eq!(sim.tech_ceiling(), 0);
+    assert!(!sim.test_complete_milestone(250));
+    assert_eq!(sim.tech_ceiling(), 0);
+    assert!(sim.test_complete_milestone(0)); // M0 -> ceiling 1
+    assert_eq!(sim.tech_ceiling(), 1);
+    assert!(sim.is_milestone_completed(0));
+    assert!(sim.is_recipe_unlocked(0)); // iron_ore -> iron_ingot, tier 1
+    assert!(sim.test_complete_milestone(2)); // M2 -> ceiling 2
+    assert_eq!(sim.tech_ceiling(), 2);
+}
+
+#[test]
 fn coal_generator_unfueled_produces_nothing() {
     // F05/6.4: no free-power bypass. An unfueled coal generator produces
     // zero EU, accrues no production counter, and cannot reach the

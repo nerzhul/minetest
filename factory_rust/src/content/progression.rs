@@ -59,8 +59,8 @@ pub struct MilestoneUnlocks {
 
 /// Raw message texts (source of truth).
 const MESSAGE_TEXTS: [&str; 7] = [
-    "Coal found! You can now build steam power: \
-     pump + pipes + boiler + steam turbine.",
+    "Coal found! Tier 1 unlocked: furnace, purifier and coal generator. \
+     Steam power unlocks at tier 2 — produce 10,000 EU to electrify the grid.",
     "Steam power online! Electric machines unlocked. \
      Explore deeper for limestone and silica.",
     "Grid stabilized! Solar panels and batteries unlocked. \

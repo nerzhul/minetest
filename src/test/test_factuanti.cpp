@@ -221,6 +221,8 @@ TEST_CASE("Factuanti: lifecycle des machines via le bridge", "[factuanti]")
 {
 	factuanti::FactoryBridge bridge;
 	REQUIRE(bridge.isInitialized());
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(bridge.getHandle(), 0);
 
 	// F04 step 12 : le compteur de machines (FFI) est supprimé avec la
 	// famille per-machine — l'existence d'une machine s'observe via la FFI
@@ -383,8 +385,8 @@ TEST_CASE("Factuanti: FFI — player crafts (F06/6.5)", "[factuanti]")
 	const uint32_t count = factory_register_crafts(factuanti_test_craft_callback);
 	// Rust validation passed before emission, so every craft is registered.
 	CHECK(count == g_craft_test_entries.size());
-	// 4 bootstrap + 2 components + 8 steam/iron + 8 electricity + 2 oil/nuclear.
-	CHECK(count == 24);
+	// Pinned count: any craft-table addition must update this deliberately.
+	CHECK(count == 28);
 
 	for (const auto &e : g_craft_test_entries) {
 		CHECK(e.output_count >= 1);
@@ -515,6 +517,8 @@ TEST_CASE("Factuanti: FFI — cycle furnace complet via FFI brute", "[factuanti]
 	// (remplace le node Consumer自动 créé par add_machine).
 	CHECK(factory_add_power_node(handle, x, y, z, 1 /*Generator*/,
 			100, 0, 128, 0));
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, x, y, z, 0)); // iron_ore → iron_ingot
 	// F04 step 12 : le put_input per-machine est supprimé — le seed de
 	// l'inventaire passe par la sync native→miroir (la voie légitime ; le
@@ -659,6 +663,8 @@ TEST_CASE("Factuanti: FFI — purificateur (concentré + gangue)",
 	CHECK(factory_add_machine(handle, x, y, z, MTP_PURIFIER));
 	CHECK(factory_add_power_node(handle, x, y, z, 1 /*Generator*/,
 			100, 0, 128, 0));
+	// M0 (ceiling 1): gangue is tier 1, the F10 U2 gate needs it.
+	factory_test_complete_milestone(handle, 0);
 	// Recette 36 : 4 charbon brut impur → 1 charbon + 3 gangue.
 	CHECK(factory_set_recipe(handle, x, y, z, 36));
 	// F04 step 12 : le put_input per-machine est supprimé — le seed passe
@@ -711,12 +717,9 @@ TEST_CASE("Factuanti: registration nodes/items depuis Rust", "[factuanti]")
 	const u32 items = factuanti::registerItemsFromRust(itemdef);
 	const u32 aliases = factuanti::registerContentAliases(itemdef);
 
-	// 44 nodes: 10 machines (incl. generator/boiler/purifier) + 1 belt +
-	// 4 power + 4 fluid + 3 logistics + 8 deposits + 12 terrain (incl. the
-	// 4 water nodes: 2 sources + 2 flowing forms, water wave) + 1 plant
-	// (sapling) + 1 chest. (The old count sat at 39: the forest & tools
-	// wave added the 3 tree nodes without updating it.)
-	CHECK(nodes == 44);
+	// Pinned count: any node-table addition must update this deliberately
+	// (45 since the T6 furnace_mk2).
+	CHECK(nodes == 45);
 	// Items: the current PLAIN registry (the forest & tools wave added
 	// wood/charcoal/pickaxes without updating this count — 71 -> 76). The
 	// water nodes change nothing here: nodes are auto-registered ITEM_NODE,
@@ -1121,6 +1124,8 @@ TEST_CASE("Factuanti: FFI — formspecs via FFI brute", "[factuanti]")
 	const int16_t x = 5, y = 2, z = -7;
 	CHECK(factory_add_machine(handle, x, y, z, MTP_FURNACE));
 	CHECK(factory_add_power_node(handle, x, y, z, 1, 100, 0, 128, 0));
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, x, y, z, 0));
 
 	const char *fs_raw = factory_get_node_formspec(handle, x, y, z,
@@ -1311,6 +1316,8 @@ TEST_CASE("Factuanti: FFI — soumission formspec + sync inventoires", "[factuan
 	SimItemStackPod output[2] = {{0, 0, 0}, {0, 0, 0}};
 	CHECK(factory_seed_machine_inventories_test_only(handle, x, y, z, input, 2, output, 2));
 
+	// M0 (ceiling 1) so the submitted recipe passes the F10 U2 gate.
+	factory_test_complete_milestone(handle, 0);
 	// Soumission textlist : "CHG:1" (idx 1-based) → recette index 0
 	// (ore → ingot) pour la furnace.
 	CHECK(factory_handle_formspec_submit(handle, x, y, z, "recipe_list=CHG:1\n"));
@@ -1735,6 +1742,8 @@ TEST_CASE("Factuanti: FFI — persistence fresh + snapshot round-trip (F08)",
 	// par la sync native→miroir.
 	const int16_t X = 3, Y = 64, Z = -5;
 	CHECK(factory_add_machine(handle, X, Y, Z, MTP_FURNACE));
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, X, Y, Z, 0));
 	{
 		SimItemStackPod in_buf[1] = {{10, 1, 0}}; // iron_ore ×1
@@ -1817,6 +1826,11 @@ TEST_CASE("Factuanti: FFI — batch prepare/commit (F08/F04 substrate)",
 	// par la sync native→miroir.
 	const int16_t X = 3, Y = 64, Z = -5;
 	CHECK(factory_add_machine(handle, X, Y, Z, MTP_FURNACE));
+	// The furnace draws grid power (phase 4): generator at its position,
+	// else the cycle dry-run refuses NoPower (same pattern as the cycle test).
+	CHECK(factory_add_power_node(handle, X, Y, Z, 1 /*Generator*/, 100, 0, 128, 0));
+	// M0 (ceiling 1) so recipe 0 passes the F10 U2 selection gate.
+	factory_test_complete_milestone(handle, 0);
 	CHECK(factory_set_recipe(handle, X, Y, Z, 0));
 	{
 		SimItemStackPod in_buf[1] = {{10, 1, 0}}; // iron_ore ×1

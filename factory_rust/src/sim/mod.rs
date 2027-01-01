@@ -1631,6 +1631,20 @@ impl FactorySim {
         self.completed_milestones.contains(&milestone_id)
     }
 
+    /// Test-only: complete a milestone directly, without gameplay events (the
+    /// real path is check_milestones). Used by the Catch2 recipe-gate tests
+    /// through `factory_test_complete_milestone` to raise the ceiling.
+    pub fn test_complete_milestone(&mut self, milestone_id: u8) -> bool {
+        if !crate::content::progression::load_milestones()
+            .iter()
+            .any(|m| m.id == milestone_id)
+        {
+            return false;
+        }
+        self.completed_milestones.insert(milestone_id);
+        true
+    }
+
     // === Guidance / quests (guidance plan G0/Q0) ==========================
     //
     // The quest book and the phase guidance view. Events are PUSHED by the

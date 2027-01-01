@@ -3341,8 +3341,9 @@ private:
 				"Locked until M0 (Coal Discovery) — the ceiling lifts "
 				"with your first coal.";
 		static const char *kM0Line =
-				"[Factuanti] Coal found! You can now build steam power: "
-				"pump + pipes + boiler + steam turbine.";
+				"[Factuanti] Coal found! Tier 1 unlocked: furnace, purifier "
+				"and coal generator. Steam power unlocks at tier 2 — produce "
+				"10,000 EU to electrify the grid.";
 
 		if (!connectAndJoin())
 			return 1;

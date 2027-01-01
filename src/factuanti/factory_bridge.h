@@ -433,6 +433,11 @@ void factory_remove_machine(FactoryHandle *handle, int16_t x, int16_t y,
 		int16_t z);
 bool factory_set_recipe(FactoryHandle *handle, int16_t x, int16_t y,
 		int16_t z, uint16_t recipe_id);
+// Test-only (same pattern as factory_seed_machine_inventories_test_only):
+// completes a milestone directly so Catch2 tests can raise the progression
+// ceiling. No production caller — milestones are earned through gameplay.
+bool factory_test_complete_milestone(FactoryHandle *handle,
+		uint8_t milestone_id);
 void factory_tick_blocking(FactoryHandle *handle);
 double factory_benchmark_machines(uint32_t count, uint32_t ticks);
 
