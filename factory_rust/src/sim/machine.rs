@@ -30,6 +30,8 @@ pub enum MachineType {
     Boiler = 8,          // boiler: heating driven by tick_fluids (coal burning)
     // Phase 6b (additive)
     Purifier = 9, // purifier: raw ore -> concentrate + gangue
+    // Additive (ABI-stable): mk2 furnace, 2 input slots (steel chain).
+    FurnaceMk2 = 10,
 }
 
 /// Current machine state.
@@ -113,6 +115,10 @@ pub struct Machine {
     /// the batch owns the authoritative native+Rust mutation (guide 11a §0.3).
     pub cycle_pending: bool,
 
+    /// Ticks elapsed since the cycle became pending (watchdog counter,
+    /// transient — never persisted).
+    pub cycle_pending_ticks: u32,
+
     /// Selected recipe id. u16::MAX = none.
     pub recipe_id: u16,
 
@@ -167,12 +173,18 @@ pub fn stack_limit(item_id: u16) -> u32 {
 /// Ore mining cycle: 60 ticks (3 seconds at 20 TPS).
 pub const MINER_CYCLE_TICKS: u32 = 60;
 
+/// Max ticks a completed cycle may wait for the drained-batch commit before
+/// the hold is released (lost hint, failed commit). The batch runs once per
+/// server step, so 40 ticks (2 s at 20 TPS) is a generous upper bound; on
+/// release the machine re-evaluates and re-hints instead of stalling.
+pub const CYCLE_PENDING_TIMEOUT_TICKS: u32 = 40;
+
 /// F11 capacity rule, inputs: every aggregated required item (repeated ids
 /// combined) must be present in the input list in the required total. The
 /// drained batch revalidates the consumption against the ACTUAL native lists
 /// at commit; this is the run heuristic and the dry-run check.
 pub fn inputs_satisfied(input: &[ItemStack; 4], recipe: &crate::sim::Recipe) -> bool {
-    for (item, count) in recipe.aggregated_inputs() {
+    for &(item, count) in recipe.aggregated_inputs() {
         let available: u32 = input
             .iter()
             .filter(|s| s.item_id == item)
@@ -194,22 +206,19 @@ fn detect_purifier_recipe<'r>(
     input: &[ItemStack; 4],
     recipes: &'r RecipeRegistry,
 ) -> Option<&'r Recipe> {
-    let mut distinct: Vec<u16> = Vec::new();
+    // Exactly one distinct non-empty item (fixed array, no per-tick alloc).
+    let mut distinct: [u16; 4] = [0; 4];
+    let mut count = 0usize;
     for slot in input {
-        if !slot.is_empty() && !distinct.contains(&slot.item_id) {
-            distinct.push(slot.item_id);
+        if !slot.is_empty() && !distinct[..count].contains(&slot.item_id) {
+            distinct[count] = slot.item_id;
+            count += 1;
         }
     }
-    if distinct.len() != 1 {
+    if count != 1 {
         return None;
     }
-    let item = distinct[0];
-    recipes.all().iter().find(|r| {
-        r.machine_type == MachineType::Purifier
-            && r.inputs.len() == 1
-            && r.inputs[0].is_used()
-            && r.inputs[0].item == item
-    })
+    recipes.purifier_recipe_for(distinct[0])
 }
 
 /// F11 capacity rule, outputs: simulate placing EVERY aggregated output
@@ -221,38 +230,30 @@ pub fn reserve_outputs(
     recipe: &crate::sim::Recipe,
 ) -> Result<[ItemStack; 4], ()> {
     let mut post = *current;
-    let mut aggregated: Vec<(u16, u32)> = Vec::new();
-    for out in recipe.outputs.iter().filter(|s| s.is_used()) {
-        match aggregated.iter_mut().find(|(id, _)| *id == out.item) {
-            Some(entry) => entry.1 += out.count as u32,
-            None => aggregated.push((out.item, out.count as u32)),
-        }
-    }
-    for (item, count) in aggregated {
-        let limit = stack_limit(item);
-        if count > limit {
+    // Reuses the single slot-rule source of truth (container::add_to_slots):
+    // merge into existing stacks up to the registry ceiling, then fill empty
+    // slots, splitting across slots when no single stack holds the whole
+    // output. Any leftover means the complete output does not fit: the
+    // caller holds (OutputFull), never truncates nor destroys material.
+    for &(item, count) in recipe.aggregated_outputs() {
+        if stack_limit(item) == 0 {
             return Err(());
         }
-        let mut placed = false;
-        for stack in post.iter_mut() {
-            if stack.item_id == item && (stack.count as u32) + count <= limit {
-                stack.count += count as u16;
-                placed = true;
-                break;
-            }
-        }
-        if !placed {
-            if let Some(idx) = post.iter().position(|s| s.is_empty()) {
-                post[idx] = ItemStack {
+        let mut remaining = count;
+        while remaining > 0 {
+            let chunk = remaining.min(u16::MAX as u32) as u16;
+            let leftover = super::container::add_to_slots(
+                &mut post,
+                ItemStack {
                     item_id: item,
-                    count: count as u16,
+                    count: chunk,
                     wear: 0,
-                };
-                placed = true;
+                },
+            );
+            if !leftover.is_empty() {
+                return Err(());
             }
-        }
-        if !placed {
-            return Err(());
+            remaining -= chunk as u32;
         }
     }
     Ok(post)
@@ -306,6 +307,7 @@ impl Machine {
         let power_draw = match machine_type {
             MachineType::Miner => 30,
             MachineType::Furnace => 50,
+            MachineType::FurnaceMk2 => 50,
             MachineType::Assembler => 40,
             // Generators produce, they do not draw.
             MachineType::Generator => 0,
@@ -325,6 +327,7 @@ impl Machine {
             state: MachineState::Idle,
             progress: 0,
             cycle_pending: false,
+            cycle_pending_ticks: 0,
             recipe_id: u16::MAX,
             input: [ItemStack::EMPTY; 4],
             output: [ItemStack::EMPTY; 4],
@@ -367,6 +370,7 @@ impl Machine {
             // the machine STATE folds every missing-input reason into
             // NoInput — the reason lives in the cycle-decision status.
             MachineType::Furnace
+            | MachineType::FurnaceMk2
             | MachineType::ElectricFurnace
             | MachineType::Assembler
             | MachineType::Mixer
@@ -410,11 +414,33 @@ impl Machine {
         None
     }
 
+    /// Hint-only hold with a watchdog: while a completed cycle waits for the
+    /// drained-batch commit the machine neither advances nor re-hints. If no
+    /// commit lands within CYCLE_PENDING_TIMEOUT_TICKS ticks (lost hint,
+    /// failed commit), the hold is released so the machine re-evaluates
+    /// instead of stalling forever. Returns true while still holding.
+    fn pending_hold(&mut self, deltas: &mut Vec<SimDelta>) -> bool {
+        if !self.cycle_pending {
+            return false;
+        }
+        self.cycle_pending_ticks = self.cycle_pending_ticks.saturating_add(1);
+        if self.cycle_pending_ticks < CYCLE_PENDING_TIMEOUT_TICKS {
+            return true;
+        }
+        self.cycle_pending = false;
+        self.cycle_pending_ticks = 0;
+        if self.progress != 0 {
+            self.progress = 0;
+            deltas.push(SimDelta::machine_progress(self.pos, 0));
+        }
+        false
+    }
+
     fn tick_process(&mut self, recipes: &RecipeRegistry, deltas: &mut Vec<SimDelta>) {
         // F04 hint-only worker: a completed cycle waits for the drained-batch
         // commit. While pending, do not advance, re-check, or re-hint — the
         // batch owns the authoritative consumption/production (guide 11a §0.3).
-        if self.cycle_pending {
+        if self.pending_hold(deltas) {
             return;
         }
 
@@ -544,6 +570,7 @@ impl Machine {
         }
 
         self.cycle_pending = true;
+        self.cycle_pending_ticks = 0;
         deltas.push(SimDelta::cycle_complete(self.pos, inputs, outputs));
     }
 
@@ -566,7 +593,7 @@ impl Machine {
         // drained-batch commit. While pending, do not advance, re-check or
         // re-hint — the batch owns the authoritative native deposit decrement
         // + output (native-wins); the worker never mutates the deposit.
-        if self.cycle_pending {
+        if self.pending_hold(deltas) {
             return;
         }
 
@@ -604,6 +631,7 @@ impl Machine {
         if self.progress >= MINER_CYCLE_TICKS {
             self.progress = MINER_CYCLE_TICKS;
             self.cycle_pending = true;
+            self.cycle_pending_ticks = 0;
             deltas.push(SimDelta::cycle_complete(
                 self.pos,
                 [(0, 0); 4],                                           // no input

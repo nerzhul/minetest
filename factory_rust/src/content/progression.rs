@@ -282,6 +282,36 @@ mod tests {
     }
 
     #[test]
+    fn steel_and_furnace_mk2_are_tier2_gated() {
+        // Owner decision (session 4): steel + furnace_mk2 moved from tier 1
+        // to tier 2; every steel-consuming recipe/craft re-gates through
+        // U1/U2 (the steam_turbine craft needs steel×2, so M1 is reachable
+        // only at ceiling 2 — M2 stays doable with the tier-1 coal generator
+        // and rule M1 makes the completion order irrelevant).
+        let items = crate::content::item_registry();
+        let steel = items.name_to_id("factuanti:steel_ingot");
+        assert_ne!(steel, 0);
+        assert!(!item_unlocked(steel, 1));
+        assert!(item_unlocked(steel, 2));
+        // The mk2 node item mirrors the node's unlock_tier (rules U1/U3).
+        let mk2 = items.name_to_id("factuanti:furnace_mk2");
+        assert_ne!(mk2, 0);
+        assert!(!item_unlocked(mk2, 1));
+        assert!(item_unlocked(mk2, 2));
+        let node = crate::content::node_registry()
+            .all()
+            .iter()
+            .find(|n| n.name == "factuanti:furnace_mk2")
+            .expect("furnace_mk2 node");
+        assert!(!node_placeable(node.unlock_tier, 1));
+        assert!(node_placeable(node.unlock_tier, 2));
+        let iron = items.name_to_id("factuanti:iron_ingot");
+        let coal = items.name_to_id("factuanti:coal");
+        assert!(!recipe_items_unlocked(&[iron, coal, steel], 1));
+        assert!(recipe_items_unlocked(&[iron, coal, steel], 2));
+    }
+
+    #[test]
     fn rule_u3_node_placeable_tier_boundaries() {
         // Tier 0 is always placeable.
         assert!(node_placeable(0, 0));

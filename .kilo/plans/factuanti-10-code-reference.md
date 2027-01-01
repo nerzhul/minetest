@@ -1,8 +1,10 @@
 # Factuanti — Luanti Integration Reference
 
 **Status authority:** `factuanti-roadmap.md` §3–§5. This reference needs the E5 synchronization
-pass for F10 enforcement, F11, the early-game waves and guidance/ownership hooks. Dated claims
-below (including staged unlocks, eager miner paths and unfinished formspec validation) are not
+pass — the debt now covers F10 enforcement (including the 2027-01-01 steel/furnace_mk2 tier
+move), F11 (incl. the T6 mk2 furnace), the early-game waves, guidance/ownership hooks, the
+2026-12-30 inventory migration (A1–A3) and the sounds registration. Dated claims below
+(including staged unlocks, eager miner paths and unfinished formspec validation) are not
 current-status authority; inspect the named source symbols directly.
 
 This document describes integration points that exist now. Use symbol names as the stable

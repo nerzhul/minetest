@@ -223,6 +223,7 @@ impl NodeRegistry {
             // Machines.
             machine("factuanti:miner_mk1", MachineType::Miner),
             machine("factuanti:furnace_mk1", MachineType::Furnace),
+            machine("factuanti:furnace_mk2", MachineType::FurnaceMk2),
             machine("factuanti:assembler_mk1", MachineType::Assembler),
             machine("factuanti:electric_furnace", MachineType::ElectricFurnace),
             machine("factuanti:mixer", MachineType::Mixer),
@@ -340,6 +341,7 @@ impl NodeRegistry {
             // skips the list and the routed move reads a stale slot). The
             // "mapgen-only" exclusion above covers water/dirt, not sand.
             ("factuanti:sand", 322),
+            ("factuanti:furnace_mk2", 323),
         ];
         for (name, id) in NODE_ITEM_IDS {
             if let Some(d) = nodes.iter_mut().find(|n| n.name == *name) {
@@ -367,10 +369,11 @@ impl NodeRegistry {
             ("factuanti:pump", 1),
             ("factuanti:pipe", 1),
             ("factuanti:tank", 1),
-            // Tier 2 — electricity/solar/construction era (M2/M3).
+            // Tier 2 — steel/electricity/solar/construction era (M2/M3).
             ("factuanti:solar_panel", 2),
             ("factuanti:wind_turbine", 2),
             ("factuanti:battery", 2),
+            ("factuanti:furnace_mk2", 2),
             ("factuanti:electric_furnace", 2),
             ("factuanti:assembler_mk1", 2),
             ("factuanti:mixer", 2),
@@ -1091,10 +1094,11 @@ mod tests {
             ("factuanti:pump", 1),
             ("factuanti:pipe", 1),
             ("factuanti:tank", 1),
-            // Tier 2 — electricity/solar/construction era (M2/M3).
+            // Tier 2 — steel/electricity/solar/construction era (M2/M3).
             ("factuanti:solar_panel", 2),
             ("factuanti:wind_turbine", 2),
             ("factuanti:battery", 2),
+            ("factuanti:furnace_mk2", 2),
             ("factuanti:electric_furnace", 2),
             ("factuanti:assembler_mk1", 2),
             ("factuanti:mixer", 2),

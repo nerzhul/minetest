@@ -93,9 +93,9 @@ fn content_ids_are_stable_and_the_table_is_complete() {
     let iron = recipes.get(ID_IRON_FURNACE).expect("id 0");
     assert_eq!(iron.inputs[0].item, item("factuanti:iron_ore"));
     assert_eq!(iron.outputs[0].item, item("factuanti:iron_ingot"));
-    // Steel (furnace) is id 4 with coal as a real separate input.
+    // Steel (mk2 furnace) is id 4 with coal as a real separate input.
     let steel = recipes.get(ID_STEEL_FURNACE).expect("id 4");
-    assert_eq!(steel.machine_type, MachineType::Furnace);
+    assert_eq!(steel.machine_type, MachineType::FurnaceMk2);
     assert_eq!(
         steel.aggregated_inputs(),
         vec![(item("factuanti:iron_ingot"), 2), (COAL, 1)]
@@ -315,9 +315,7 @@ fn capacity_aggregates_repeated_ids_and_refuses_without_truncation() {
         wear: 0,
     }; 4];
     assert!(reserve_outputs(&full, steel).is_err());
-    // Count-aware: a nearly-full stack plus the FULL aggregated output count
-    // must not fit (the old slot-existence check accepted count < limit and
-    // truncated the surplus). The doubled-gangue recipe aggregates 4.
+    // The doubled-gangue recipe aggregates 4.
     let items = crate::content::item_registry();
     let doubled = crate::content::recipes::build_specs_for_test(
         items,
@@ -331,12 +329,44 @@ fn capacity_aggregates_repeated_ids_and_refuses_without_truncation() {
     )
     .expect("valid")[0]
         .clone();
+    // Count-aware split: the aggregated output spreads across partial stacks
+    // (the add_to_slots merge-then-fill rule shared by every inventory path).
+    // 4 slots at ceiling-3 offer 12 room: the 4 fits (3 + 1), nothing lost.
     let nearly = [ItemStack {
         item_id: GANGUE,
         count: (stack_limit(GANGUE) - 3) as u16,
         wear: 0,
     }; 4];
-    assert!(reserve_outputs(&nearly, &doubled).is_err());
+    let post = reserve_outputs(&nearly, &doubled).expect("split across partial stacks fits");
+    let gangue_total: u32 = post
+        .iter()
+        .filter(|s| s.item_id == GANGUE)
+        .map(|s| s.count as u32)
+        .sum();
+    assert_eq!(
+        gangue_total,
+        4 * (stack_limit(GANGUE) - 3) + 4,
+        "conservation: nothing truncated nor destroyed"
+    );
+    assert!(
+        post.iter().all(|s| s.count as u32 <= stack_limit(GANGUE)),
+        "registry ceilings respected"
+    );
+    // Refusal when the TOTAL room is insufficient (never truncate).
+    let mut no_room = [ItemStack {
+        item_id: GANGUE,
+        count: stack_limit(GANGUE) as u16,
+        wear: 0,
+    }; 4];
+    no_room[3] = ItemStack {
+        item_id: GANGUE,
+        count: (stack_limit(GANGUE) - 2) as u16,
+        wear: 0,
+    };
+    assert!(
+        reserve_outputs(&no_room, &doubled).is_err(),
+        "total room 2 < 4: refuse, never truncate"
+    );
     // Repeated output ids aggregate into ONE demand (3 gangue from the
     // purifier recipe): an empty slot takes the whole count at once.
     let purifier = recipes.get(36).expect("purifier impure");
@@ -413,7 +443,7 @@ fn outcome_order_no_input_beats_power_and_holds_reset_progress() {
     let mut sim = sim_with_threads();
     sim.unlock_all_progression();
     let p = bp(0, 0, 0);
-    sim.add_machine(p, MachineType::Furnace);
+    sim.add_machine(p, MachineType::FurnaceMk2);
     sim.set_machine_recipe(p, ID_STEEL_FURNACE);
     // No inputs AND no power: NoInput wins and resets progress to 0.
     let m = sim.machines.get_mut(&p).unwrap();
@@ -546,7 +576,7 @@ fn applied_cycle_conserves_items_exactly_once() {
     let mut sim = sim_with_threads();
     sim.unlock_all_progression();
     let p = bp(0, 0, 0);
-    sim.add_machine(p, MachineType::Furnace);
+    sim.add_machine(p, MachineType::FurnaceMk2);
     sim.set_machine_recipe(p, ID_STEEL_FURNACE);
     assert!(sim.machine_put_input(
         p,
@@ -595,7 +625,7 @@ fn applied_cycle_conserves_items_exactly_once() {
     assert_eq!(steel, 1, "outputs produced exactly once");
     // The dry-run on an empty machine refuses NoInput (nothing fabricated).
     let q = bp(8, 0, 0);
-    sim.add_machine(q, MachineType::Furnace);
+    sim.add_machine(q, MachineType::FurnaceMk2);
     sim.set_machine_recipe(q, ID_STEEL_FURNACE);
     let dry = sim.dry_run_cycle(q);
     assert_eq!(dry.status, OP_STATUS_REFUSED_NO_INPUT);

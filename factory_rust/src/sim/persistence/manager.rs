@@ -29,18 +29,19 @@ use rusqlite::Connection;
 
 use super::journal::{CommitPayload, JournalAnchor, PreparedPayload};
 use super::journal_file::{
-    build_compacted_journal, scan_journal, write_journal_atomic, JournalWriter,
+    build_compacted_journal, scan_journal, write_journal_atomic, JournalWriter, COMMIT_RECORD_LEN,
 };
 use super::manifest::DurableHashManifest;
+use super::native_store::StoreImageList;
 use super::recovery::{
-    plan_recovery, LoadedSnapshot, PreparedResolution, QuarantineReason, RecoveryInput,
-    RecoveryPlan, WorldOrigin,
+    plan_recovery, poststate_manifest, LoadedSnapshot, PreparedResolution, QuarantineReason,
+    RecoveryInput, RecoveryPlan, WorldOrigin,
 };
 use super::rust_delta::RustDelta;
 use super::snapshot_db;
 use super::snapshot_file::{build_snapshot_record, SnapshotContext};
 use super::snapshot_payload::{SectionData, SnapshotPayload};
-use super::{sha256, PersistenceError, SHA256_LEN};
+use super::{sha256, PersistenceError, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, SHA256_LEN};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -84,6 +85,15 @@ pub enum RecoveryStatus {
     /// `verification_stores` lists every touched store with its recorded
     /// postimage hash: the adapter verifies each live store before the sole
     /// commit append (§6.1).
+    ///
+    /// State contract: `recover` has already adopted the validated baseline
+    /// (snapshot/batch high-waters, manifest) into the manager, but the
+    /// journal writer stays uninstalled until `finish_prepared` — prepare
+    /// and commit refuse while the resolution is pending (at most one
+    /// unresolved prepared batch, §4.2). Once `finish_prepared` returns Ok,
+    /// the SAME manager keeps journaling: the next allocated batch id is
+    /// above the completed batch and `current_snapshot_id()` is the
+    /// anchor-bound base (§4.3).
     Prepared {
         journal_valid_bytes: u64,
         resolution: PreparedResolution,
@@ -134,13 +144,17 @@ pub struct PersistenceManager {
     db: Option<Connection>,
     read_only: bool,
     quarantine_reason: Option<QuarantineReason>,
-    /// The next snapshot ID to allocate (monotonic; the first is 1).
+    /// The latest allocated snapshot ID (monotonic; 0 when none exists — the
+    /// next allocation is this value + 1).
     next_snapshot_id: u64,
     /// The next batch ID to allocate (monotonic u64, Rust-owned).
     next_batch_id: u64,
     /// The last durable completed checkpoint (the 60 s deadline origin).
     last_checkpoint: Instant,
     checkpoint_interval: Duration,
+    /// The retention cap (§4.1); a field so tests can collapse it — same
+    /// seam as `checkpoint_interval`.
+    retention_cap: u64,
     /// The append-only journal writer (created during recovery; required for
     /// every batch operation afterwards).
     journal: Option<JournalWriter>,
@@ -172,6 +186,7 @@ impl PersistenceManager {
             next_batch_id: 1,
             last_checkpoint: Instant::now(),
             checkpoint_interval: CHECKPOINT_INTERVAL,
+            retention_cap: RETENTION_CAP,
             journal: None,
             committed_through_batch: 0,
             next_intent_id: 0,
@@ -225,8 +240,10 @@ impl PersistenceManager {
     }
 
     /// The ID of the current (latest written) snapshot; 0 when none exists.
+    /// This is the base_snapshot_id every new prepared record must repeat
+    /// (§4.3: base, delta and anchor must agree).
     pub fn current_snapshot_id(&self) -> u64 {
-        self.next_snapshot_id.saturating_sub(1)
+        self.next_snapshot_id
     }
 
     /// Allocate the next monotonic batch ID (§4.6).
@@ -340,11 +357,10 @@ impl PersistenceManager {
                 }
                 RecoveryPlan::FinishCompaction {
                     snapshot,
-                    retained,
                     next_intent_id,
                 } => {
                     let committed = snapshot.committed_through_batch;
-                    self.finish_compaction(&snapshot, retained, next_intent_id)?;
+                    self.finish_compaction(&snapshot, next_intent_id)?;
                     return Ok(RecoveryOutcome {
                         status: RecoveryStatus::Loaded {
                             snapshot: Some(snapshot),
@@ -373,7 +389,13 @@ impl PersistenceManager {
                     // Hand the resolution to the caller: native postimages
                     // (RollForward) are applied + durably saved + verified by
                     // the adapter, then `finish_prepared` appends the sole
-                    // committed record.
+                    // committed record. Adopt the validated baseline first so
+                    // the SAME manager can keep journaling afterwards; the
+                    // engine proved the anchor binding and the prepared
+                    // payload when it produced this plan, so the adoption
+                    // re-derives the state from that validated image.
+                    let bytes = journal.as_deref().ok_or(PersistenceError::BadHeader)?;
+                    self.adopt_prepared_baseline(bytes)?;
                     self.journal = None;
                     return Ok(RecoveryOutcome {
                         status: RecoveryStatus::Prepared {
@@ -402,6 +424,15 @@ impl PersistenceManager {
     /// (CommitOnly): truncate any non-durable journal tail, then append the
     /// sole committed record for the batch (§6.1: `factory_batch_commit_locked`
     /// is the single commit/close path; no recovery-specific second append).
+    ///
+    /// Error policy: only a PROVEN invalid tail (the validating open refused
+    /// it with ChecksumMismatch) may be truncated; any other open failure —
+    /// a transient I/O error above all — propagates without touching the
+    /// file, because truncating on an unproven tail could destroy a durable
+    /// commit. The retention cap is pre-checked BEFORE the durable append,
+    /// and the poststate manifest is verified against the resolution before
+    /// anything is written: every failure returns before the append, never
+    /// after it.
     pub fn finish_prepared(
         &mut self,
         journal_valid_bytes: u64,
@@ -416,16 +447,13 @@ impl PersistenceManager {
         };
         // Reopen the journal: a validated open derives the unresolved
         // prepared state from disk (the crash happened in another process,
-        // so this writer never appended the prepared record itself). When
-        // the tail is invalid, fall back to the unchecked open + truncation
-        // of the non-durable bytes (§4.2).
+        // so this writer never appended the prepared record itself).
         let mut writer = match JournalWriter::open_append(&self.journal_path) {
             Ok(writer) => writer,
-            Err(_) => {
+            Err(e) => {
                 let mut writer = JournalWriter::open_unchecked(&self.journal_path)?;
-                if writer.journal_bytes() > journal_valid_bytes {
-                    writer.truncate_invalid_tail(journal_valid_bytes)?;
-                }
+                prepared_open_fallback(e, writer.journal_bytes(), journal_valid_bytes)?;
+                writer.truncate_invalid_tail(journal_valid_bytes)?;
                 writer
             }
         };
@@ -436,6 +464,21 @@ impl PersistenceManager {
         let prepared = scan
             .prepared_for(spec.batch_id)
             .ok_or(PersistenceError::BadHeader)?;
+        // Recompute the poststate manifest from the on-disk prepared payload
+        // and cross-check it against the resolution BEFORE writing: a
+        // mismatch means the file changed since the recovery scan — fail
+        // closed. On success it becomes the new baseline manifest (§4.6).
+        let payload = PreparedPayload::from_canonical_bytes(&prepared.payload)?;
+        let images = StoreImageList::from_canonical_bytes(&payload.store_images)?;
+        let poststate = poststate_manifest(&payload.manifest, &images)?;
+        if poststate.manifest_hash()? != spec.poststate_manifest_hash {
+            return Err(PersistenceError::ChecksumMismatch);
+        }
+        // Retention pre-check (§4.1): refuse BEFORE the durable append — a
+        // post-append CapExceeded would report failure for a record already
+        // fsynced, and the caller's in-memory rollback would diverge from
+        // the journal recovery replays.
+        self.precheck_retention(COMMIT_RECORD_LEN as u64)?;
         let delta_bytes = spec.rust_delta.canonical_bytes()?;
         let commit = CommitPayload {
             batch_id: spec.batch_id,
@@ -449,10 +492,15 @@ impl PersistenceManager {
             prepared.header.generation,
             prepared.header.base_snapshot_id,
         )?;
+        // The commit is durable: install the writer and resynchronize every
+        // high-water so the SAME manager keeps journaling consistently (the
+        // next batch id must stay above the completed batch).
         self.journal = Some(writer);
         self.committed_through_batch = self.committed_through_batch.max(commit.batch_id);
         self.next_intent_id = self.next_intent_id.max(commit.next_intent_id);
-        self.check_retention()
+        self.next_batch_id = self.next_batch_id.max(commit.batch_id.saturating_add(1));
+        self.manifest = poststate;
+        Ok(())
     }
 
     // === Batch journaling (§5 steps 4–6) =====================================
@@ -471,16 +519,21 @@ impl PersistenceManager {
         if self.read_only {
             return Err(PersistenceError::ReadOnly);
         }
+        // Encode once: the exact on-disk record size feeds the retention
+        // pre-check, which must run BEFORE any durable append (§4.1) — a
+        // post-append CapExceeded would report failure for a record already
+        // fsynced (see precheck_retention).
+        let body = payload.canonical_bytes()?;
+        let record_len = (RECORD_HEADER_LEN + body.len() + RECORD_TRAILER_LEN) as u64;
+        self.precheck_retention(record_len)?;
         let writer = self.journal_mut()?;
-        let hash = writer.append_prepared(
+        writer.append_prepared_body(
             batch_id,
             generation,
             next_intent_id,
             base_snapshot_id,
-            payload,
-        )?;
-        self.check_retention()?;
-        Ok(hash)
+            &body,
+        )
     }
 
     /// Append the sole committed record of a batch (§5 step 6) — the only
@@ -505,11 +558,14 @@ impl PersistenceManager {
                 "fault injection: commit append failed".to_string(),
             ));
         }
+        // The commit record has a fixed on-disk size (§4.6): pre-check the
+        // retention cap BEFORE the durable append (see precheck_retention).
+        self.precheck_retention(COMMIT_RECORD_LEN as u64)?;
         let writer = self.journal_mut()?;
         writer.append_committed(commit, generation, base_snapshot_id)?;
         self.committed_through_batch = self.committed_through_batch.max(commit.batch_id);
         self.next_intent_id = self.next_intent_id.max(commit.next_intent_id);
-        self.check_retention()
+        Ok(())
     }
 
     // === Snapshots (§5 step 2) ===============================================
@@ -735,13 +791,46 @@ impl PersistenceManager {
         self.check_retention()
     }
 
+    /// Adopt the validated baseline of an unresolved prepared batch (§6.1
+    /// ResolvePrepared): sync the manager's high-waters from the journal
+    /// image the recovery engine validated (anchor binding + decoded
+    /// prepared payload). `next_batch_id` moves above every record on disk
+    /// so the next prepare can never reuse a batch id the scanner would
+    /// flag as a replay.
+    ///
+    /// The journal writer stays UNINSTALLED on purpose: while the resolution
+    /// is pending, prepare/commit refuse (the at-most-one-unresolved-prepared
+    /// invariant, §4.2) until `finish_prepared` truncates any non-durable
+    /// tail, appends the sole commit and installs the writer.
+    fn adopt_prepared_baseline(&mut self, journal_bytes: &[u8]) -> Result<(), PersistenceError> {
+        let scan = scan_journal(journal_bytes);
+        let anchor = scan.anchor.as_ref().ok_or(PersistenceError::BadHeader)?;
+        let anchor_payload = JournalAnchor::from_canonical_bytes(&anchor.payload)?;
+        let prepared = scan
+            .unresolved_prepared()
+            .ok_or(PersistenceError::BadHeader)?;
+        let payload = PreparedPayload::from_canonical_bytes(&prepared.payload)?;
+        self.next_snapshot_id = anchor_payload.snapshot_id;
+        self.committed_through_batch = anchor_payload.committed_through_batch_id;
+        self.next_intent_id = anchor_payload.next_intent_id;
+        self.manifest = payload.manifest;
+        let highest = scan
+            .records
+            .iter()
+            .map(|r| r.header.batch_id)
+            .max()
+            .unwrap_or(anchor_payload.committed_through_batch_id);
+        self.next_batch_id = highest.saturating_add(1);
+        self.last_checkpoint = Instant::now();
+        self.check_retention()
+    }
+
     /// Finish a compaction-crash recovery (§6.1 anchor-mismatch row): install
     /// the new anchor bound to the primary snapshot and retain only the proven
     /// later records, atomically.
     fn finish_compaction(
         &mut self,
         snapshot: &LoadedSnapshot,
-        retained: Vec<super::journal_file::JournalRecordRef>,
         next_intent_id: u64,
     ) -> Result<(), PersistenceError> {
         let anchor = JournalAnchor {
@@ -751,7 +840,10 @@ impl PersistenceManager {
             next_intent_id,
             native_manifest_hash: snapshot.manifest.manifest_hash()?,
         };
-        let image = build_compacted_journal(&anchor, &retained)?;
+        // The recovery plan proved every journal record covered by the
+        // snapshot: nothing is retained across the re-anchor (a retained
+        // record's re-chained hash would break its commit reference).
+        let image = build_compacted_journal(&anchor, &[])?;
         write_journal_atomic(&self.journal_path, &image)?;
         self.journal = Some(JournalWriter::open_append(&self.journal_path)?);
         self.next_snapshot_id = snapshot.snapshot_id;
@@ -779,14 +871,52 @@ impl PersistenceManager {
         self.fault = Some(point);
     }
 
+    /// Test-only: collapse the retention cap so cap-excess paths are
+    /// reachable without writing 80 MiB (deterministic cap tests).
+    #[cfg(test)]
+    pub fn set_retention_cap_for_test(&mut self, cap: u64) {
+        self.retention_cap = cap;
+    }
+
+    /// Pre-check the retention cap (§4.1) against an incoming record: a
+    /// record that would push total persistence over the cap is refused
+    /// BEFORE it is appended. Checking after the durable append would
+    /// return CapExceeded for a record already fsynced — the caller would
+    /// roll back in memory while recovery replays the batch from disk
+    /// (memory/disk divergence). The current state stays writable: only
+    /// the incoming record is refused.
+    fn precheck_retention(&self, incoming_bytes: u64) -> Result<(), PersistenceError> {
+        if self.retention_bytes().saturating_add(incoming_bytes) > self.retention_cap {
+            return Err(PersistenceError::CapExceeded);
+        }
+        Ok(())
+    }
+
     /// Enforce the 80 MiB retention cap (§4.1): a cap excess stops mutation
     /// read-only rather than truncating state.
     fn check_retention(&mut self) -> Result<(), PersistenceError> {
-        if self.retention_bytes() > RETENTION_CAP {
+        if self.retention_bytes() > self.retention_cap {
             self.enter_read_only(QuarantineReason::CapExceeded);
             return Err(PersistenceError::CapExceeded);
         }
         Ok(())
+    }
+}
+
+/// The prepared-completion open policy (§4.2): when the validating journal
+/// open fails, ONLY a proven-invalid tail (ChecksumMismatch) with bytes
+/// beyond the recovery plan's valid prefix may be truncated. Anything else
+/// — a transient I/O error above all, or a file that no longer matches the
+/// recovery scan — propagates: truncating on an unproven tail could destroy
+/// a durable commit.
+fn prepared_open_fallback(
+    error: PersistenceError,
+    journal_bytes: u64,
+    journal_valid_bytes: u64,
+) -> Result<(), PersistenceError> {
+    match error {
+        PersistenceError::ChecksumMismatch if journal_bytes > journal_valid_bytes => Ok(()),
+        other => Err(other),
     }
 }
 
@@ -810,7 +940,7 @@ fn io_error(error: std::io::Error) -> PersistenceError {
 #[cfg(test)]
 mod tests {
     use super::super::journal::{CommitPayload, JournalAnchor, PreparedPayload};
-    use super::super::journal_file::{scan_journal, JournalTail};
+    use super::super::journal_file::{scan_journal, JournalTail, ANCHOR_RECORD_LEN};
     use super::super::manifest::DurableHashManifest;
     use super::super::native_store::{canonical_store_hash, StoreImage, StoreImageList};
     use super::super::rust_delta::{section_version_for, DeltaSection, RustDelta};
@@ -929,7 +1059,9 @@ mod tests {
         {
             let mut manager = PersistenceManager::new(world.path());
             manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
-            let delta = sample_delta(0, 1, 2);
+            // Production semantics on a fresh world: base_snapshot_id = 0
+            // (current_snapshot_id), base_batch_id = 0 (committed-through).
+            let delta = sample_delta(0, 0, 2);
             let payload = sample_prepared(&delta, &StoreImageList::default());
             let batch = manager.allocate_batch_id();
             let prepared_hash = manager.prepare_batch(batch, 1, 2, 0, &payload).unwrap();
@@ -1097,7 +1229,7 @@ mod tests {
         let stores = ProbeStores(std::cell::RefCell::new(stores_map));
         let probe = |c: u32, k: &[u8]| stores.probe(c, k);
 
-        let delta = sample_delta(0, 1, 2);
+        let delta = sample_delta(0, 0, 2);
         let images = StoreImageList {
             images: vec![StoreImage::new(
                 super::super::manifest::STORE_CLASS_MAP_BLOCK,
@@ -1563,5 +1695,293 @@ mod tests {
         let hash = canonical_store_hash(0, bytes).unwrap();
         let image = StoreImage::new(0, 1, b"k".to_vec(), bytes.to_vec(), bytes.to_vec()).unwrap();
         assert_eq!(image.preimage_sha256, hash);
+    }
+
+    #[test]
+    fn prepared_open_fallback_only_truncates_a_proven_invalid_tail() {
+        // Regression: finish_prepared caught every open_append error with
+        // Err(_) and truncated to journal_valid_bytes — a transient I/O
+        // error would have destroyed a potentially valid tail (a durable
+        // commit). Only a proven-invalid tail may be truncated now.
+        // A proven-invalid tail beyond the plan's valid prefix: sanctioned.
+        assert_eq!(
+            prepared_open_fallback(PersistenceError::ChecksumMismatch, 200, 100),
+            Ok(())
+        );
+        // A transient I/O failure propagates — never truncate unproven.
+        assert_eq!(
+            prepared_open_fallback(PersistenceError::Io("read failed".to_string()), 200, 100),
+            Err(PersistenceError::Io("read failed".to_string()))
+        );
+        // Any other error class propagates.
+        assert_eq!(
+            prepared_open_fallback(PersistenceError::BadHeader, 200, 100),
+            Err(PersistenceError::BadHeader)
+        );
+        // A file that no longer matches the recovery scan fails closed.
+        assert_eq!(
+            prepared_open_fallback(PersistenceError::ChecksumMismatch, 100, 100),
+            Err(PersistenceError::ChecksumMismatch)
+        );
+        assert_eq!(
+            prepared_open_fallback(PersistenceError::ChecksumMismatch, 50, 100),
+            Err(PersistenceError::ChecksumMismatch)
+        );
+    }
+
+    #[test]
+    fn finish_prepared_truncates_only_the_proven_corrupt_tail() {
+        // Companion integration test: a garbage tail beyond the valid prefix
+        // is proven corrupt by the validating open, so completion truncates
+        // exactly that tail and appends the sole commit cleanly.
+        let world = TempWorld::new("finish_prepared_corrupt_tail");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let journal_path = world.path().join(JOURNAL_FILE);
+        let delta = sample_delta(0, 0, 2);
+        let payload = sample_prepared(&delta, &StoreImageList::default());
+        {
+            let mut manager = PersistenceManager::new(world.path());
+            manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+            let batch = manager.allocate_batch_id();
+            manager.prepare_batch(batch, 1, 2, 0, &payload).unwrap();
+            // Crash: drop without committing.
+        }
+        // Append a corrupted record copy after the prepared record: the
+        // payload hash no longer matches, so the tail scans Corrupt.
+        let mut bytes = fs::read(&journal_path).unwrap();
+        let valid_bytes = bytes.len() as u64;
+        let mut garbage = bytes[..ANCHOR_RECORD_LEN].to_vec();
+        garbage[RECORD_HEADER_LEN + 8] ^= 0xFF;
+        bytes.extend_from_slice(&garbage);
+        fs::write(&journal_path, &bytes).unwrap();
+
+        let mut manager = PersistenceManager::new(world.path());
+        let outcome = manager.recover(WorldOrigin::Existing, &probe).unwrap();
+        let (journal_valid_bytes, resolution) = match outcome.status {
+            RecoveryStatus::Prepared {
+                journal_valid_bytes,
+                resolution,
+                ..
+            } => (journal_valid_bytes, resolution),
+            other => panic!("expected Prepared, got {other:?}"),
+        };
+        assert_eq!(
+            journal_valid_bytes, valid_bytes,
+            "the valid prefix ends at the prepared record"
+        );
+        manager
+            .finish_prepared(journal_valid_bytes, &resolution)
+            .unwrap();
+        let after = fs::read(&journal_path).unwrap();
+        let scan = scan_journal(&after);
+        assert_eq!(scan.tail, JournalTail::Complete);
+        assert!(scan.committed_for(1).is_some(), "the sole commit appended");
+        // Restart: the committed batch replays exactly once.
+        let mut manager2 = PersistenceManager::new(world.path());
+        let outcome = manager2.recover(WorldOrigin::Existing, &probe).unwrap();
+        match outcome.status {
+            RecoveryStatus::Loaded { deltas, .. } => {
+                assert_eq!(deltas.len(), 1, "the resolved batch replays once");
+            }
+            other => panic!("expected Loaded after completion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retention_precheck_refuses_prepare_before_the_durable_append() {
+        // Regression: check_retention ran AFTER the durable append, so a cap
+        // excess returned Err(CapExceeded) for a record already fsynced — the
+        // caller rolled back in memory while recovery replayed the batch.
+        let world = TempWorld::new("retention_precheck_prepare");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let mut manager = PersistenceManager::new(world.path());
+        manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+        let journal_path = world.path().join(JOURNAL_FILE);
+        let before = fs::read(&journal_path).unwrap();
+        // Cap = current retention + 1 byte: any record append exceeds it.
+        let cap = manager.retention_bytes() + 1;
+        manager.set_retention_cap_for_test(cap);
+        let delta = sample_delta(0, 1, 2);
+        let payload = sample_prepared(&delta, &StoreImageList::default());
+        let batch = manager.allocate_batch_id();
+        assert_eq!(
+            manager.prepare_batch(batch, 1, 2, 0, &payload),
+            Err(PersistenceError::CapExceeded)
+        );
+        // Nothing was appended, and the manager did NOT go read-only: the
+        // current state is still within the cap — only the record was
+        // refused, before any durable write.
+        assert_eq!(fs::read(&journal_path).unwrap(), before);
+        assert!(!manager.is_read_only());
+        // Under the real cap the same prepare succeeds.
+        manager.set_retention_cap_for_test(RETENTION_CAP);
+        manager.prepare_batch(batch, 1, 2, 0, &payload).unwrap();
+    }
+
+    #[test]
+    fn retention_precheck_refuses_commit_before_the_durable_append() {
+        let world = TempWorld::new("retention_precheck_commit");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let mut manager = PersistenceManager::new(world.path());
+        manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+        let journal_path = world.path().join(JOURNAL_FILE);
+        let delta = sample_delta(0, 1, 2);
+        let payload = sample_prepared(&delta, &StoreImageList::default());
+        let batch = manager.allocate_batch_id();
+        let prepared_hash = manager.prepare_batch(batch, 1, 2, 0, &payload).unwrap();
+        let after_prepare = fs::read(&journal_path).unwrap();
+        // Shrink the cap to the current retention: the fixed-size commit
+        // record no longer fits.
+        let cap = manager.retention_bytes();
+        manager.set_retention_cap_for_test(cap);
+        let commit = CommitPayload {
+            batch_id: batch,
+            prepared_record_sha256: prepared_hash,
+            rust_delta_sha256: sha256(&delta),
+            next_intent_id: 2,
+            poststate_manifest_hash: [0; SHA256_LEN],
+        };
+        assert_eq!(
+            manager.commit_batch(&commit, 1, 0),
+            Err(PersistenceError::CapExceeded)
+        );
+        // The commit was NOT appended and no in-memory state advanced.
+        assert_eq!(fs::read(&journal_path).unwrap(), after_prepare);
+        assert_eq!(manager.committed_through_batch(), 0);
+        // Under the real cap the same commit succeeds.
+        manager.set_retention_cap_for_test(RETENTION_CAP);
+        manager.commit_batch(&commit, 1, 0).unwrap();
+        assert_eq!(manager.committed_through_batch(), batch);
+    }
+
+    #[test]
+    fn prepared_completion_continues_on_the_same_manager() {
+        // Regression (ResolvePrepared state contract): recover returned
+        // Prepared WITHOUT adopting the loaded state, so on the same manager
+        // next_snapshot_id stayed 0, the manifest was empty and next_batch_id
+        // stayed 1 — the next prepare wrote a batch id below the
+        // just-committed one and the scanner quarantined the journal at the
+        // next restart. Completion must let the SAME manager continue.
+        let world = TempWorld::new("prepared_same_manager");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let mut manager = PersistenceManager::new(world.path());
+        manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+        // Checkpoint first: snapshot 1 + compacted journal anchored to it,
+        // so the baseline carries a real snapshot id.
+        manager.force_checkpoint_deadline_for_test();
+        assert!(manager
+            .maybe_checkpoint(Vec::new(), &DurableHashManifest::new(), Instant::now())
+            .unwrap());
+        // Batch 1: prepare on the anchor-bound base, then crash.
+        let base = manager.current_snapshot_id();
+        assert_eq!(base, 1);
+        let delta1 = sample_delta(base, 0, 2);
+        let payload1 = sample_prepared(&delta1, &StoreImageList::default());
+        let batch1 = manager.allocate_batch_id();
+        manager
+            .prepare_batch(batch1, 1, 2, base, &payload1)
+            .unwrap();
+        drop(manager);
+
+        // Recovery resolves the unresolved prepared batch (CommitOnly: no
+        // store images were touched).
+        let mut manager = PersistenceManager::new(world.path());
+        let outcome = manager.recover(WorldOrigin::Existing, &probe).unwrap();
+        let (journal_valid_bytes, resolution) = match outcome.status {
+            RecoveryStatus::Prepared {
+                journal_valid_bytes,
+                resolution,
+                ..
+            } => (journal_valid_bytes, resolution),
+            other => panic!("expected Prepared, got {other:?}"),
+        };
+        // The baseline is adopted at RECOVER time, before completion: the
+        // snapshot high-water matches the anchor and the batch allocator is
+        // already above the pending prepared batch.
+        assert_eq!(
+            manager.current_snapshot_id(),
+            1,
+            "the anchor-bound snapshot id is adopted at recover"
+        );
+        manager
+            .finish_prepared(journal_valid_bytes, &resolution)
+            .unwrap();
+        assert_eq!(manager.committed_through_batch(), 1);
+        // The SAME manager continues: the next batch id is above the
+        // completed batch, on the same anchor-bound base (§4.3).
+        let batch2 = manager.allocate_batch_id();
+        assert_eq!(
+            batch2, 2,
+            "the next batch id must exceed the resolved batch"
+        );
+        let base2 = manager.current_snapshot_id();
+        assert_eq!(base2, 1);
+        let delta2 = sample_delta(base2, 1, 3);
+        let payload2 = sample_prepared(&delta2, &StoreImageList::default());
+        let prepared2 = manager
+            .prepare_batch(batch2, 1, 3, base2, &payload2)
+            .unwrap();
+        let commit2 = CommitPayload {
+            batch_id: batch2,
+            prepared_record_sha256: prepared2,
+            rust_delta_sha256: sha256(&delta2),
+            next_intent_id: 3,
+            poststate_manifest_hash: [0; SHA256_LEN],
+        };
+        manager.commit_batch(&commit2, 1, 0).unwrap();
+        // Restart: both batches replay exactly once, no quarantine.
+        let mut manager2 = PersistenceManager::new(world.path());
+        let outcome = manager2.recover(WorldOrigin::Existing, &probe).unwrap();
+        match outcome.status {
+            RecoveryStatus::Loaded {
+                deltas,
+                next_intent_id,
+                ..
+            } => {
+                assert_eq!(deltas.len(), 2, "both batches replay once");
+                assert_eq!(next_intent_id, 3);
+            }
+            other => panic!("expected Loaded after same-manager continuation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prepare_after_snapshot_uses_the_anchor_bound_snapshot_id() {
+        // Regression: current_snapshot_id() returned next_snapshot_id - 1,
+        // so after a snapshot the next prepare wrote a base_snapshot_id
+        // below the journal anchor's bound snapshot — an unresolved prepared
+        // record then quarantined the world at recovery (§4.3 base/anchor
+        // agreement, recovery.rs resolve_unprepared).
+        let world = TempWorld::new("base_snapshot_id");
+        let stores = ProbeStores(std::cell::RefCell::new(HashMap::new()));
+        let probe = |c: u32, k: &[u8]| stores.probe(c, k);
+        let mut manager = PersistenceManager::new(world.path());
+        manager.recover(WorldOrigin::ProvenNew, &probe).unwrap();
+        // Checkpoint: snapshot 1 + compacted journal anchored to it.
+        manager.force_checkpoint_deadline_for_test();
+        assert!(manager
+            .maybe_checkpoint(Vec::new(), &DurableHashManifest::new(), Instant::now())
+            .unwrap());
+        assert_eq!(manager.current_snapshot_id(), 1);
+        // Prepare on the same manager: the base must be the anchor-bound
+        // snapshot id.
+        let base = manager.current_snapshot_id();
+        let delta = sample_delta(base, 0, 1);
+        let payload = sample_prepared(&delta, &StoreImageList::default());
+        let batch = manager.allocate_batch_id();
+        manager.prepare_batch(batch, 1, 1, base, &payload).unwrap();
+        // Crash with the prepared record unresolved: recovery must resolve
+        // it, not quarantine on a base/anchor mismatch.
+        drop(manager);
+        let mut manager = PersistenceManager::new(world.path());
+        let outcome = manager.recover(WorldOrigin::Existing, &probe).unwrap();
+        match outcome.status {
+            RecoveryStatus::Prepared { .. } => {}
+            other => panic!("expected Prepared, got {other:?}"),
+        }
     }
 }

@@ -16,7 +16,7 @@ use super::delta::{BeltItem, SimDelta};
 use super::logistics::LogisticsNode;
 use super::machine::{fuel_heat, stack_limit, ItemStack, Machine, MachineType};
 use super::{BeltDirection, BlockPos};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// belt_mk1 speed: 8 units/tick -> crosses 255 in ~32 ticks (1.6s).
 pub const BELT_MK1_SPEED: u8 = 8;
@@ -376,6 +376,9 @@ pub fn eject_machine_outputs(
                         out_idx as i16,
                         -1, // first fitting belt position
                     ));
+                    // One intent per stack: emitting one per insertable
+                    // neighbour would rely on batch-side dedup alone.
+                    break;
                 }
                 // Belt full: try the next neighbour.
                 continue;
@@ -419,6 +422,7 @@ pub fn tick_belts(
     belts: &mut HashMap<BlockPos, Belt>,
     machines: &mut HashMap<BlockPos, Machine>,
     logistics: &mut HashMap<BlockPos, LogisticsNode>,
+    container_positions: &HashSet<BlockPos>,
     deltas: &mut Vec<SimDelta>,
 ) {
     // Deterministic order (sorted positions) for fair transfers and
@@ -445,7 +449,14 @@ pub fn tick_belts(
     // Pass 2: resolve transfers.
     for (item, source_pos, target_pos) in pending_transfers {
         resolve_transfer(
-            belts, machines, logistics, item, source_pos, target_pos, deltas,
+            belts,
+            machines,
+            logistics,
+            container_positions,
+            item,
+            source_pos,
+            target_pos,
+            deltas,
         );
     }
 }
@@ -456,14 +467,16 @@ pub fn tick_belts(
 /// F04 step 11: the arrived item STAYS on the source belt (see `Belt::tick`)
 /// until the transfer is approved. Rust-only targets (belt/logistics) remove
 /// it from the source on a successful insertion; native-crossing targets
-/// (machine/chest/unknown) emit a typed `TransferIntent` hint — the drained
+/// (machine/known container) emit a typed `TransferIntent` hint — the drained
 /// batch validates the native destination, removes the item from the source
 /// belt through the batch Rust delta on approval, and leaves the ENTIRE
 /// leftover on the belt on rejection (backpressure, never a silent loss).
+#[allow(clippy::too_many_arguments)]
 fn resolve_transfer(
     belts: &mut HashMap<BlockPos, Belt>,
     machines: &mut HashMap<BlockPos, Machine>,
     logistics: &mut HashMap<BlockPos, LogisticsNode>,
+    container_positions: &HashSet<BlockPos>,
     item: BeltItem,
     source_pos: BlockPos,
     target_pos: BlockPos,
@@ -524,10 +537,15 @@ fn resolve_transfer(
         return;
     }
 
-    // Case 3: target is a chest (or other node with an inventory, outside
-    // the simulation) -> typed transfer intent; the batch validates the
-    // native chest list, applies the approved move and reports the actual
-    // `moved` (a full chest leaves the ENTIRE leftover on the source belt).
+    // Case 3: target is a known container (chest) -> typed transfer intent;
+    // the batch validates the native chest list, applies the approved move
+    // and reports the actual `moved` (a full chest leaves the ENTIRE leftover
+    // on the source belt). Any other unknown target (stone, air, ...): no
+    // intent — the item stays on the source belt (backpressure) instead of
+    // spamming a refused operation every tick.
+    if !container_positions.contains(&target_pos) {
+        return;
+    }
     deltas.push(SimDelta::transfer_intent(
         source_pos,
         target_pos,

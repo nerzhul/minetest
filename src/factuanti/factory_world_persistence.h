@@ -55,7 +55,9 @@ int32_t factory_world_map_delete_block(WorldHandle *handle, int16_t x,
 /// Two-pass list of block positions into caller-allocated parallel arrays.
 /// Pass 1: `xs`/`ys`/`zs` null, `count_cap` 0 -> reads `*out_count` (total).
 /// Pass 2: provide arrays of `count_cap` slots -> writes min(total, count_cap),
-/// returns that count.
+/// returns that count. Returns a NEGATIVE code on error (a count is never
+/// negative); `*out_count` is zeroed on error, so a failed pass yields an
+/// empty list, never a stale count.
 int32_t factory_world_map_list_blocks(WorldHandle *handle, int16_t *xs,
 	int16_t *ys, int16_t *zs, size_t count_cap, size_t *out_count);
 

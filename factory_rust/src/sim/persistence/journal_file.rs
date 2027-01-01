@@ -171,14 +171,25 @@ pub fn scan_journal(bytes: &[u8]) -> JournalScan {
         }
         // Peek the payload length before slicing the full record.
         let payload_len = u64::from_le_bytes(bytes[start + 24..start + 32].try_into().unwrap());
-        let total = RECORD_HEADER_LEN as u64 + payload_len + RECORD_TRAILER_LEN as u64;
-        if remaining < total as usize {
+        // A hostile length field must classify as corrupt, never overflow.
+        let Some(total) = (RECORD_HEADER_LEN as u64)
+            .checked_add(payload_len)
+            .and_then(|t| t.checked_add(RECORD_TRAILER_LEN as u64))
+        else {
+            scan.tail = JournalTail::Corrupt {
+                offset,
+                reason: PersistenceError::Overflow,
+            };
+            return scan;
+        };
+        if (remaining as u64) < total {
             scan.tail = JournalTail::Incomplete {
                 offset,
                 bytes: remaining as u64,
             };
             return scan;
         }
+        // total <= remaining <= usize::MAX, so the conversion is exact.
         let record_bytes = &bytes[start..start + total as usize];
         let (header, payload) = match decode_record(record_bytes) {
             Ok(pair) => pair,
@@ -408,6 +419,22 @@ impl JournalWriter {
     /// re-establish the chain from the truncated valid portion. Only the
     /// recovery path may call this.
     pub fn truncate_invalid_tail(&mut self, valid_bytes: u64) -> Result<(), PersistenceError> {
+        // Validate the truncation point against the CURRENT file BEFORE
+        // destroying anything: it must land exactly on the file's own valid
+        // prefix end (the last accepted record, else the anchor, else 0). A
+        // point inside the valid prefix — or a file that changed since the
+        // caller computed valid_bytes — is refused without touching the file.
+        let bytes = std::fs::read(&self.path).map_err(io_error)?;
+        let scan = scan_journal(&bytes);
+        let prefix_end = scan
+            .records
+            .last()
+            .map(|r| r.end)
+            .or_else(|| scan.anchor.as_ref().map(|a| a.end))
+            .unwrap_or(0);
+        if valid_bytes != prefix_end {
+            return Err(PersistenceError::ChecksumMismatch);
+        }
         self.file
             .set_len(valid_bytes)
             .map_err(|e| PersistenceError::Io(e.to_string()))?;
@@ -415,15 +442,31 @@ impl JournalWriter {
         self.size = valid_bytes;
         self.prepared_len = None;
         self.prepared_batch = None;
+        if valid_bytes == 0 {
+            // The whole file was dangling bytes (no valid record at all):
+            // the empty image is the proven state and carries no chain head.
+            self.chain_head = [0; SHA256_LEN];
+            return Ok(());
+        }
+        // Post-truncation proof: the remaining image must scan clean, so a
+        // file that changed between the pre-check and the truncate fails
+        // closed rather than leaving a corrupt tail behind.
         let bytes = std::fs::read(&self.path).map_err(io_error)?;
         let scan = scan_journal(&bytes);
+        if !matches!(scan.tail, JournalTail::Complete) {
+            return Err(PersistenceError::ChecksumMismatch);
+        }
         self.validate_scan(&scan)?;
         Ok(())
     }
 
-    /// Create a fresh journal chain: truncate the file and write the anchor
-    /// record (§4.2: the first record of a new/compacted journal is a type-2
-    /// anchor with `previous_record_sha256 = 0`).
+    /// Create a fresh journal chain: atomically replace the file with the
+    /// anchor record (§4.2: the first record of a new/compacted journal is a
+    /// type-2 anchor with `previous_record_sha256 = 0`). The replacement goes
+    /// through `write_journal_atomic` (temp file + fsync + rename + directory
+    /// fsync): a crash mid-write leaves either the previous journal or the
+    /// complete anchor, never a truncated mix. The handle is reopened on the
+    /// new image — the old one points at the unlinked inode.
     pub fn write_anchor(&mut self, anchor: &JournalAnchor) -> Result<(), PersistenceError> {
         let payload = anchor.canonical_bytes()?;
         let header = RecordHeader {
@@ -440,12 +483,13 @@ impl JournalWriter {
             payload_sha256: [0; SHA256_LEN],
         };
         let record = encode_record(&header, &payload)?;
-        if record.len() > JOURNAL_CAP {
-            return Err(PersistenceError::CapExceeded);
-        }
-        self.file.set_len(0).map_err(io_error)?;
-        self.file.write_all(&record).map_err(io_error)?;
-        self.file.sync_all().map_err(io_error)?;
+        write_journal_atomic(&self.path, &record)?;
+        self.file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(io_error)?;
         self.size = record.len() as u64;
         self.chain_head = record[record.len() - SHA256_LEN..].try_into().unwrap();
         self.prepared_len = None;
@@ -464,11 +508,32 @@ impl JournalWriter {
         base_snapshot_id: u64,
         payload: &PreparedPayload,
     ) -> Result<[u8; SHA256_LEN], PersistenceError> {
+        let body = payload.canonical_bytes()?;
+        self.append_prepared_body(
+            batch_id,
+            generation,
+            next_intent_id,
+            base_snapshot_id,
+            &body,
+        )
+    }
+
+    /// Append a prepared record from its pre-encoded canonical payload body.
+    /// Same contract as `append_prepared`; split out so the manager can size
+    /// the exact on-disk record for its retention pre-check (§4.1) without
+    /// encoding the payload twice.
+    pub fn append_prepared_body(
+        &mut self,
+        batch_id: u64,
+        generation: u64,
+        next_intent_id: u64,
+        base_snapshot_id: u64,
+        body: &[u8],
+    ) -> Result<[u8; SHA256_LEN], PersistenceError> {
         if self.has_unresolved_prepared() {
             // At most one unresolved prepared record exists (§4.2/§5 step 4).
             return Err(PersistenceError::BadHeader);
         }
-        let body = payload.canonical_bytes()?;
         let header = RecordHeader {
             magic: MAGIC_JOURNAL,
             format_version: FORMAT_VERSION,
@@ -482,7 +547,7 @@ impl JournalWriter {
             previous_record_sha256: self.chain_head,
             payload_sha256: [0; SHA256_LEN],
         };
-        let record = encode_record(&header, &body)?;
+        let record = encode_record(&header, body)?;
         // Pair cap (§4.1): prepared + its commit marker <= 8 MiB total.
         if record.len() + COMMIT_RECORD_LEN > PREPARED_PAIR_CAP {
             return Err(PersistenceError::CapExceeded);
@@ -843,6 +908,57 @@ mod tests {
         assert_eq!(scan_journal(&bytes).tail, JournalTail::Complete);
     }
 
+    /// Regression: the truncation point must land on the valid prefix end; a
+    /// point INSIDE the valid prefix is refused without touching the file
+    /// (destroy-before-validate).
+    #[test]
+    fn truncate_refused_when_point_inside_valid_prefix() {
+        let dir = TempDir::new("truncate_inside_prefix");
+        let path = dir.journal_path();
+        let mut writer = JournalWriter::open_append(&path).unwrap();
+        writer.write_anchor(&sample_anchor()).unwrap();
+        writer
+            .append_prepared(11, 1, 5, 3, &sample_prepared(11))
+            .unwrap();
+        drop(writer);
+        let before = std::fs::read(&path).unwrap();
+        let mut writer = JournalWriter::open_unchecked(&path).unwrap();
+        // ANCHOR_RECORD_LEN sits inside the valid prefix (the prepared
+        // record follows the anchor): refused, file byte-identical.
+        assert!(writer
+            .truncate_invalid_tail(ANCHOR_RECORD_LEN as u64)
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// Regression: truncating to zero is refused while any valid record
+    /// exists — the valid chain is never destroyed.
+    #[test]
+    fn truncate_to_zero_refused_when_valid_records_exist() {
+        let dir = TempDir::new("truncate_zero_refused");
+        let path = dir.journal_path();
+        let mut writer = JournalWriter::open_append(&path).unwrap();
+        writer.write_anchor(&sample_anchor()).unwrap();
+        drop(writer);
+        let before = std::fs::read(&path).unwrap();
+        let mut writer = JournalWriter::open_unchecked(&path).unwrap();
+        assert!(writer.truncate_invalid_tail(0).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// The recovery availability path: a journal whose every byte is
+    /// dangling (no valid record at all) truncates to the empty image.
+    #[test]
+    fn truncate_to_zero_accepts_a_fully_dangling_file() {
+        let dir = TempDir::new("truncate_zero_dangling");
+        let path = dir.journal_path();
+        std::fs::write(&path, vec![0xAB; 64]).unwrap();
+        let mut writer = JournalWriter::open_unchecked(&path).unwrap();
+        writer.truncate_invalid_tail(0).unwrap();
+        assert_eq!(writer.journal_bytes(), 0);
+        assert_eq!(std::fs::read(&path).unwrap().len(), 0);
+    }
+
     #[test]
     fn unresolved_prepared_detection() {
         let dir = TempDir::new("unresolved");
@@ -1017,6 +1133,50 @@ mod tests {
     }
 
     #[test]
+    fn write_anchor_replaces_atomically_and_writer_continues() {
+        // Regression: write_anchor used to set_len(0) + rewrite in place — a
+        // crash between the two left an empty or partial journal. It now
+        // replaces the file atomically (temp + rename + directory fsync) and
+        // reopens its handle on the new image.
+        let dir = TempDir::new("anchor_atomic");
+        let path = dir.journal_path();
+        let mut writer = JournalWriter::open_append(&path).unwrap();
+        writer.write_anchor(&sample_anchor()).unwrap();
+        writer
+            .append_prepared(11, 1, 5, 3, &sample_prepared(11))
+            .unwrap();
+        writer
+            .append_committed(&sample_commit(11, 5), 1, 3)
+            .unwrap();
+        // Re-anchor over a non-empty journal: the old image is replaced whole.
+        let fresh = JournalAnchor {
+            snapshot_id: 4,
+            ..sample_anchor()
+        };
+        writer.write_anchor(&fresh).unwrap();
+        // No temp file survives.
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(".tmp");
+        assert!(!Path::new(&tmp_name).exists());
+        // The same writer keeps appending on the NEW image — a stale handle
+        // would write into the unlinked old inode and lose the record.
+        writer
+            .append_prepared(12, 1, 5, 4, &sample_prepared(12))
+            .unwrap();
+        writer
+            .append_committed(&sample_commit(12, 6), 1, 4)
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let scan = scan_journal(&bytes);
+        assert_eq!(scan.tail, JournalTail::Complete);
+        let anchor = JournalAnchor::from_canonical_bytes(&scan.anchor.unwrap().payload).unwrap();
+        assert_eq!(anchor.snapshot_id, 4);
+        assert_eq!(scan.records.len(), 2);
+        assert_eq!(scan.records[0].header.batch_id, 12);
+        assert_eq!(writer.journal_bytes(), bytes.len() as u64);
+    }
+
+    #[test]
     fn retention_arithmetic_constants() {
         // §6.4: below the 8 MiB trigger, one pair (<= 8 MiB) keeps the journal
         // under the 16 MiB cap.
@@ -1042,5 +1202,36 @@ mod tests {
         assert_eq!(writer.journal_bytes(), ANCHOR_RECORD_LEN as u64);
         // A journal at exactly the 8 MiB trigger reports the checkpoint.
         const { assert!(CHECKPOINT_JOURNAL_BYTES >= CHECKPOINT_JOURNAL_BYTES) };
+    }
+
+    /// T7: the scanner must never panic on hostile length fields. A
+    /// corrupted payload_len of u64::MAX used to overflow the record-size
+    /// computation (debug panic at startup on a corrupt journal).
+    #[test]
+    fn scan_journal_never_panics_on_hostile_lengths() {
+        // payload_len = u64::MAX at offset 24..32.
+        let mut bytes = vec![0u8; RECORD_HEADER_LEN + RECORD_TRAILER_LEN];
+        bytes[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        let scan = scan_journal(&bytes);
+        let classified = matches!(
+            &scan.tail,
+            JournalTail::Corrupt { .. } | JournalTail::Incomplete { .. }
+        );
+        assert!(classified, "hostile length must be classified");
+
+        // Deterministic garbage fuzz: varying sizes, LCG-driven bytes.
+        let mut state = 0x9E3779B97F4A7C15u64;
+        for len in [0usize, 1, 31, 32, 64, 127, 128, 256, 1024, 4096] {
+            for _ in 0..32 {
+                let mut buf = vec![0u8; len];
+                for b in buf.iter_mut() {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *b = (state >> 33) as u8;
+                }
+                let _ = scan_journal(&buf); // must never panic
+            }
+        }
     }
 }

@@ -84,6 +84,7 @@ fn is_recipe_machine(machine: MachineType) -> bool {
     matches!(
         machine,
         MachineType::Furnace
+            | MachineType::FurnaceMk2
             | MachineType::ElectricFurnace
             | MachineType::Assembler
             | MachineType::Mixer
@@ -145,14 +146,14 @@ fn build_spec(items: &ItemRegistry, id: u16, spec: &RecipeSpec) -> Result<Recipe
             amount: *amount,
         });
     }
-    Ok(Recipe {
+    Ok(Recipe::new(
         id,
         inputs,
         outputs,
-        fluid_requirements: fluids,
-        time_ticks: spec.time_ticks,
-        machine_type: spec.machine,
-    })
+        fluids,
+        spec.time_ticks,
+        spec.machine,
+    ))
 }
 
 /// The full recipe table in registration order (the published id order).
@@ -186,7 +187,8 @@ fn recipe_specs() -> Vec<RecipeSpec> {
         MachineType::Furnace,
     ));
 
-    // Iron + coal -> steel (F11: coal is a real separate input).
+    // Iron + coal -> steel (F11: coal is a real separate input). Runs on the
+    // mk2 furnace: the mk1 is a 1x1 machine and cannot hold two inputs.
     specs.push(RecipeSpec::item(
         vec![
             ("factuanti:iron_ingot".into(), 2),
@@ -194,7 +196,7 @@ fn recipe_specs() -> Vec<RecipeSpec> {
         ],
         vec![("factuanti:steel_ingot".into(), 1)],
         120,
-        MachineType::Furnace,
+        MachineType::FurnaceMk2,
     ));
 
     // Ingots -> plates.

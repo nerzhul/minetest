@@ -210,7 +210,9 @@ pub struct FactorySim {
     /// Logistics node manager (phase 5b: sorters, mergers, splitters).
     pub(crate) logistics: LogisticsManager,
     /// `pub(crate)`: the F08 FFI tests resolve recipe ids through it.
-    pub(crate) recipes: RecipeRegistry,
+    /// `Arc`: the worker tick clones this handle every tick — the registry
+    /// itself (Vecs + maps) is shared, never deep-copied per tick.
+    pub(crate) recipes: Arc<RecipeRegistry>,
     #[allow(dead_code)]
     content: content::ItemRegistry,
 
@@ -297,7 +299,7 @@ impl FactorySim {
             power_grid: PowerGridManager::new(),
             fluid_grid: FluidGridManager::new(),
             logistics: LogisticsManager::new(),
-            recipes: RecipeRegistry::new(),
+            recipes: Arc::new(RecipeRegistry::new()),
             content: content::ItemRegistry::load(),
             delta_queue: Arc::new(SegQueue::new()),
             results: Arc::new(Mutex::new(None)),
@@ -699,6 +701,10 @@ impl FactorySim {
         let machine = self.machines.get_mut(&pos).expect("machine checked");
         machine.recipe_id = recipe_id;
         machine.progress = 0;
+        // A recipe change abandons any cycle waiting for the batch commit:
+        // the pending hint referenced the previous recipe.
+        machine.cycle_pending = false;
+        machine.cycle_pending_ticks = 0;
         self.bump_generation();
         true
     }
@@ -1415,7 +1421,14 @@ impl FactorySim {
         if self.coal_generators.is_empty() {
             return deltas;
         }
-        let positions: Vec<BlockPos> = self.coal_generators.iter().copied().collect();
+        // Sorted order: the deficit split between several generators of one
+        // network must not depend on HashSet iteration order (same world +
+        // same inputs must produce the same journal). Each generator sees the
+        // already-updated production of the lower positions, so the lower
+        // positions cover the deficit first and the split is stable across
+        // ticks.
+        let mut positions: Vec<BlockPos> = self.coal_generators.iter().copied().collect();
+        positions.sort_by_key(|p| (p.x, p.y, p.z));
         for pos in positions {
             // Burner capacity model (game design 2026-12-30): while fuel sits
             // in the slot the burner provides its capacity — the min of the
@@ -1695,24 +1708,31 @@ impl FactorySim {
 
     /// Set the machine owner (the placing player; empty = unowned).
     pub fn set_machine_owner(&mut self, pos: BlockPos, owner: &str) -> bool {
-        match self.machines.get_mut(&pos) {
-            Some(m) => {
-                m.owner = owner.to_string();
-                true
-            }
-            None => false,
+        let Some(m) = self.machines.get_mut(&pos) else {
+            return false;
+        };
+        // A redundant set is a no-op: the bridge retries pending owner
+        // assignments every poll, and bumping on those would chronically
+        // invalidate in-flight ticks.
+        if m.owner == owner {
+            return true;
         }
+        m.owner = owner.to_string();
+        self.bump_generation();
+        true
     }
 
     /// Set the machine access level for others (owner-set).
     pub fn set_machine_access(&mut self, pos: BlockPos, access: machine::MachineAccess) -> bool {
-        match self.machines.get_mut(&pos) {
-            Some(m) => {
-                m.access = access;
-                true
-            }
-            None => false,
+        let Some(m) = self.machines.get_mut(&pos) else {
+            return false;
+        };
+        if m.access == access {
+            return true;
         }
+        m.access = access;
+        self.bump_generation();
+        true
     }
 
     /// The machine owner (empty string = unowned / unknown).
@@ -1755,7 +1775,7 @@ impl FactorySim {
     /// wins), fall back to every joined player for unowned/unknown. Returns
     /// the number of completions queued for the bridge to drain.
     pub fn credit_production(&mut self) -> u32 {
-        let diff: Vec<(u16, u64)> = self
+        let mut diff: Vec<(u16, u64)> = self
             .total_produced
             .iter()
             .filter(|(id, total)| **total > *self.last_credited_produced.get(*id).unwrap_or(&0))
@@ -1766,6 +1786,9 @@ impl FactorySim {
                 )
             })
             .collect();
+        // Deterministic delivery order: HashMap iteration order must never
+        // leak into quest completion ordering.
+        diff.sort_by_key(|(id, _)| *id);
         self.last_credited_produced = self.total_produced.clone();
         let mut queued = 0;
         for (item, _count) in diff {
@@ -1786,11 +1809,14 @@ impl FactorySim {
                     owners.push(machine.owner.clone());
                 }
             }
-            let targets: Vec<String> = if owners.is_empty() {
+            owners.sort();
+            owners.dedup();
+            let mut targets: Vec<String> = if owners.is_empty() {
                 self.joined_players.iter().cloned().collect()
             } else {
                 owners
             };
+            targets.sort();
             for player in targets {
                 let sources = QuestPullSources {
                     produced: &self.total_produced,
@@ -2367,6 +2393,7 @@ impl FactorySim {
                             // A restored record is a committed state: it never
                             // carries a pending (uncommitted) cycle.
                             machine.cycle_pending = false;
+                            machine.cycle_pending_ticks = 0;
                             report.machines_applied += 1;
                         } else {
                             let mut machine = Machine::new(pos, machine_type);
@@ -2733,7 +2760,7 @@ impl FactorySim {
         // The cycle completes: consume the exact aggregated inputs (slot
         // order, saturating) and produce every output in the poststate.
         let mut post_input = machine.input;
-        for (item, count) in recipe.aggregated_inputs() {
+        for &(item, count) in recipe.aggregated_inputs() {
             let mut remaining = count;
             for stack in post_input.iter_mut() {
                 if remaining == 0 {
@@ -3159,6 +3186,10 @@ impl FactorySim {
         let snapshot: HashMap<BlockPos, Machine> = self.machines.clone();
         let mut belt_snapshot: HashMap<BlockPos, Belt> = self.belts.clone();
         let mut logi_snapshot: HashMap<BlockPos, LogisticsNode> = self.logistics.snapshot();
+        // Known container (chest) positions: transfer intents are emitted
+        // only towards them, never towards unknown nodes (refused-op spam).
+        let container_positions: std::collections::HashSet<BlockPos> =
+            self.containers.keys().copied().collect();
         let chunk_positions: Vec<(ChunkPos, Vec<BlockPos>)> = self
             .machines_by_chunk
             .iter()
@@ -3225,6 +3256,7 @@ impl FactorySim {
                     &mut belt_snapshot,
                     &mut machine_state,
                     &mut logi_snapshot,
+                    &container_positions,
                     &mut worker_deltas,
                 );
 
@@ -3234,6 +3266,7 @@ impl FactorySim {
                     &mut logi_snapshot,
                     &mut belt_snapshot,
                     &mut machine_state,
+                    &container_positions,
                     &mut worker_deltas,
                 );
 
@@ -3410,6 +3443,57 @@ impl FactorySim {
             .map(|(p, _)| *p)
             .collect();
         for pos in ready {
+            // Miners extract against the sim's mirror counter (the synchronous
+            // path has no native deposit): the same committed poststate as the
+            // production batch — the yield lands in the output, the mirror
+            // counter decrements, the cycle is consumed (progress 0). A refused
+            // extraction (no target, exhausted, output full) discards the cycle
+            // without mutating, like the recipe-machine refusal below.
+            if self
+                .machines
+                .get(&pos)
+                .is_some_and(|m| m.machine_type == MachineType::Miner)
+            {
+                let Some(machine) = self.machines.get_mut(&pos) else {
+                    continue;
+                };
+                let yield_units = crate::content::ores::DRILL_YIELD_UNITS;
+                let limit = stack_limit(machine.miner_target_item);
+                if machine.miner_target_item != 0
+                    && limit != 0
+                    && machine.miner_ore_remaining >= yield_units
+                {
+                    // Same placement rule as dry_run_miner_extract: an existing
+                    // stack with room, else an empty slot — never a truncation.
+                    let mut placed = false;
+                    for stack in machine.output.iter_mut() {
+                        if stack.item_id == machine.miner_target_item
+                            && (stack.count as u64) + u64::from(yield_units) <= u64::from(limit)
+                        {
+                            stack.count = stack.count.saturating_add(yield_units as u16);
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if !placed && yield_units <= limit {
+                        if let Some(slot) = machine.output.iter().position(|s| s.is_empty()) {
+                            machine.output[slot] = ItemStack {
+                                item_id: machine.miner_target_item,
+                                count: yield_units as u16,
+                                wear: 0,
+                            };
+                            placed = true;
+                        }
+                    }
+                    if placed {
+                        machine.miner_ore_remaining -= yield_units;
+                    }
+                }
+                machine.cycle_pending = false;
+                machine.cycle_pending_ticks = 0;
+                machine.progress = 0;
+                continue;
+            }
             let dry = self.dry_run_cycle(pos);
             let Some(machine) = self.machines.get_mut(&pos) else {
                 continue;
@@ -3421,11 +3505,13 @@ impl FactorySim {
                     machine.state = post.state;
                     machine.progress = post.progress;
                     machine.cycle_pending = false;
+                    machine.cycle_pending_ticks = 0;
                 }
                 _ => {
                     // Not applied: discard the pending cycle (no mutation was
                     // made) and let the machine re-evaluate next tick.
                     machine.cycle_pending = false;
+                    machine.cycle_pending_ticks = 0;
                     machine.progress = 0;
                 }
             }
@@ -3664,6 +3750,7 @@ fn machine_type_from_u32(v: u32) -> Option<MachineType> {
         7 => Some(MachineType::Enricher),
         8 => Some(MachineType::Boiler),
         9 => Some(MachineType::Purifier),
+        10 => Some(MachineType::FurnaceMk2),
         _ => None,
     }
 }

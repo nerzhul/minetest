@@ -70,6 +70,11 @@ pub struct Recipe {
     pub time_ticks: u32,
     /// Required machine type.
     pub machine_type: MachineType,
+    /// Per-id input aggregate, precomputed at construction (the capacity and
+    /// conservation rules run on these every tick — never re-aggregate).
+    aggregated_inputs: Vec<(u16, u32)>,
+    /// Per-id output aggregate, precomputed at construction.
+    aggregated_outputs: Vec<(u16, u32)>,
 }
 
 /// The temporary bounded adapter payload limit (4 item inputs / 4 outputs).
@@ -82,6 +87,31 @@ pub struct RecipeLoadError {
 }
 
 impl Recipe {
+    /// Construct a recipe with its per-id aggregates precomputed from the
+    /// slots (the single construction path — aggregates can never drift
+    /// from the slot lists).
+    pub fn new(
+        id: u16,
+        inputs: Vec<RecipeSlot>,
+        outputs: Vec<RecipeSlot>,
+        fluid_requirements: Vec<FluidRequirement>,
+        time_ticks: u32,
+        machine_type: MachineType,
+    ) -> Self {
+        let aggregated_inputs = aggregate_slots(&inputs);
+        let aggregated_outputs = aggregate_slots(&outputs);
+        Self {
+            id,
+            inputs,
+            outputs,
+            fluid_requirements,
+            time_ticks,
+            machine_type,
+            aggregated_inputs,
+            aggregated_outputs,
+        }
+    }
+
     /// Wave-1 executability: item-only recipes execute; fluid recipes wait
     /// for F21 (wave 3) and never run waterless.
     pub fn executable_wave1(&self) -> bool {
@@ -90,16 +120,14 @@ impl Recipe {
 
     /// Aggregate the item inputs per id (repeated ids combine): the capacity
     /// and conservation rule works on aggregated demands, never on positional
-    /// slots.
-    pub fn aggregated_inputs(&self) -> Vec<(u16, u32)> {
-        let mut out: Vec<(u16, u32)> = Vec::new();
-        for slot in self.inputs.iter().filter(|s| s.is_used()) {
-            match out.iter_mut().find(|(id, _)| *id == slot.item) {
-                Some(entry) => entry.1 += slot.count as u32,
-                None => out.push((slot.item, slot.count as u32)),
-            }
-        }
-        out
+    /// slots. Precomputed at construction — no per-call allocation.
+    pub fn aggregated_inputs(&self) -> &[(u16, u32)] {
+        &self.aggregated_inputs
+    }
+
+    /// Aggregate the item outputs per id, mirroring aggregated_inputs.
+    pub fn aggregated_outputs(&self) -> &[(u16, u32)] {
+        &self.aggregated_outputs
     }
 
     /// The bounded 4-entry payload view of the inputs (None = the recipe
@@ -112,6 +140,17 @@ impl Recipe {
     pub fn payload_outputs(&self) -> Option<[(u16, u16); PAYLOAD_SLOTS]> {
         payload_view(&self.outputs)
     }
+}
+
+fn aggregate_slots(slots: &[RecipeSlot]) -> Vec<(u16, u32)> {
+    let mut out: Vec<(u16, u32)> = Vec::new();
+    for slot in slots.iter().filter(|s| s.is_used()) {
+        match out.iter_mut().find(|(id, _)| *id == slot.item) {
+            Some(entry) => entry.1 += slot.count as u32,
+            None => out.push((slot.item, slot.count as u32)),
+        }
+    }
+    out
 }
 
 fn payload_view(slots: &[RecipeSlot]) -> Option<[(u16, u16); PAYLOAD_SLOTS]> {
@@ -136,6 +175,10 @@ pub struct RecipeRegistry {
     /// The recipes in registration order (the published id order).
     recipes: Vec<Recipe>,
     by_id: HashMap<u16, usize>,
+    /// Purifier auto-detection index: input item -> recipe id, for the
+    /// single-input purification recipes (first registered wins, mirroring
+    /// the linear scan this index replaces).
+    purifier_by_input: HashMap<u16, u16>,
 }
 
 impl RecipeRegistry {
@@ -159,11 +202,35 @@ impl RecipeRegistry {
             }
             by_id.insert(recipe.id, index);
         }
-        Ok(Self { recipes, by_id })
+        let mut purifier_by_input = HashMap::new();
+        for recipe in &recipes {
+            if recipe.machine_type == MachineType::Purifier
+                && recipe.inputs.len() == 1
+                && recipe.inputs[0].is_used()
+            {
+                purifier_by_input
+                    .entry(recipe.inputs[0].item)
+                    .or_insert(recipe.id);
+            }
+        }
+        Ok(Self {
+            recipes,
+            by_id,
+            purifier_by_input,
+        })
     }
 
     pub fn get(&self, id: u16) -> Option<&Recipe> {
         self.by_id.get(&id).map(|&i| &self.recipes[i])
+    }
+
+    /// The purifier recipe auto-detected for a raw input item (single-input
+    /// purification recipes only). `None` for items the purifier does not
+    /// refine — the machine blocks instead of guessing.
+    pub fn purifier_recipe_for(&self, item: u16) -> Option<&Recipe> {
+        self.purifier_by_input
+            .get(&item)
+            .and_then(|&id| self.get(id))
     }
 
     /// The recipes in registration order (ids ascending by construction).

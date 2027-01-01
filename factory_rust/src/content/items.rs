@@ -46,31 +46,52 @@ pub struct ToolSpec {
 /// renders the item definition's description, multi-line — the registration
 /// composes `display_name + "\n" + lore` so the tooltip shows the name on
 /// the first line and the description below. Empty lore keeps the plain
-/// display name. Extend this table to describe more items.
-pub fn item_lore(name: &str) -> &'static str {
+/// display name. Fuel lines take their joule value from the sim's fuel
+/// table — a hardcoded number drifts on every rebalance (the 2026-12-31 x5
+/// rebalance left all seven fuel lores 5x off).
+pub fn item_lore(name: &str) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
     match name {
-        "factuanti:coal" => "Fuel (100 J) — purified coal concentrate, the generator's dense fuel.",
-        "factuanti:wood" => {
-            "Fuel (15 J) — raw wood, hand-chopped fuel and the first pickaxe material."
-        }
-        "factuanti:charcoal" => "Fuel (50 J) — refined wood fuel, furnace-ready.",
+        "factuanti:coal" => fuel_lore(
+            name,
+            "purified coal concentrate, the generator's dense fuel.",
+        ),
+        "factuanti:wood" => fuel_lore(
+            name,
+            "raw wood, hand-chopped fuel and the first pickaxe material.",
+        ),
+        "factuanti:charcoal" => fuel_lore(name, "refined wood fuel, furnace-ready."),
         "factuanti:raw_coal_impure" => {
-            "Fuel (25 J) — impure-grade raw coal; purify it into concentrate."
+            fuel_lore(name, "impure-grade raw coal; purify it into concentrate.")
         }
         "factuanti:raw_coal_normal" => {
-            "Fuel (50 J) — normal-grade raw coal; purify it into concentrate."
+            fuel_lore(name, "normal-grade raw coal; purify it into concentrate.")
         }
         "factuanti:raw_coal_rich" => {
-            "Fuel (75 J) — rich-grade raw coal; purify it into concentrate."
+            fuel_lore(name, "rich-grade raw coal; purify it into concentrate.")
         }
         "factuanti:raw_coal_pure" => {
-            "Fuel (100 J) — pure-grade raw coal; purify it into concentrate."
+            fuel_lore(name, "pure-grade raw coal; purify it into concentrate.")
         }
-        "factuanti:stone" => "Basic building and machine block.",
-        "factuanti:raw_iron_ore_impure" => "Impure-grade raw iron ore — purify it before smelting.",
-        "factuanti:iron_ore" => "Purified iron concentrate — the furnace smelts it into ingots.",
-        _ => "",
+        "factuanti:stone" => Cow::Borrowed("Basic building and machine block."),
+        "factuanti:raw_iron_ore_impure" => {
+            Cow::Borrowed("Impure-grade raw iron ore — purify it before smelting.")
+        }
+        "factuanti:iron_ore" => {
+            Cow::Borrowed("Purified iron concentrate — the furnace smelts it into ingots.")
+        }
+        _ => Cow::Borrowed(""),
     }
+}
+
+/// A fuel lore line whose joule value comes from the sim's fuel table (the
+/// single source of truth for burn values).
+fn fuel_lore(name: &str, flavor: &'static str) -> std::borrow::Cow<'static, str> {
+    let id = crate::content::item_registry().name_to_id(name);
+    std::borrow::Cow::Owned(format!(
+        "Fuel ({} J) — {flavor}",
+        crate::sim::fuel_joules(id)
+    ))
 }
 
 pub fn tool_spec(name: &str) -> Option<ToolSpec> {
@@ -238,15 +259,15 @@ impl ItemRegistry {
                 stack_max: 999,
                 tier: 1,
             },
+            // Tier 2: steel, limestone and silica chains
             GameItem {
                 id: 26,
                 name: "factuanti:steel_ingot",
                 display_name: "Steel Ingot",
                 texture: "factuanti_item_steel_ingot.png",
                 stack_max: 999,
-                tier: 1,
+                tier: 2,
             },
-            // Tier 2: limestone and silica chains
             GameItem {
                 id: 30,
                 name: "factuanti:lime",
@@ -827,6 +848,28 @@ impl ItemRegistry {
         let mut entries: Vec<&GameItem> = self.items.iter().collect();
         entries.sort_by_key(|i| i.id);
         entries
+    }
+
+    /// Dropdown selection (1-based, 1 = None) -> item id, through the
+    /// registry sorted order. Single source of truth shared by the
+    /// formspec builder and the submit parser (F03 §4).
+    pub fn dropdown_selection_to_id(&self, selection: u32) -> Option<u16> {
+        if selection < 2 {
+            return None;
+        }
+        self.sorted_entries()
+            .get(selection as usize - 2)
+            .map(|e| e.id)
+    }
+
+    /// Item id -> dropdown selection (1-based, 1 = None). Inverse of
+    /// [`ItemRegistry::dropdown_selection_to_id`]; `None` when the id is
+    /// absent from the registry.
+    pub fn dropdown_index_of(&self, item_id: u16) -> Option<u32> {
+        self.sorted_entries()
+            .iter()
+            .position(|e| e.id == item_id)
+            .map(|i| i as u32 + 2)
     }
 }
 

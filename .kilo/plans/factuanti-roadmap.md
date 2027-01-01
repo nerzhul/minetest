@@ -1,22 +1,24 @@
 # Factuanti — Global Roadmap (single actionable plan)
 
-**Status:** IN PROGRESS. **Consolidated and re-prioritized:** 2026-12-27; **working-tree
-re-checked and the priority matrix added:** 2026-12-28; **post-T0.3 cleanup — completed work
-compressed to records, matrix re-prioritized:** 2026-12-29; **inventory authority migration
-complete (Rust sole decider for container + player inventory content; Lua inventory surface
-removed; stock games removed):** 2026-12-30. The immediate goal is the
+**Status:** IN PROGRESS. Consolidated 2026-12-27; matrix added 2026-12-28; post-T0.3 cleanup
+2026-12-29; inventory authority migration complete 2026-12-30; **architecture remediation
+sessions 1–4 landed 2027-01-01 (uncommitted working tree) — backlog in
+`factuanti-architecture-remediation.md` §2**. The immediate goal remains the
 **human-testable Tier 0 / P0 Survival session** — T0.4 is the sole remaining Tier-0 step. This
-file is the only actionable backlog; the former early-game, steam-slice, WP3-T2 and guidance
-remaining-work lists are merged here.
+file is the feature/gameplay backlog and the status authority; the architecture migration
+backlog (D1 single-writer, D2 RON) lives in `factuanti-architecture-remediation.md`.
 
-**Verification baseline (2026-12-30, working tree post-inventory-migration):** Rust
-`cargo fmt`/`build --all-targets`/`clippy` zero warnings, **485/485 tests passed**,
-`cargo audit` rc=0; `factuantiserver`, `factuanti_e2e_driver` and `factuanti` build without
-warnings. Catch2: `[factuanti]` 49 cases 41/8 and `[factuanti_e2e]` 19 cases 9/10 — both
-failure sets are the documented F11 recipe-drift baseline. Tier-2 harness: **spike-place,
-cycle, drop-pickup and tier0-survival PASS**. `f11_chains` stalled at gold_wire=0 in the
-2026-12-30 runs (the documented intermittent stall family — S1). **The human Tier 0 run
-(T0.4) is the sole open Tier-0 gate.**
+**Verification baseline (2027-01-01, post-remediation working tree):** Rust
+`cargo fmt`/`build --all-targets`/`clippy` zero warnings, **549/549 tests passed** (debug +
+release), `cargo audit` rc=0; `factuantiserver` and `factuanti_e2e_driver` rebuilt
+warning-free. Catch2: `[factuanti]` 51 cases 42/9 and `[factuanti_e2e]` 19 cases 9/10 — the
+documented F11 recipe-drift baseline family (grew by one `[factuanti]` failure after the T6
+steel-recipe move; owner content-vs-tests decision pending, remediation §2.2). Live e2e:
+**`f11_chains` PASS 2027-01-01** (steel_conserved=1, wafers=2, circuits=1, gold_wire=2,
+milestones M0,M2,M1,M3 — the session-4 scenario earns M2 before the steel chain after the
+steel + furnace_mk2 tier move); `spike` + `cycle` PASS (session 3). Not re-run against the
+current tree: `tier0_survival`, `survival_bootstrap` (last PASS 2026-12-29), `drop-pickup`,
+`steam_slice`, `f10_gates`. **The human Tier 0 run (T0.4) is the sole open Tier-0 gate.**
 
 ---
 
@@ -25,12 +27,12 @@ cycle, drop-pickup and tier0-survival PASS**. `f11_chains` stalled at gold_wire=
 | Document | Role | Status |
 |---|---|---|
 | **`factuanti-roadmap.md`** (this file) | Current status, priorities, increments, contracts and acceptance gates | **LIVE — start here** |
+| `factuanti-architecture-remediation.md` | Architecture migration backlog (D1 single-writer, D2 RON) + completed-work record | **ACTIVE — sessions 1–4 landed 2027-01-01; remaining work in its §2** |
 | `inventory-rust-authority.md` | Inventory authority migration record (A1–A3 landed) | **COMPLETE 2026-12-30** — compact record; contracts live in §7.3 |
 | `factuanti-11a-implementation-foundation.md` | Design reference F01–F09: ABI, storage, transaction contracts and tests | Reference; its status banners are historical |
 | `factuanti-11b-implementation-content.md` | Design reference F10–F19; F27/F28 sections pending | Reference; its status banners are historical |
 | `factuanti-11c-implementation-world-systems.md` | Design reference F20–F26; F26 section pending | Reference; its status banners are historical |
 | `factuanti-guidance-hud.md` | Design reference for phases, HUDs, feats and machine ownership/access | Reference; no separate backlog |
-| `factuanti-sounds.md` | Sounds wave: design reference + work spec (29 synthesized assets, ABI sound fields, per-material assignment) | Reference; S1–S5 landed 2026-12-30 (human in-game sound pass pending, SURVIVAL.md §7); S6 (pitch jitter) open |
 | `factuanti-09-ffi-reference.md` | FFI/API reference | Living reference; E5 sync debt is explicit in its header |
 | `factuanti-10-code-reference.md` | C++/engine integration reference | Living reference; E5 sync debt is explicit in its header |
 | `games/factuanti/SURVIVAL.md` | Click-by-click player guide and human-run checklist | Player documentation; update with each playable increment |
@@ -107,7 +109,7 @@ robot, remote Moon, or true separate dimension.
 
 ---
 
-## 3. Verified status (audit 2026-12-27)
+## 3. Verified status (audit 2027-01-01)
 
 ### 3.1 Landed — do not redo
 
@@ -136,40 +138,47 @@ robot, remote Moon, or true separate dimension.
   Q1-hook MoveSomewhere crash fix (`e8758b2cf`); the native `/guide` + `/factuanti_tech` chat
   ordering ahead of the builtin handler, the observed-gain tier0 wood accounting and the harness
   skip-path guards (`4d8d5bd95`). Findings and fix records: §3.6–§3.7.
+- **Architecture remediation (sessions 1–4, 2027-01-01, uncommitted working tree):** phase-0
+  regression tests + the T6 FurnaceMk2 content move; FFI safety hardening; persistence
+  crash-safety + recovery hardening; phase-2 remainder + phase-3 core; session-3 category-A
+  items; the session-4 owner tier move (steel_ingot + furnace_mk2 → tier 2) with the
+  `f11_chains` M2 phase and two live-run bug fixes (`factory_add_machine` missing the
+  `FurnaceMk2 = 10` arm; driver NODEDEF list missing `factuanti:furnace_mk2`). Record:
+  `factuanti-architecture-remediation.md` §4.
 
 ### 3.2 Evidence and honest gaps
 
 | Area | Current evidence | Not proven / current gap |
 |---|---|---|
-| Rust | `cd factory_rust && cargo test`: **416 passed** (2026-12-29); `fmt`/`clippy`/`audit` clean | Rust checks must be rerun after each increment |
-| C++ | `factuantiserver`, `factuanti_e2e_driver`, `factuanti` rebuilt warning-free (2026-12-29) | — |
-| Stock-protocol E2E | **`tier0_survival` PASS recorded twice 2026-12-29** (fresh v6 world, seed 777, no `/give`; step-1b chat commands + observed-gain accounting); `spike`+`cycle` green in the same runs; post-Q1-fix full-suite rerun (2026-12-29): **`survival_bootstrap` PASS (250 s)** — unblocked by the §3.6.1 crash fix — and **`f11_chains` PASS (135 s, milestones M0,M1,M3)** | `survival_automation` still red — the pre-existing "no buildable train geometry" signature (identical to the 2026-12-27T19:00Z rows; it `/giveme`s its components and never crafts, so the Q1 crash is not its cause) → S0. The f11 M3 stall did not reproduce in the 2026-12-29 run — intermittent; S1 stays open until the focused tests land |
+| Rust | `cd factory_rust && cargo test`: **549 passed** (2027-01-01, debug + release); `fmt`/`clippy`/`audit` clean | Rust checks must be rerun after each increment |
+| C++ | `factuantiserver`, `factuanti_e2e_driver` rebuilt warning-free (2027-01-01); Catch2 `[factuanti]` 51 cases 42/9, `[factuanti_e2e]` 19 cases 9/10 (recipe-drift baseline family, owner decision pending) | Catch2 stale recipe expectations need the owner content-vs-tests decision (remediation §2.2) |
+| Stock-protocol E2E | **`f11_chains` PASS 2027-01-01** (146 s, steel_conserved=1, wafers=2, circuits=1, gold_wire=2, milestones M0,M2,M1,M3 — session-4 scenario earns M2 before the steel chain); `spike`+`cycle` PASS (session 3, 2027-01-01); earlier records: `tier0_survival` PASS twice 2026-12-29, `survival_bootstrap` PASS (250 s) 2026-12-29, `f11_chains` PASS (135 s, M0,M1,M3) 2026-12-29 | Not re-run against the current tree: `tier0_survival`, `survival_bootstrap`, `drop-pickup`, `steam_slice`, `f10_gates`. `survival_automation` still red — the pre-existing "no buildable train geometry" signature → S0. The recipe-switch stall family (solar/processor rows) stays open → S1 |
 | Guidance | `tier0_survival` asserts the exact P0 join text, the P0→P1 phase switch, the P0 feat lines and the `/guide` reopen (2026-12-29) | Non-Tier-0 phase-change, quest-recap and ownership/access rows are not content-verified → E4 |
 | Human acceptance | `SURVIVAL.md` and a throwaway v6 testworld exist | No recorded human Tier 0 run; no human steam run |
 | Scale/soak | Micro-benchmarks and append-path measurements exist | Real-disk/integration targets, representative scale and 72-hour soak remain |
 
-> Gaps closed by T0.0–T0.2 (2026-12-28) and T0.3 + §3.6–§3.7 (2026-12-29): FFI NUL-termination +
-> bounded ownership, the zero-warning rebuilds, the `tier0_survival` E2E (exact join text, chat
-> commands, conservation) and green `spike`+`cycle`. Still open: the human Tier 0 run (T0.4), the
-> E4 guidance content rows and scale/soak.
+> Gaps closed by T0.0–T0.2 (2026-12-28), T0.3 + §3.6–§3.7 (2026-12-29) and the remediation
+> sessions 1–4 (2027-01-01): FFI NUL-termination + bounded ownership, the zero-warning rebuilds,
+> the `tier0_survival` E2E, green `spike`+`cycle`, the FFI-safety + persistence crash-safety
+> hardening, and the live `f11_chains` PASS with the mk2 live-registration fix. Still open: the
+> human Tier 0 run (T0.4), the E4 guidance content rows, the recipe-switch stall family (S1),
+> the E6 wording decision and scale/soak.
 
 ### 3.3 Blockers at audited HEAD (resolved — record)
 
-The 2026-12-27 audit found four blockers: FFI memory safety (non-NUL guidance pods + per-call
+The 2026-12-27 audit found four blockers — FFI memory safety (non-NUL guidance pods + per-call
 leaks), the P0/P1 guidance mismatch, silent craft/placement/dig refusals and `SURVIVAL.md`
 drift. All four were resolved by T0.0–T0.2 (2026-12-28: bounded FFI arenas + fail-closed
 boundaries; the P0 order `wood → wooden pickaxe → stone → coal/M0` + refusal feedback; Tier-0
-checklist honesty) and verified. The re-check record and the user decisions are §3.4.
+checklist honesty) and verified. Details in git history (`3b46ce038`, `f9a1cd9c3`).
 
 ### 3.4 Working-tree re-check (2026-12-28 — record)
 
-A pre-T0.0 re-check (HEAD `0fda5e8c3` + uncommitted edits, 2026-12-27) found three deviations,
-resolved by two user decisions the working tree was brought in line to: **(1)** guidance pods
-use bounded reuse/destruction — no per-call process-lifetime leak is allowed; **(2)** the P0
-objective order is `wood → wooden pickaxe → stone → coal/M0`, pickaxe before "Mine stone".
-T0.0–T0.2 completed 2026-12-28 and T0.3 on 2026-12-29 (both verified; the pre-existing
-f11/survival shutdown crash is bisect-proven unrelated → S1). **T0.4 remains:** no human run
-is recorded.
+A pre-T0.0 re-check found three deviations, resolved by two user decisions the working tree was
+brought in line to: **(1)** guidance pods use bounded reuse/destruction — no per-call
+process-lifetime leak is allowed; **(2)** the P0 objective order is
+`wood → wooden pickaxe → stone → coal/M0`, pickaxe before "Mine stone". T0.0–T0.3 completed
+2026-12-28/29. **T0.4 remains:** no human run is recorded.
 
 ### 3.5 Consolidated priority and dependency matrix
 
@@ -178,11 +187,11 @@ work specs and done criteria remain in §4/§5. Criticality: **BLOCKER** = Tier 
 acceptance gate; **HIGH** = blocks the next playable milestone or acceptance evidence;
 **MEDIUM** = scheduled debt/decision work; **LOW** = conditional or deferred.
 
-| # | Task | Pri | Criticality | Depends on | Status (2026-12-29) |
+| # | Task | Pri | Criticality | Depends on | Status (2027-01-01) |
 |---|---|---|---|---|---|
 | 1 | T0.4 Record the human Tier 0 run (§8.1 gate) | P0 | BLOCKER | none (T0.0–T0.3 landed) | Not started — the sole remaining Tier-0 gate; `/guide` works for the run (§3.6.2) |
 | 2 | S0 Tier-1 early-game human run (no `/give`) | P1 | HIGH | T0.4 | Not started — the bootstrap E2E PASSes post-fix (§3.6.1); the automation scenario still fails with the pre-existing "no buildable train geometry" signature (repair/replace stays in S0) |
-| 3 | S1 F11 wave-1 proof gaps (solar/processor/circuit stalls, watered-hold) | P1 | HIGH | Tier 0 gate (§4) | Not started — `f11_chains` PASSed the 2026-12-29 rerun (M0,M1,M3); the 2026-12-30 runs stall at gold_wire=0 (the documented intermittent stall family); the focused tests stay in S1 |
+| 3 | S1 F11 wave-1 proof gaps (solar/processor/circuit stalls, watered-hold) | P1 | HIGH | Tier 0 gate (§4) | Partially landed — `f11_chains` PASS 2027-01-01 (M0,M2,M1,M3, gold_wire=2) after the session-4 scenario fix; the recipe-switch stall investigation (solar/processor/advanced-circuit rows are filed as follow-ups in the scenario) and the watered-hold rows stay open |
 | 4 | S2 Tier-1/steam real-path proofs (boiler `MEET_ADDNODE`, craft veto, ids, drill) | P1 | HIGH | S1 | Not started |
 | 5 | S3 Steam scenarios (`steam_slice` hardening + `steam_survival`) | P1 | HIGH | S1, S2, H1 | Not started |
 | 6 | S4 Steam guide section + human steam acceptance | P1 | HIGH | S0, S3 | Not started |
@@ -195,71 +204,37 @@ acceptance gate; **HIGH** = blocks the next playable milestone or acceptance evi
 | 13 | E1 `stack_max` decision + registry forwarding | P2 | MEDIUM | user decision | Not started |
 | 14 | E3 F07/F16 remainders (shared-deposit model) | P2 | MEDIUM | user decision | Not started |
 | 15 | E2 Early-game navigation/pacing | P2 | LOW | T0.4 friction observation (conditional) | Not started |
-| 16 | E5 Living-reference sync (09 FFI / 10 code) | P2 | LOW | T0 + F11 stabilization (S1) | Not started |
+| 16 | E5 Living-reference sync (09 FFI / 10 code) | P2 | LOW | T0 + F11 stabilization (S1) | Not started — debt grew: the references predate the inventory migration (A1–A3), the sounds ABI and the session 1–4 FFI/persistence changes; their headers carry the updated debt note |
 | 17 | World-systems wave: F15 → F20 → F21 → F22/F23, F25, F26 | P1/P2 | MEDIUM | F21 after F20; F21 unlocks fluid F11 recipes; F26 needs natural water (landed) | Not started |
 | 18 | Factory-depth wave: F12 (inserters, underground belts/pipes, belt sorters/mergers/splitters) → F24, F13, F14, F16, F17 | P1/P2 | MEDIUM | F24 after F12; F14 after F21/F25; fluid F11 recipes after F21 | Not started |
 | 19 | Nuclear/fusion/space wave: F18 → F27 → F19; F28 alongside | P1 | MEDIUM | F27 gates F19 (mandatory rocket engine) | Not started |
 | 20 | Hardening/release: scale benchmarks → 72-hour soak → final F01–F28 acceptance | P1 | HIGH | waves 17–19 | Not started |
+| 21 | Architecture remediation (D1 single-writer migration, D2 RON content) | P1/P2 | MEDIUM | owner decisions in remediation §2.3 | Sessions 1–4 landed 2027-01-01 (uncommitted); remaining work in `factuanti-architecture-remediation.md` §2 — D1 migration + D2 not started |
+| 22 | E6 Post-tier-move content wording (P1 "Smelt steel" objective, M0 chat message) | P2 | MEDIUM | session-4 tier move (landed) | Not started — owner decision: reword or re-tier (steel + furnace_mk2 are tier 2; in survival M2 now fires before M1) |
 
 **Critical path to the first human acceptance:** T0.4 → the §8.1 human gate — the sole
 remaining Tier-0 step (T0.0–T0.3 landed 2026-12-28/29: `3b46ce038`, `f9a1cd9c3`, `e8758b2cf`,
 `4d8d5bd95`; findings/fixes §3.6–§3.7).
 
-### 3.6 T0.3 findings and fixes (2026-12-29 — all resolved)
+### 3.6 T0.3 findings and fixes (2026-12-29 — all resolved, record)
 
-Building `tier0_survival` exposed one P0 crash, one integration gap and the harness layout:
+1. **Q1-hook MoveSomewhere OOB crash** — fixed `e8758b2cf` (the hook read `list->getItem(to_i)`
+   after `apply()` had restored `to_i = -1`; fix captures the source stack before `apply`).
+   Proven by `tier0_survival` + the post-fix bootstrap rerun (250 s). The `survival_automation`
+   reds are a separate pre-existing issue ("no buildable train geometry" → S0).
+2. **Builtin chat shadowing of `/factuanti_tech` + `/guide`** — fixed `4d8d5bd95` (the two
+   read-only native commands run before the `on_chat_message` script hook; `/giveme` stays
+   after it). Proven by two recorded PASS runs (`chatcmds=tech+guide`).
+3. **Harness:** dedicated fresh v6 world (seed 777, `FACTUANTI_TIER0_SEED` /
+   `FACTUANTI_SKIP_TIER0` overrides), tier0 server log + panic grep before the shutdown.
 
-1. **Q1-hook MoveSomewhere crash (§3.6.1, FIXED — `e8758b2cf`).** The Q1 quest hook read
-   `list->getItem(ma->to_i)` after `apply()`, but MoveSomewhere resolves its destination inside
-   `apply()` and restores `to_i = -1`: the OOB read segfaulted the server on every shift-move of
-   a crafted result — the stock client's craft-result take, and the true cause of the
-   2026-12-28 bootstrap "wooden pickaxe craft failed" row. Fix: capture the source stack before
-   `apply`, bound the destination read, fire `ItemCrafted` from the captured source. Proven by
-   `tier0_survival` and the post-fix bootstrap rerun (250 s). The `survival_automation` reds are
-   a separate pre-existing issue ("no buildable train geometry" → S0).
-2. **Builtin chat shadowing of the native Factuanti commands (FIXED 2026-12-29 — `4d8d5bd95`).**
-   `builtin/game/chat.lua` eats every `/`-command it does not know ("-!- Invalid command")
-   before `Server::handleChat` reaches the native Factuanti section, so **`/factuanti_tech`
-   and `/guide` were unreachable through the stock chat path** (the native `/giveme` handler
-   stays known-shadowed by the builtin's `/giveme`). `SURVIVAL.md` documents `/guide` as
-   the player-facing guide reopen — it was broken for humans. Fix (native-before-Lua
-   ordering — the first-listed option): the two read-only native commands now run BEFORE the
-   `on_chat_message` script hook in `Server::handleChat`; the builtin stays untouched and
-   `/giveme` stays after the hook, so the `/give`-based scenarios keep the builtin authority
-   and zero scenario behavior changes. Proven end-to-end: `tier0_survival` step 1b asserts
-   both commands through the stock chat path (the tech-tree formspec + the guide-form
-   reopen) — two recorded PASS runs (2026-12-29, `chatcmds=tech+guide`). The ceiling stays
-   proven through the real craft path (the stronger acceptance evidence): the locked-craft
-   refusal at ceiling 0 and the same craft succeeding after M0. `SURVIVAL.md` §8 documents
-   `/guide` as the reopen path.
-3. **Harness additions.** `tier0_survival` runs on a dedicated fresh v6 world (seed 777,
-   `FACTUANTI_TIER0_SEED` override, `FACTUANTI_SKIP_TIER0=1` skips); the tier0 server log is
-   `tests/factuanti_e2e_tier0_server.log` and its panic grep runs before the shutdown (the S1
-   shutdown crash happens after that point, when the cleanup trap kills the server).
+### 3.7 The tier0 wood-conservation race (2026-12-29 — resolved, record)
 
-### 3.7 The tier0 wood-conservation race and the observed-gain accounting (2026-12-29)
-
-The §3.6.2 verification run exposed a **pre-existing scenario race** (not caused by the chat
-fix — the fix changes no inventory state): a trunk drop that lands after its dig's
-`settleWood` window and after the chop loop exits (e.g. during the feat-wait/craft pump)
-enters the inventory uncounted — the player holds 4 wood, the craft consumes 3, and the
-`join + chopped == left + 3` identity fails with `chopped=3 left=1` (the first §3.6.2
-verification run, 2026-12-29). Boundary settling cannot close the class (a landing can occur
-in any window).
-
-Fix: **observed-gain accounting** in the driver — every positive main-list delta across a
-`TOCLIENT_INVENTORY` update accumulates per item name (`m_item_gain_totals`); the server's
-inventory updates are the authoritative item flow, so no pickup can escape the accounting.
-The tier0 wood identity now reads the observed gain (`wood_gained`); the per-dig settle
-windows stay for loop pacing and per-dig attribution. The counter is generic and inert for
-the other scenarios (their accounting is unchanged). Two consecutive `tier0_survival` PASS
-runs recorded (2026-12-29, `wood_gained=3 wood_left=0`). The stone identity does not show
-the race in practice (shaft drops land at the feet); the counter is reusable for it if a
-future run exposes it.
-
-Also fixed in the same increment: `util/test_factuanti_e2e.sh` crashed on its documented
-skip path (`FACTUANTI_SKIP_SURVIVAL=1` plus a failing run → `survival_log: unbound variable`
-under `set -u`); the failure-report block now guards `${tier0_log:-}`/`${survival_log:-}`.
+Late trunk drops could land after their dig's settle window and escape the wood conservation
+identity. Fixed by **observed-gain accounting** in the driver (`m_item_gain_totals` accumulated
+over `TOCLIENT_INVENTORY` deltas — the server inventory updates are the authoritative item
+flow); two consecutive PASS runs recorded (`wood_gained=3 wood_left=0`). The skip-path `set -u`
+crash in `util/test_factuanti_e2e.sh` was fixed in the same increment.
 
 ---
 
@@ -267,23 +242,17 @@ under `set -u`); the failure-report block now guards `${tier0_log:-}`/`${surviva
 
 ### T0.0–T0.2 — Landed (2026-12-28, `3b46ce038` + `f9a1cd9c3`)
 
-T0.0 (bounded guidance-FFI arenas + fail-closed boundaries + exact-string/ownership tests),
-T0.1 (P0 order `wood → wooden pickaxe → stone → coal/M0`, craft-table recipe summaries,
-refusal feedback) and T0.2 (`SURVIVAL.md` Tier-0 checklist + honesty) are done and verified —
-the re-check record and the user decisions are §3.4. **The remaining Tier 0 work is T0.4.**
+Bounded guidance-FFI arenas + fail-closed boundaries + exact-string/ownership tests (T0.0),
+P0 order `wood → wooden pickaxe → stone → coal/M0` + craft-table summaries + refusal feedback
+(T0.1), `SURVIVAL.md` Tier-0 checklist honesty (T0.2). **The remaining Tier 0 work is T0.4.**
 
 ### T0.3 — Landed (2026-12-29, `e8758b2cf` + `4d8d5bd95`)
 
-`tier0_survival` (in `src/test/factuanti_e2e_driver.cpp`, wired into
-`util/test_factuanti_e2e.sh` on a dedicated fresh v6 world, seed 777) automates the Tier-0
-checklist with NO `/give`, NO creative and NO direct FFI: the exact P0 join text (guide form +
-both HUDs), the step-1b chat-command reachability (§3.6.2), the bare-hand stone/ore refusals,
-the wood → pickaxe → stone loop, the bounded descent with the wood/stone conservation
-identities, and M0 → ceiling 1 → phase P1 with the locked-craft probe. It uncovered and drove
-the fixes recorded in §3.6 (Q1-hook crash) and §3.7 (wood-conservation race). **Evidence:**
-PASS recorded twice (2026-12-29; `wood_gained=3 wood_left=0 ... chatcmds=tech+guide ...
-ceiling=1 phase=P1 furnace=1`), `spike`+`cycle` green in the same runs. The scenario stops at
-M0 — smelting and automation belong to the Tier-1 scenarios.
+`tier0_survival` automates the Tier-0 checklist with NO `/give`, NO creative and NO direct
+FFI: exact P0 join text, step-1b chat-command reachability, bare-hand stone/ore refusals, the
+wood → pickaxe → stone loop with conservation identities, and M0 → ceiling 1 → phase P1.
+PASS recorded twice (2026-12-29); findings/fixes §3.6–§3.7. **The remaining Tier 0 work is
+T0.4.**
 
 ### T0.4 — Record the human Tier 0 run
 
@@ -318,6 +287,10 @@ references remain stable; this section is the sole remaining-work list.
 2. **S1 — Close F11 wave-1 proof gaps.** Investigate and fix the solar-panel/processor/
    advanced-circuit recipe-switch stalls and the concrete watered-hold driver instability from
    `f11_chains`; distinguish driver synchronization bugs from Rust rule bugs with focused tests.
+   Status 2027-01-01: `f11_chains` PASSes live (session 4) with the steel/wafer/circuit/
+   gold-wire rows executed; the recipe-switch stall investigation (the solar/processor/
+   advanced-circuit rows are filed as follow-ups inside the scenario) and the watered-hold
+   rows remain open.
 3. **S2 — Complete the Tier-1/steam real-path proofs.** Re-grep first, then prove only the missing rows:
    boiler through real `MEET_ADDNODE` exactly once with idempotent metadata and in-game coal
    consumption; real craft veto; node-backed id round-trips; drill/formspec/cycle with raw ore and
@@ -379,7 +352,15 @@ the legacy-world behavior matches an explicit user-approved contract.
 5. **E5 — Synchronize the living references:** update `factuanti-09-ffi-reference.md` for F11 and
    the guidance/ownership FFI surface, and `factuanti-10-code-reference.md` for current enforcement,
    early-game and guidance hooks. Add the F26/F27/F28 design sections when those waves are
-   scheduled; until then, roadmap §3 is the status authority.
+   scheduled; until then, roadmap §3 is the status authority. Scope note 2027-01-01: the debt
+   now also covers the inventory migration (A1–A3), the sounds ABI and the session 1–4
+   FFI/persistence changes.
+6. **E6 — Post-tier-move content wording (new, session 4):** the P1 guidance objective
+   "Smelt steel" (`guidance.rs` PHASE_OBJECTIVES) and the M0 chat message ("You can now build
+   steam power: pump + pipes + boiler + steam turbine") promise steel/steam at ceiling 1, but
+   the steam_turbine craft needs tier-2 steel (steel_ingot + furnace_mk2 moved to tier 2 by
+   owner decision, session 4) — in survival M2 (Electrification) now fires before M1. Reword
+   the objective/message or re-tier the content; owner decision.
 
 ### P2-B — Approved long-term waves
 
@@ -410,16 +391,16 @@ the approved F01–F28 pack.
 | ID | Feature | Pri | Current status | Next work |
 |---|---|---|---|---|
 | F01 | Native node placement and prediction | P0 | Core and real placement paths landed | Missing real-path rows in S2 |
-| F02 | Formspec/command security | P0 | Steps 1–6 + the generic command transport landed; the legacy per-command paths are removed (3a) | — |
+| F02 | Formspec/command security | P0 | Steps 1–6 + the generic command transport landed; the legacy per-command paths are removed (3a); session-2 FFI hardening (catch_unwind on every entry, `slice_or_empty`, fail-closed null checks) | — |
 | F03 | Sparse IDs and unified registry | P0 | Core and registry round-trip landed | Node-backed edge proofs in S2 |
-| F04 | Stack/container/batch/generation integrity | P0 | Steps 1/3/4/9–13 landed; step 2 unblocked | H1 |
+| F04 | Stack/container/batch/generation integrity | P0 | Steps 1/3/4/9–13 landed; step 2 unblocked; session-2 generation-bump discipline on every machine mutation | H1 |
 | F05 | Boiler dual registration and fueled generator | P0 | Rust and generator paths landed | Boiler real `MEET_ADDNODE` proof in S2 |
 | F06 | Native crafting and survival acquisition | P0 | Full craft set and F10 gating landed | T0.4, then S0/S3/S4 |
 | F07 | Deposit authority and digging | P0 | Manual-dig/drill batch codecs landed | E3 design decisions |
-| F08 | Versioned persistence and journal | P0 | Core lifecycle landed | H3/H4/H5 |
-| F09 | Stock-client E2E harness | P0 | Tier-1 matrix and Tier-2 driver landed; `tier0_survival` PASS recorded; the drop-pickup row added 2026-12-30 | T0.4, then H1 |
-| F10 | Progression and enforced unlocks | P1 | Rule engine and enforcement landed | Human feedback in T0.1; crash matrix in H3 |
-| F11 | Recipe capacity and production chains | P1 | Wave-1 format/core and partial real-bridge proof landed | S1; fluid execution with F21 |
+| F08 | Versioned persistence and journal | P0 | Core lifecycle + session 2–3 crash-safety/recovery hardening landed (finish_prepared error matching, retention pre-check, atomic `write_anchor`, replay base validation + `base_batch_id` chaining, `truncate_invalid_tail` pre-validation) | H3/H4/H5 |
+| F09 | Stock-client E2E harness | P0 | Tier-1 matrix and Tier-2 driver landed; `tier0_survival` PASS recorded; the drop-pickup row added 2026-12-30; `f11_chains` PASS 2027-01-01 (M0,M2,M1,M3) after the session-4 scenario fix | T0.4, then H1 |
+| F10 | Progression and enforced unlocks | P1 | Rule engine and enforcement landed; session-4 owner tier move (steel_ingot + furnace_mk2 → tier 2; M2 now precedes M1 in survival) | Human feedback in T0.1; crash matrix in H3; E6 wording |
+| F11 | Recipe capacity and production chains | P1 | Wave-1 format/core landed; the mk2 furnace (2x1) landed (T6) with its live-registration bug fixed (session 4); real-bridge rows executed in the session-4 `f11_chains` PASS (steel/wafer/circuit/gold-wire) | S1 (recipe-switch stalls); fluid execution with F21 |
 | F12 | Inserters, underground belts/pipes and belt sorters/mergers/splitters | P1 | Not started; the registered sorter/merger/splitter nodes + WIP logistics path are consolidated per guide 11b §3 | Factory-depth wave |
 | F13 | Machine modules and copy/paste | P1 | Not started | Factory-depth wave |
 | F14 | Valves and power configuration | P1/P2 | Not started | After F21/F25 |
@@ -566,6 +547,8 @@ FACTUANTI_SEED=777 make factuanti-testworld
 
 ## 10. References
 
+- Architecture migration: `factuanti-architecture-remediation.md` (D1/D2 decisions, remaining
+  work §2, completed-work record §4).
 - Design guides: `factuanti-11a-implementation-foundation.md` (F01–F09),
   `factuanti-11b-implementation-content.md` (F10–F19; F27/F28 pending),
   `factuanti-11c-implementation-world-systems.md` (F20–F26; F26 section pending).

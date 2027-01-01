@@ -307,9 +307,9 @@ fn production_credit_attributes_to_the_machine_owner() {
     sim.quest_join_player("alice");
     sim.quest_join_player("bob");
     let pos = BlockPos { x: 0, y: 0, z: 0 };
-    sim.add_machine(pos, MachineType::Furnace);
+    sim.add_machine(pos, MachineType::FurnaceMk2);
     sim.set_machine_owner(pos, "alice");
-    // The steel furnace recipe produces steel_ingot (unlocked first: the
+    // The steel mk2 recipe produces steel_ingot (unlocked first: the
     // steel recipe sits above the ceiling-0 baseline).
     sim.unlock_all_progression();
     let steel = item_id("factuanti:steel_ingot");
@@ -318,9 +318,9 @@ fn production_credit_attributes_to_the_machine_owner() {
         .all()
         .iter()
         .find(|r| {
-            r.machine_type == MachineType::Furnace && r.outputs.iter().any(|o| o.item == steel)
+            r.machine_type == MachineType::FurnaceMk2 && r.outputs.iter().any(|o| o.item == steel)
         })
-        .expect("steel furnace recipe");
+        .expect("steel mk2 recipe");
     sim.set_machine_recipe(pos, recipe.id);
     let machine = sim.machines.get_mut(&pos).expect("machine");
     machine.has_power = true;

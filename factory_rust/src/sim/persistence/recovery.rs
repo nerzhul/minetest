@@ -191,11 +191,16 @@ pub enum RecoveryPlan {
         next_intent_id: u64,
     },
     /// A newer valid primary snapshot sits on an older journal anchor and
-    /// coverage is proven: finish the compaction — install the new anchor
-    /// bound to the primary and retain only the proven later records.
+    /// coverage is proven (no unresolved prepared record, every journal
+    /// record covered by the primary's committed-through batch): finish the
+    /// compaction — install the new anchor bound to the primary. No record
+    /// can be retained across a re-anchor: `record_sha256` covers the header
+    /// (including `previous_record_sha256`), so re-chaining a retained record
+    /// changes its hash and breaks the commit→prepared reference. Records
+    /// above the committed-through batch therefore quarantine instead
+    /// (`AnchorMismatchUnprovable`).
     FinishCompaction {
         snapshot: LoadedSnapshot,
-        retained: Vec<JournalRecordRef>,
         next_intent_id: u64,
     },
     /// The journal's valid tail ends mid-record with no unresolved prepared
@@ -368,11 +373,16 @@ pub fn poststate_manifest(
 /// Replay the committed deltas above a snapshot's committed-through batch
 /// (§6.1 row 1). Each batch's delta comes from its prepared record (the
 /// committed record references it by hash); the delta bytes are verified
-/// against the commit's `rust_delta_sha256` before acceptance.
+/// against the commit's `rust_delta_sha256` before acceptance, and the
+/// prepared record's base plus the delta's own base must agree with the
+/// snapshot being replayed onto (§4.3: "Every prepared record's
+/// base_snapshot_id, Rust delta base, and anchor must agree" — a delta based
+/// on another snapshot could never be applied consistently).
 fn replay_committed_deltas(
     scan: &JournalScan,
-    above_batch: u64,
+    snapshot: &LoadedSnapshot,
 ) -> Result<(Vec<RustDelta>, u64), PersistenceError> {
+    let above_batch = snapshot.committed_through_batch;
     let mut deltas = Vec::new();
     let mut next_intent_id = None;
     let mut batch_ids: Vec<u64> = scan
@@ -385,6 +395,11 @@ fn replay_committed_deltas(
         .collect();
     batch_ids.sort_unstable();
     batch_ids.dedup();
+    // §4.3 chain: each delta builds on the previous committed batch (the
+    // snapshot's committed-through for the first) — a delta based on another
+    // chain, or a gap in the batch sequence, is journal damage, never a
+    // silent mis-apply.
+    let mut expected_base = snapshot.committed_through_batch;
     for batch_id in batch_ids {
         let Some(prepared) = scan.prepared_for(batch_id) else {
             // A committed record without its prepared record: the delta
@@ -392,6 +407,16 @@ fn replay_committed_deltas(
             return Err(PersistenceError::ChecksumMismatch);
         };
         let parts = decode_prepared(prepared)?;
+        // §4.3 base agreement: the prepared record's header base and the
+        // delta's own base must both match the replayed-onto snapshot, and
+        // the delta's base batch must chain from the previous batch.
+        if prepared.header.base_snapshot_id != snapshot.snapshot_id
+            || parts.delta.base_snapshot_id != snapshot.snapshot_id
+            || parts.delta.base_batch_id != expected_base
+        {
+            return Err(PersistenceError::ChecksumMismatch);
+        }
+        expected_base = batch_id;
         let delta_bytes = parts.payload.rust_delta.clone();
         let commit = CommitPayload::from_canonical_bytes(
             scan.committed_for(batch_id)
@@ -616,16 +641,9 @@ pub fn plan_recovery(input: &RecoveryInput) -> RecoveryPlan {
                 .iter()
                 .all(|r| r.header.batch_id <= snapshot.committed_through_batch);
             if unresolved.is_none() && all_covered {
-                let retained: Vec<JournalRecordRef> = scan
-                    .records
-                    .iter()
-                    .filter(|r| r.header.batch_id > snapshot.committed_through_batch)
-                    .cloned()
-                    .collect();
                 let next_intent_id = snapshot.next_intent_id;
                 return RecoveryPlan::FinishCompaction {
                     snapshot,
-                    retained,
                     next_intent_id,
                 };
             }
@@ -649,15 +667,14 @@ pub fn plan_recovery(input: &RecoveryInput) -> RecoveryPlan {
     }
 
     // --- Clean state: load the snapshot + replay committed deltas.
-    let (deltas, replayed_next) =
-        match replay_committed_deltas(&scan, snapshot.committed_through_batch) {
-            Ok(pair) => pair,
-            Err(_) => {
-                return RecoveryPlan::Quarantine {
-                    reason: QuarantineReason::JournalDamaged,
-                }
+    let (deltas, replayed_next) = match replay_committed_deltas(&scan, &snapshot) {
+        Ok(pair) => pair,
+        Err(_) => {
+            return RecoveryPlan::Quarantine {
+                reason: QuarantineReason::JournalDamaged,
             }
-        };
+        }
+    };
     let next_intent_id = snapshot.next_intent_id.max(replayed_next);
     RecoveryPlan::LoadCommitted {
         snapshot,

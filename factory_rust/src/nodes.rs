@@ -138,6 +138,7 @@ fn sound_material(name: &str) -> Option<MatSounds> {
         // Factory machines and logistics
         "factuanti:miner_mk1"
         | "factuanti:furnace_mk1"
+        | "factuanti:furnace_mk2"
         | "factuanti:assembler_mk1"
         | "factuanti:belt_mk1"
         | "factuanti:power_pole"
@@ -267,6 +268,37 @@ pub fn get_node_definitions() -> Vec<NodeDefPod> {
             group_factory_logistics: 0,
             has_inventory: true,
             inventory_input_size: 1,
+            inventory_output_size: 1,
+            has_formspec: true,
+            drop_item_id: -1,
+            ..NodeDefPod::default()
+        },
+        NodeDefPod {
+            name: store_string("factuanti:furnace_mk2"),
+            description: store_string("Furnace MK2"),
+            drawtype: NodeDrawType::Normal,
+            // MK2 reuses the MK1 textures until dedicated art lands.
+            tiles: [
+                tile("factuanti_furnace_top.png"),
+                tile("factuanti_furnace_bottom.png"),
+                tile("factuanti_furnace_side.png"),
+                tile("factuanti_furnace_side.png"),
+                tile("factuanti_furnace_front.png"),
+                tile("factuanti_furnace_side.png"),
+            ],
+            is_ground_content: false,
+            walkable: true,
+            light_propagates: false,
+            light_source: 0,
+            group_cracky: 3,
+            group_crumbly: 0,
+            group_factory_machine: 1,
+            group_factory_belt: 0,
+            group_factory_power: 0,
+            group_factory_fluid: 0,
+            group_factory_logistics: 0,
+            has_inventory: true,
+            inventory_input_size: 2,
             inventory_output_size: 1,
             has_formspec: true,
             drop_item_id: -1,
@@ -1599,5 +1631,75 @@ mod sounds_tests {
         // Sanity: the table covers the game's diggable content (44 nodes,
         // the 5 liquid-drawtype nodes excluded).
         assert!(checked >= 35, "too few diggable nodes checked: {checked}");
+    }
+}
+
+#[cfg(test)]
+mod inventory_fit_tests {
+    use super::*;
+    use crate::content::node_defs::node_registry;
+    use crate::sim::RecipeRegistry;
+    use std::collections::HashMap;
+    use std::ffi::CStr;
+
+    /// T6: every machine node's native inventory must be able to hold the
+    /// recipes of its machine type (distinct inputs/outputs). The sim model
+    /// always has 4 slots; a smaller native list makes recipes silently
+    /// inexecutable (furnace_mk1 had 1 input slot vs the 2-input steel
+    /// recipe).
+    #[test]
+    fn machine_node_inventories_fit_their_recipes() {
+        let recipes = RecipeRegistry::new();
+        let mut need_in: HashMap<u8, usize> = HashMap::new();
+        let mut need_out: HashMap<u8, usize> = HashMap::new();
+        for r in recipes.all() {
+            let key = r.machine_type as u8;
+            let distinct = |slots: &[crate::sim::RecipeSlot]| {
+                slots
+                    .iter()
+                    .filter(|s| s.is_used())
+                    .map(|s| s.item)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            };
+            let di = distinct(&r.inputs);
+            let dout = distinct(&r.outputs);
+            need_in
+                .entry(key)
+                .and_modify(|e| *e = (*e).max(di))
+                .or_insert(di);
+            need_out
+                .entry(key)
+                .and_modify(|e| *e = (*e).max(dout))
+                .or_insert(dout);
+        }
+
+        let mut failures = Vec::new();
+        for pod in get_node_definitions() {
+            let name = unsafe { CStr::from_ptr(pod.name) }.to_str().unwrap();
+            let Some(mt) = node_registry().machine_type(name) else {
+                continue;
+            };
+            let key = mt as u8;
+            let ni = need_in.get(&key).copied().unwrap_or(0);
+            let no = need_out.get(&key).copied().unwrap_or(0);
+            if (pod.inventory_input_size as usize) < ni {
+                failures.push(format!(
+                    "{name} ({mt:?}): input slots {} < recipe needs {ni}",
+                    pod.inventory_input_size
+                ));
+            }
+            if (pod.inventory_output_size as usize) < no {
+                failures.push(format!(
+                    "{name} ({mt:?}): output slots {} < recipe needs {no}",
+                    pod.inventory_output_size
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "machine nodes too small for their recipes:\n{}",
+            failures.join("\n")
+        );
     }
 }

@@ -20,6 +20,13 @@ const PLAYER_DOMAIN: &[u8] = b"factuanti.native.player.v1\0";
 /// Canonical version for both native store classes (§4.4).
 pub const STORE_VERSION: u32 = 1;
 
+/// Current canonical item-metadata layout version (§4.4). Version 0 remains
+/// decodable: legacy producers still emit it (ItemMetadata::default()), and
+/// rejecting it would make their store images unreadable. A future layout
+/// bumps this constant and migrates the producers; anything newer than this
+/// build knows is rejected (fail closed, never parsed as an older layout).
+pub const ITEM_METADATA_VERSION: u32 = 1;
+
 /// Generous writer cap for a single canonical store. Stores live inside a
 /// snapshot (≤32 MiB, §4.1), so this is a safety net; the *reader* enforces the
 /// tight per-entry bounds that matter when parsing untrusted bytes.
@@ -77,6 +84,9 @@ impl ItemMetadata {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PersistenceError> {
         let mut r = LeReader::new(bytes);
         let version = r.read_u32()?;
+        if version > ITEM_METADATA_VERSION {
+            return Err(PersistenceError::BadVersion);
+        }
         let count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
         // Each field needs at least two u32 lengths (8 bytes).
         prevalidate_count(count, 8, r.remaining())?;
@@ -194,6 +204,10 @@ impl MapBlockStore {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PersistenceError> {
         let mut r = LeReader::new(bytes);
         let version = r.read_u32()?;
+        if version != STORE_VERSION {
+            // Fail closed: a newer layout must never parse as v1.
+            return Err(PersistenceError::BadVersion);
+        }
         let node_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
         prevalidate_count(node_count, MAP_NODE_BYTES, r.remaining())?;
         let mut nodes = Vec::with_capacity(node_count);
@@ -317,6 +331,10 @@ impl PlayerStore {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PersistenceError> {
         let mut r = LeReader::new(bytes);
         let version = r.read_u32()?;
+        if version != STORE_VERSION {
+            // Fail closed: a newer layout must never parse as v1.
+            return Err(PersistenceError::BadVersion);
+        }
         let list_count = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
         // Each list needs name_len(4) + list_size(4) + slot_count(4) minimum.
         prevalidate_count(list_count, 12, r.remaining())?;
@@ -488,6 +506,10 @@ impl StoreImageList {
         for _ in 0..count {
             let store_class = r.read_u32()?;
             let store_version = r.read_u32()?;
+            if store_version != STORE_VERSION {
+                // Fail closed: a newer store layout must never parse as v1.
+                return Err(PersistenceError::BadVersion);
+            }
             let key_len = usize::try_from(r.read_u32()?).unwrap_or(usize::MAX);
             let _reserved = r.read_u32()?;
             let key = r.read_vec(key_len)?;
@@ -732,5 +754,76 @@ mod tests {
         let map_h = canonical_store_hash(STORE_CLASS_MAP_BLOCK, b"x").unwrap();
         let player_h = canonical_store_hash(STORE_CLASS_PLAYER, b"x").unwrap();
         assert_ne!(map_h, player_h);
+    }
+
+    #[test]
+    fn item_metadata_rejects_future_version() {
+        // Regression: the version field was read but never validated, so a
+        // future layout would have parsed silently as the current one.
+        let m = meta(&[(b"a", b"1")]);
+        let mut bytes = m.canonical_bytes().unwrap();
+        bytes[0..4].copy_from_slice(&(ITEM_METADATA_VERSION + 1).to_le_bytes());
+        assert_eq!(
+            ItemMetadata::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadVersion)
+        );
+        // Version 0 stays decodable: legacy producers emit it via
+        // ItemMetadata::default(), and rejecting it would make their store
+        // images unreadable.
+        let mut legacy = m.canonical_bytes().unwrap();
+        legacy[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(ItemMetadata::from_canonical_bytes(&legacy).is_ok());
+    }
+
+    #[test]
+    fn map_block_rejects_unknown_version() {
+        let store = MapBlockStore {
+            version: STORE_VERSION,
+            nodes: vec![],
+            metadata: vec![],
+            inventory_lists: vec![],
+        };
+        let mut bytes = store.canonical_bytes().unwrap();
+        bytes[0..4].copy_from_slice(&(STORE_VERSION + 1).to_le_bytes());
+        assert_eq!(
+            MapBlockStore::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadVersion)
+        );
+    }
+
+    #[test]
+    fn player_store_rejects_unknown_version() {
+        let store = PlayerStore {
+            version: STORE_VERSION,
+            touched_lists: vec![],
+        };
+        let mut bytes = store.canonical_bytes().unwrap();
+        bytes[0..4].copy_from_slice(&(STORE_VERSION + 1).to_le_bytes());
+        assert_eq!(
+            PlayerStore::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadVersion)
+        );
+    }
+
+    #[test]
+    fn store_image_list_rejects_unknown_store_version() {
+        let image = StoreImage::new(
+            STORE_CLASS_MAP_BLOCK,
+            STORE_VERSION,
+            vec![1],
+            b"pre".to_vec(),
+            b"post".to_vec(),
+        )
+        .unwrap();
+        let list = StoreImageList {
+            images: vec![image],
+        };
+        let mut bytes = list.canonical_bytes().unwrap();
+        // Entry layout: count(4) then class(4) + version(4) + ...
+        bytes[8..12].copy_from_slice(&(STORE_VERSION + 1).to_le_bytes());
+        assert_eq!(
+            StoreImageList::from_canonical_bytes(&bytes),
+            Err(PersistenceError::BadVersion)
+        );
     }
 }

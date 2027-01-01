@@ -17,6 +17,19 @@ labeled as such.
 **Symbol caveat:** files/symbols marked **new** or **planned** are proposed target names, not claims
 that they exist. Every existing signature must be re-verified against source before implementation.
 
+> **Status update (2027-01-01).** Landed since this guide's last update: F10 rule engine +
+> enforcement (incl. the session-4 owner tier move — steel_ingot + furnace_mk2 → tier 2, M2 now
+> precedes M1 in survival), the F11 wave-1 vector recipe format + the T6 mk2 furnace (2x1) with
+> its live-registration fix, the guidance workstream (phases/feats/ownership), the 2026-12-30
+> inventory migration (A1–A3) and the remediation sessions 1–4. Live evidence: `f11_chains`
+> PASS 2027-01-01 (steel/wafer/circuit/gold-wire rows, milestones M0,M2,M1,M3). Still NOT
+> started per the roadmap feature register: F12–F19 waves (inserters/underground belts, modules,
+> valves, exploration strata, depletion art, stats, nuclear multiblocks, rocket), F27/F28 design
+> sections (still pending in this document), fluid-recipe execution (waits for F21). Suites:
+> Rust **549/549**, Catch2 `[factuanti]` 51 cases 42/9 + `[factuanti_e2e]` 19 cases 9/10.
+> Status authority: `factuanti-roadmap.md` §3–§6; architecture backlog:
+> `factuanti-architecture-remediation.md` §2.
+
 ## 0. Mandatory shared contracts
 
 ### 0.1 Runtime authority, player edits, batches and panics

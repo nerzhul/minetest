@@ -614,7 +614,8 @@ fn build_container_formspec(info: &NodeFactuantiInfo, pos: BlockPos) -> String {
 
 /// Item list for the configuration dropdowns: "None" then the registry
 /// names (pretty: prefix removed, _ -> space). The dropdowns use index mode
-/// (sent value = 1-based selection): 1 = None, k >= 2 -> item_id k-1.
+/// (sent value = 1-based selection): 1 = None, k >= 2 maps through
+/// ItemRegistry::dropdown_selection_to_id (sorted registry order).
 fn item_dropdown_items() -> String {
     let registry = content::item_registry();
     let mut items = String::from("None");
@@ -656,14 +657,21 @@ fn build_sorter_formspec(
         ),
     };
 
-    // Initial dropdown selection (1-based index)
+    // Initial dropdown selection (1-based index): the same sorted-position
+    // mapping the submit path uses (ItemRegistry::dropdown_index_of).
     let mode_init = mode as u8 + 1;
-    let filter_init = |k: usize| -> u8 { allowed.get(k).map(|id| (id + 1) as u8).unwrap_or(1) };
-    let out_init = |k: u8| -> u8 {
+    let registry = content::item_registry();
+    let filter_init = |k: usize| -> u32 {
+        allowed
+            .get(k)
+            .and_then(|id| registry.dropdown_index_of(*id))
+            .unwrap_or(1)
+    };
+    let out_init = |k: u8| -> u32 {
         mapping
             .iter()
             .find(|(_, out)| **out == k)
-            .map(|(item, _)| (*item + 1) as u8)
+            .and_then(|(item, _)| registry.dropdown_index_of(*item))
             .unwrap_or(1)
     };
 
@@ -1203,5 +1211,57 @@ mod tests {
             "button style: {}",
             fs
         );
+    }
+
+    /// Extracts the selected index of a dropdown field from a formspec
+    /// string: `dropdown[...;field;items;selected;true]`.
+    fn dropdown_selected_index(fs: &str, field: &str) -> u32 {
+        let key = format!(";{field};");
+        let start = fs.find(&key).expect("dropdown field present") + key.len();
+        let rest = &fs[start..];
+        let end = rest.find(";true]").expect("dropdown terminator");
+        rest[..end]
+            .rsplit(';')
+            .next()
+            .expect("selected index")
+            .parse()
+            .expect("numeric index")
+    }
+
+    /// T5: the sorter dropdown initial selection must use the same
+    /// sorted-position mapping as the submit path. The old id-based init
+    /// (`(id + 1) as u8`) corrupted the configuration on open + Apply and
+    /// truncated ids >= 256.
+    #[test]
+    fn sorter_dropdown_init_matches_submit_mapping() {
+        use crate::sim::{LogisticsType, SorterMode};
+
+        let mut sim = FactorySim::new(2);
+        let pos = bp(3, 0, 0);
+        sim.add_logistics(pos, LogisticsType::Sorter, 0);
+        // A sparse high id: its sorted position is NOT id + 1.
+        let sparse_id = 200u16; // factuanti:raw_coal_impure
+        sim.get_logistics_mut(pos)
+            .unwrap()
+            .set_sorter_filter(SorterMode::BlockList, vec![sparse_id]);
+
+        let fs = build_node_formspec(&sim, pos, "factuanti:sorter").expect("sorter formspec");
+        let init = dropdown_selected_index(&fs, "filter0");
+
+        let registry = crate::content::item_registry();
+        let sorted = registry.sorted_entries();
+        let expected = sorted
+            .iter()
+            .position(|e| e.id == sparse_id)
+            .map(|i| i as u32 + 2)
+            .expect("item present in registry");
+        assert_eq!(
+            init, expected,
+            "init selection must be the sorted-position index the submit path maps back"
+        );
+
+        // Round-trip through the submit mapping (sorted_entries()[n-2]).
+        let back = sorted.get(init as usize - 2).map(|e| e.id);
+        assert_eq!(back, Some(sparse_id));
     }
 }

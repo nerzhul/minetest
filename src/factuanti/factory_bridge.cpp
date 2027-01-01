@@ -38,7 +38,7 @@ uint8_t machineTypeFromNodeName(const std::string &name)
 	// authority. Exact full-name matching replaces the previous
 	// order-dependent substring matching (which had to test
 	// "electric_furnace" before "furnace"). The registry returns the
-	// MachineType value (0-9), or 255 for a non-machine/unknown node.
+	// MachineType value (0-10), or 255 for a non-machine/unknown node.
 	return factory_node_machine_type(name.c_str());
 }
 

@@ -20,7 +20,7 @@ use super::belt::{machine_input_can_accept, Belt};
 use super::delta::{BeltItem, SimDelta};
 use super::machine::Machine;
 use super::{BeltDirection, BlockPos};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Logistics node type.
 #[repr(C)]
@@ -359,6 +359,7 @@ pub fn tick_logistics(
     logistics: &mut HashMap<BlockPos, LogisticsNode>,
     belts: &mut HashMap<BlockPos, Belt>,
     machines: &mut HashMap<BlockPos, Machine>,
+    container_positions: &HashSet<BlockPos>,
     deltas: &mut Vec<SimDelta>,
 ) {
     // Deterministic order (sorted positions) — reproducible transfers.
@@ -381,6 +382,7 @@ pub fn tick_logistics(
             logistics,
             belts,
             machines,
+            container_positions,
             source_pos,
             item,
             preferred_idx,
@@ -393,10 +395,12 @@ pub fn tick_logistics(
 /// in order: preferred output, then the others (priority or natural order).
 /// If all outputs are blocked: the item returns to the node's buffer
 /// (backpressure — upstream chain blocked by ricochet).
+#[allow(clippy::too_many_arguments)]
 fn resolve_logistics_transfer(
     logistics: &mut HashMap<BlockPos, LogisticsNode>,
     belts: &mut HashMap<BlockPos, Belt>,
     machines: &mut HashMap<BlockPos, Machine>,
+    container_positions: &HashSet<BlockPos>,
     source_pos: BlockPos,
     item: BeltItem,
     preferred_idx: u8,
@@ -482,46 +486,57 @@ fn resolve_logistics_transfer(
                 .get(&target)
                 .is_some_and(|m| machine_input_can_accept(m, item.item_id, item.count));
             if can {
-                // Re-insert into the buffer: the item waits there until the
-                // batch approval removes it. On the (rare) concurrent buffer
-                // saturation the intent is still emitted — the batch removal
-                // then finds nothing to remove (the item already left the
-                // buffer) and a rejection reports the typed outcome instead
-                // of a silent loss.
-                if let Some(node) = logistics.get_mut(&source_pos) {
-                    node.try_input(item);
+                // Re-insert FIRST: the intent is emitted only when the item
+                // is actually back in the buffer (the batch removes it from
+                // there on approval). Emitting the intent while the re-insert
+                // failed would let an approved batch create the item from
+                // nothing — a duplication vector. On saturation no intent is
+                // emitted; the drained item is lost (documented, tracked for
+                // the single-writer rewrite) but never duplicated.
+                let reinserted = logistics
+                    .get_mut(&source_pos)
+                    .is_some_and(|node| node.try_input(item));
+                if reinserted {
+                    deltas.push(SimDelta::transfer_intent(
+                        source_pos,
+                        target,
+                        item.item_id,
+                        item.count,
+                        0, // from: logistics buffer (Rust-only — lists ignored)
+                        0, // to: machine "input" list (first fitting slot)
+                        -1,
+                        -1,
+                    ));
                 }
-                deltas.push(SimDelta::transfer_intent(
-                    source_pos,
-                    target,
-                    item.item_id,
-                    item.count,
-                    0, // from: logistics buffer (Rust-only — lists ignored)
-                    0, // to: machine "input" list (first fitting slot)
-                    -1,
-                    -1,
-                ));
                 return;
             }
             continue; // machine full -> next output
         }
 
-        // Target: chest / other node with an inventory -> typed transfer
-        // intent (F04 step 11): same buffer-wait backpressure as the machine
-        // case; the batch validates the native chest list, applies the
-        // approved move and reports the actual `moved`.
-        deltas.push(SimDelta::transfer_intent(
-            source_pos,
-            target,
-            item.item_id,
-            item.count,
-            0, // from: logistics buffer (Rust-only — lists ignored)
-            1, // to: chest "output" list (first fitting slot)
-            -1,
-            -1,
-        ));
-        if let Some(node) = logistics.get_mut(&source_pos) {
-            node.try_input(item);
+        // Target: known container (chest) -> typed transfer intent (F04
+        // step 11): same buffer-wait backpressure as the machine case; the
+        // batch validates the native chest list, applies the approved move
+        // and reports the actual `moved`. Same rule: intent only when the
+        // re-insert succeeded. An unknown target (stone, air, ...) is a
+        // blocked output: try the next one instead of spamming a refused
+        // operation every tick.
+        if !container_positions.contains(&target) {
+            continue;
+        }
+        let reinserted = logistics
+            .get_mut(&source_pos)
+            .is_some_and(|node| node.try_input(item));
+        if reinserted {
+            deltas.push(SimDelta::transfer_intent(
+                source_pos,
+                target,
+                item.item_id,
+                item.count,
+                0, // from: logistics buffer (Rust-only — lists ignored)
+                1, // to: chest "output" list (first fitting slot)
+                -1,
+                -1,
+            ));
         }
         return;
     }

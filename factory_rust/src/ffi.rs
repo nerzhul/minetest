@@ -198,6 +198,11 @@ pub unsafe extern "C" fn factory_destroy(handle: *mut FactoryHandle) {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        // Fail closed on a foreign/stale pointer instead of freeing it —
+        // every other entry point refuses a bad magic the same way.
+        if (*handle).magic != FACTORY_MAGIC {
+            return;
+        }
         let _ = Box::from_raw(handle);
     }));
 }
@@ -217,17 +222,21 @@ pub unsafe extern "C" fn factory_set_world_seed(handle: *mut FactoryHandle, seed
     if handle.is_null() {
         return;
     }
-    let h = &*handle;
-    if h.magic != FACTORY_MAGIC {
-        return;
-    }
-    h.world_seed.store(seed, Ordering::SeqCst);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let h = &*handle;
+        if h.magic != FACTORY_MAGIC {
+            return;
+        }
+        h.world_seed.store(seed, Ordering::SeqCst);
+    }));
 }
 
 /// Returns a version string. For FFI round-trip tests.
 #[no_mangle]
 pub extern "C" fn factory_version_string() -> *const c_char {
-    c"factory_core 0.2.0".as_ptr()
+    // The fallback is a static empty string, never null: one C++ call site
+    // streams the returned pointer without a null check.
+    catch_unwind(AssertUnwindSafe(|| c"factory_core 0.2.0".as_ptr())).unwrap_or(c"".as_ptr())
 }
 
 // Phase 1 — Node/item registration from Rust
@@ -417,12 +426,60 @@ pub unsafe extern "C" fn factory_add_machine(
         8 => MachineType::Boiler,
         // Phase 6b: purifier (raw ore -> concentrate + gangue).
         9 => MachineType::Purifier,
+        // T6 mk2 furnace — arm value = the MachineType discriminant
+        // (factory_node_registration_info encodes `m as u8`).
+        10 => MachineType::FurnaceMk2,
         _ => return false,
     };
     catch_unwind(AssertUnwindSafe(|| {
         sim.add_machine(BlockPos { x, y, z }, mtype);
     }))
     .is_ok()
+}
+
+#[cfg(test)]
+mod add_machine_tests {
+    use super::*;
+    use crate::sim::BlockPos;
+
+    #[test]
+    fn add_machine_accepts_every_machine_type_discriminant() {
+        // Regression (session 4 live e2e): the u8 match stopped at 9 while
+        // MachineType::FurnaceMk2 = 10, so a placed mk2 node was never
+        // registered in the sim (fallback formspec, refused recipe submit
+        // and inventory moves). The arm values must stay equal to the enum
+        // discriminants — factory_node_registration_info encodes `m as u8`
+        // and the C++ forwards the value here verbatim.
+        let handle = factory_init();
+        assert!(!handle.is_null());
+        let variants = [
+            MachineType::Miner,
+            MachineType::Furnace,
+            MachineType::Assembler,
+            MachineType::Generator,
+            MachineType::ElectricFurnace,
+            MachineType::Mixer,
+            MachineType::Refinery,
+            MachineType::Enricher,
+            MachineType::Boiler,
+            MachineType::Purifier,
+            MachineType::FurnaceMk2,
+        ];
+        for (i, mtype) in variants.iter().enumerate() {
+            let pos = BlockPos {
+                x: i as i16,
+                y: 64,
+                z: 0,
+            };
+            let ok = unsafe { factory_add_machine(handle, pos.x, pos.y, pos.z, *mtype as u8) };
+            assert!(ok, "discriminant {} ({:?}) refused", *mtype as u8, mtype);
+            let h = unsafe { &*handle };
+            let sim = h.sim.lock().unwrap();
+            let machine = sim.get_machine(pos).expect("machine registered");
+            assert_eq!(machine.machine_type, *mtype);
+        }
+        unsafe { factory_destroy(handle) };
+    }
 }
 
 /// Removes a machine from the simulation (node broken).
@@ -529,7 +586,7 @@ pub unsafe extern "C" fn factory_belt_count(handle: *mut FactoryHandle) -> u32 {
     let Some(sim) = sim_lock(handle) else {
         return 0;
     };
-    sim.belt_count() as u32
+    catch_unwind(AssertUnwindSafe(|| sim.belt_count() as u32)).unwrap_or(0)
 }
 
 // Phase 4 — Power grid
@@ -608,7 +665,7 @@ pub unsafe extern "C" fn factory_power_network_count(handle: *mut FactoryHandle)
     let Some(sim) = sim_lock(handle) else {
         return 0;
     };
-    sim.power_network_count() as u32
+    catch_unwind(AssertUnwindSafe(|| sim.power_network_count() as u32)).unwrap_or(0)
 }
 
 /// Number of power nodes in the simulation.
@@ -620,7 +677,7 @@ pub unsafe extern "C" fn factory_power_node_count(handle: *mut FactoryHandle) ->
     let Some(sim) = sim_lock(handle) else {
         return 0;
     };
-    sim.power_node_count() as u32
+    catch_unwind(AssertUnwindSafe(|| sim.power_node_count() as u32)).unwrap_or(0)
 }
 
 /// Benchmark: `count` poles in a line, then measures ONE full network
@@ -718,7 +775,7 @@ pub unsafe extern "C" fn factory_fluid_network_count(handle: *mut FactoryHandle)
     let Some(sim) = sim_lock(handle) else {
         return 0;
     };
-    sim.fluid_network_count() as u32
+    catch_unwind(AssertUnwindSafe(|| sim.fluid_network_count() as u32)).unwrap_or(0)
 }
 
 /// Number of fluid nodes in the simulation.
@@ -730,7 +787,7 @@ pub unsafe extern "C" fn factory_fluid_node_count(handle: *mut FactoryHandle) ->
     let Some(sim) = sim_lock(handle) else {
         return 0;
     };
-    sim.fluid_node_count() as u32
+    catch_unwind(AssertUnwindSafe(|| sim.fluid_node_count() as u32)).unwrap_or(0)
 }
 
 /// Benchmark: `count` fluid nodes (1 pump + pipes in a line, water
@@ -964,7 +1021,7 @@ pub extern "C" fn factory_item_name(item_id: u16) -> *const c_char {
 /// Number of items in the registry (ids 0..count-1).
 #[no_mangle]
 pub extern "C" fn factory_item_count() -> u32 {
-    content::item_registry().len() as u32
+    catch_unwind(AssertUnwindSafe(|| content::item_registry().len() as u32)).unwrap_or(0)
 }
 
 /// Registry id of the item `name` (0 when unknown). The adapter capture path
@@ -992,7 +1049,7 @@ pub unsafe extern "C" fn factory_item_id_from_name(name: *const c_char) -> u16 {
 /// would truncate those high ids.
 #[no_mangle]
 pub extern "C" fn factory_item_id_space() -> u32 {
-    content::item_registry().id_space()
+    catch_unwind(AssertUnwindSafe(|| content::item_registry().id_space())).unwrap_or(0)
 }
 
 /// Stack limit for an item id — the single derived source for adapter
@@ -1001,7 +1058,10 @@ pub extern "C" fn factory_item_id_space() -> u32 {
 /// instead of fabricating one.
 #[no_mangle]
 pub extern "C" fn factory_item_stack_max(id: u16) -> u32 {
-    content::item_registry().stack_max_of(id).unwrap_or(0)
+    catch_unwind(AssertUnwindSafe(|| {
+        content::item_registry().stack_max_of(id).unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 
 // --- F01: node classification registry (Rust is the classification authority) ---
@@ -1020,7 +1080,10 @@ pub unsafe extern "C" fn factory_node_placeable(name: *const c_char) -> bool {
     let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
         return false;
     };
-    content::node_registry().is_placeable(name)
+    catch_unwind(AssertUnwindSafe(|| {
+        content::node_registry().is_placeable(name)
+    }))
+    .unwrap_or(false)
 }
 
 /// Machine type by exact name (F01 `NodeRegistry`) — the replacement for the
@@ -1037,9 +1100,12 @@ pub unsafe extern "C" fn factory_node_machine_type(name: *const c_char) -> u8 {
     let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
         return 255;
     };
-    content::node_registry()
-        .machine_type(name)
-        .map_or(255, |m| m as u8)
+    catch_unwind(AssertUnwindSafe(|| {
+        content::node_registry()
+            .machine_type(name)
+            .map_or(255, |m| m as u8)
+    }))
+    .unwrap_or(255)
 }
 
 /// Full logical-registration info for a node by exact name (F01 step 6 /
@@ -1236,16 +1302,12 @@ fn apply_logistics_config(
     let mut priorities: [u8; 4] = [128, 128, 128, 128];
 
     // F03 §4: dropdown selections map to real item ids through the registry
-    // sorted order (selection 1 = None, k>1 = sorted_entries()[k-2]). This
-    // replaces the former dense-index assumption (id = n-1), which was wrong
-    // for sparse ids and is kept consistent with item_dropdown_items().
-    let sorted = content::item_registry().sorted_entries();
-    let selection_to_id = |n: u32| -> Option<u16> {
-        if n < 2 {
-            return None;
-        }
-        sorted.get(n as usize - 2).map(|e| e.id)
-    };
+    // sorted order (selection 1 = None, k>1 = sorted position + 2) — the
+    // shared ItemRegistry::dropdown_selection_to_id mapping, kept consistent
+    // with the formspec builder. This replaces the former dense-index
+    // assumption (id = n-1), which was wrong for sparse ids.
+    let selection_to_id =
+        |n: u32| -> Option<u16> { content::item_registry().dropdown_selection_to_id(n) };
 
     for line in fields_str.split('\n') {
         let Some(eq) = line.find('=') else { continue };
@@ -1508,15 +1570,11 @@ fn parse_machine_recipe_submit(
 fn parse_logistics_config_submit(pos: BlockPos, fields_str: &str) -> Option<SubmitPoststate> {
     // Stepped priorities (prio0..2 dropdowns): 1..5 → 0/64/128/192/255.
     const PRIO_STEPS: [u8; 5] = [0, 64, 128, 192, 255];
-    // F03 §4: a dropdown selection maps to a real item id through the registry
-    // sorted order (selection 1 = None, k>1 = sorted_entries()[k-2]).
-    let sorted = content::item_registry().sorted_entries();
-    let selection_to_id = |n: u32| -> Option<u16> {
-        if n < 2 {
-            return None;
-        }
-        sorted.get(n as usize - 2).map(|e| e.id)
-    };
+    // F03 §4: a dropdown selection maps to a real item id through the
+    // shared ItemRegistry::dropdown_selection_to_id mapping (selection
+    // 1 = None, k>1 = sorted position + 2).
+    let selection_to_id =
+        |n: u32| -> Option<u16> { content::item_registry().dropdown_selection_to_id(n) };
 
     let mut change = LogisticsConfigChange {
         priorities: [128, 128, 128, 128],
@@ -2648,7 +2706,7 @@ pub unsafe extern "C" fn factory_logistics_count(handle: *mut FactoryHandle) -> 
     let Some(sim) = sim_lock(handle) else {
         return 0;
     };
-    sim.logistics_count() as u32
+    catch_unwind(AssertUnwindSafe(|| sim.logistics_count() as u32)).unwrap_or(0)
 }
 
 /// Configures a sorter's filter. `mode`: 0=PassAll, 1=BlockList, 2=AllowList,
@@ -3028,7 +3086,7 @@ pub unsafe extern "C" fn factory_is_ore_identity(name: *const c_char) -> bool {
     let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
         return false;
     };
-    content::ores::is_ore_identity(name)
+    catch_unwind(AssertUnwindSafe(|| content::ores::is_ore_identity(name))).unwrap_or(false)
 }
 
 /// F07 step 2: derive the native deposit-counter state from the four raw
@@ -3189,7 +3247,7 @@ pub unsafe extern "C" fn factory_ore_initial_amount(name: *const c_char) -> u32 
 /// preflight.
 #[no_mangle]
 pub extern "C" fn factory_ore_manual_dig_units() -> i32 {
-    content::ores::MANUAL_DIG_UNITS
+    catch_unwind(AssertUnwindSafe(|| content::ores::MANUAL_DIG_UNITS)).unwrap_or(0)
 }
 
 /// True when the node name is a Factuanti ore deposit (F07 classification).
@@ -3204,7 +3262,7 @@ pub unsafe extern "C" fn factory_is_ore_node_name(name: *const c_char) -> bool {
     let Ok(name) = std::ffi::CStr::from_ptr(name).to_str() else {
         return false;
     };
-    content::ores::is_ore_node_name(name)
+    catch_unwind(AssertUnwindSafe(|| content::ores::is_ore_node_name(name))).unwrap_or(false)
 }
 
 // === F08 persistence FFI (guarded boundaries, guide 11a §0.3 / F08 §5) =====
@@ -4138,7 +4196,13 @@ pub unsafe extern "C" fn factory_persistence_finish_prepared(handle: *mut Factor
                         bytes: s.bytes.clone(),
                     })
                     .collect();
-                let _ = sim.restore_persistence_sections(&sections);
+                // The commit is already durable at this point: a restore
+                // failure means the simulation diverges from the journal —
+                // report it instead of returning OK silently (same contract
+                // as factory_batch_commit_locked).
+                if sim.restore_persistence_sections(&sections).is_err() {
+                    return PERSIST_STATUS_INTERNAL;
+                }
                 sim.note_intents_completed(commit_spec.next_intent_id);
                 PERSIST_STATUS_OK
             }
@@ -6613,9 +6677,12 @@ pub unsafe extern "C" fn factory_batch_prepare_locked(
 /// every touched store's readback hash verified. Rust durably appends the
 /// committed record, applies the prepared Rust delta, advances the baseline
 /// manifest and the durable high-water, and closes the generation once.
+/// On a commit error the prepared batch stays pending: the caller may retry
+/// the same commit.
 ///
-/// Returns: 0 ok, 1 invalid (unknown/mismatched batch), 2 internal,
-/// 3 read-only, 5 not initialized.
+/// Returns: 0 ok, 1 invalid (unknown/mismatched batch), 2 internal — also
+/// when the durable commit's delta fails to decode/apply (the sim then
+/// diverges from the journal), 3 read-only, 5 not initialized.
 ///
 /// # Safety
 /// `handle` from `factory_init`; `batch_id` from the matching prepare.
@@ -6642,7 +6709,6 @@ pub unsafe extern "C" fn factory_batch_commit_locked(
         if pending.batch_id != batch_id {
             return PERSIST_STATUS_INVALID;
         }
-        let pending = slot.pending.take().expect("checked above");
         // F04 step 11: the reporter slot always reflects THIS commit attempt —
         // a failed commit reports nothing (stale results of a previous batch
         // must never leak into this locked scope).
@@ -6659,26 +6725,38 @@ pub unsafe extern "C" fn factory_batch_commit_locked(
                 Err(_) => return PERSIST_STATUS_INTERNAL,
             },
         };
-        match slot
-            .manager
-            .commit_batch(&commit, pending.generation, pending.base_snapshot_id)
-        {
+        let commit_result =
+            slot.manager
+                .commit_batch(&commit, pending.generation, pending.base_snapshot_id);
+        match commit_result {
             Ok(()) => {
-                // The commit is durable: adopt the poststate manifest and
-                // apply the prepared Rust delta (complete poststates —
-                // idempotent overwrite, never duplication).
+                // The commit is durable: only now is the prepared batch
+                // consumed — on a commit error it stays pending so the caller
+                // can retry (a transient I/O error must not destroy the
+                // prepared batch).
+                let pending = slot.pending.take().expect("checked above");
+                // Adopt the poststate manifest and apply the prepared Rust
+                // delta (complete poststates — idempotent overwrite, never
+                // duplication).
                 slot.manager.set_manifest(pending.poststate_manifest);
-                if let Ok(delta) = RustDelta::from_canonical_bytes(&pending.rust_delta) {
-                    let sections: Vec<SectionData> = delta
-                        .sections
-                        .iter()
-                        .map(|s| SectionData {
-                            section_id: s.section_id,
-                            version: s.version,
-                            bytes: s.bytes.clone(),
-                        })
-                        .collect();
-                    let _ = sim.restore_persistence_sections(&sections);
+                // The commit is already durable: a delta that fails to decode
+                // or apply leaves the sim divergent from the journal, so the
+                // failure is reported instead of returning OK silently.
+                let delta = match RustDelta::from_canonical_bytes(&pending.rust_delta) {
+                    Ok(delta) => delta,
+                    Err(_) => return PERSIST_STATUS_INTERNAL,
+                };
+                let sections: Vec<SectionData> = delta
+                    .sections
+                    .iter()
+                    .map(|s| SectionData {
+                        section_id: s.section_id,
+                        version: s.version,
+                        bytes: s.bytes.clone(),
+                    })
+                    .collect();
+                if sim.restore_persistence_sections(&sections).is_err() {
+                    return PERSIST_STATUS_INTERNAL;
                 }
                 // F02 step 6: apply the logistics sorter/splitter config
                 // changes of the accepted submits inside this locked scope —
@@ -6842,6 +6920,7 @@ pub unsafe extern "C" fn factory_batch_verify_preimages_locked(
 #[cfg(test)]
 mod ffi_persistence_tests {
     use super::*;
+    use crate::sim::persistence::manager::FaultPoint;
     use crate::sim::BlockPos;
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -7182,6 +7261,228 @@ mod ffi_persistence_tests {
             ore_name: ore_name_buf,
             ..Default::default()
         }
+    }
+
+    /// Prepare one cycle-complete batch on a seeded, powered furnace inside
+    /// an open write transaction. Returns the handle and the prepared batch
+    /// id; the caller commits (or faults the commit), then ends the
+    /// transaction and destroys the handle.
+    fn prepare_cycle_batch(world: &TempWorld) -> (*mut FactoryHandle, u64) {
+        let handle = factory_init();
+        init_world(handle, world);
+        let mut out = zeroed::<FactoryRecoverOutPod>();
+        let st =
+            unsafe { factory_persistence_recover(handle, 0, None, std::ptr::null_mut(), &mut out) };
+        assert_eq!(st, PERSIST_STATUS_OK);
+        // Mechanics tests exercise unlocked content (the gates are covered by
+        // the progression tests).
+        {
+            let h = unsafe { &*handle };
+            let mut sim = h.sim.lock().unwrap();
+            sim.unlock_all_progression();
+        }
+        let pos = BlockPos {
+            x: 10,
+            y: 64,
+            z: -20,
+        };
+        let (_recipe_id, input_item, _output_item) = seed_furnace(handle, pos);
+        let key = block_store_key(pos);
+        TEST_STORES.with(|s| {
+            s.borrow_mut().insert(
+                key.clone(),
+                vec![
+                    (
+                        block_store_list_name(pos, "input"),
+                        vec![(0u32, input_item as u32, 1u32)],
+                    ),
+                    (block_store_list_name(pos, "output"), vec![]),
+                ],
+            );
+        });
+        assert!(unsafe { factory_write_transaction_begin(handle) });
+        let ops = [FactoryBatchOpPod {
+            kind: OP_KIND_CYCLE_COMPLETE,
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            ..Default::default()
+        }];
+        let mut writes_buf: [FactoryInvWritePod; 64] = std::array::from_fn(|_| zeroed());
+        let mut stores_buf: [FactoryStoreRefPod; 8] = std::array::from_fn(|_| zeroed());
+        let mut prep = FactoryBatchPrepareOutPod {
+            status: 0,
+            batch_id: 0,
+            prepared_hash: [0; 32],
+            store_count: 0,
+            write_count: 0,
+            stores: stores_buf.as_mut_ptr(),
+            stores_cap: 8,
+            writes: writes_buf.as_mut_ptr(),
+            writes_cap: 64,
+            meta_writes: std::ptr::null_mut(),
+            meta_write_count: 0,
+            meta_writes_cap: 0,
+            player_writes: std::ptr::null_mut(),
+            player_write_count: 0,
+            player_writes_cap: 0,
+            manual_dig_decision: 0,
+            manual_dig_exhausted: 0,
+        };
+        let st = unsafe {
+            factory_batch_prepare_locked(
+                handle,
+                ops.as_ptr(),
+                1,
+                Some(test_provider),
+                std::ptr::null_mut(),
+                &mut prep,
+            )
+        };
+        assert_eq!(st, PREP_STATUS_OK);
+        assert_eq!(prep.status, 0, "the batch applies");
+        (handle, prep.batch_id)
+    }
+
+    #[test]
+    fn failed_commit_keeps_pending_batch_retryable() {
+        // Regression: a transient commit error (I/O) must not destroy the
+        // prepared batch — the caller can retry the same commit.
+        let world = TempWorld::new("commit_retry");
+        let (handle, batch_id) = prepare_cycle_batch(&world);
+        // A stale reporter entry from a previous, undrained commit.
+        {
+            let h = unsafe { &*handle };
+            h.transfer_results
+                .lock()
+                .unwrap()
+                .push(FactoryTransferResultPod {
+                    intent_id: 42,
+                    status: 0,
+                    moved: 1,
+                });
+        }
+        // Arm the test-only fault seam: the commit append fails.
+        {
+            let h = unsafe { &*handle };
+            let mut persistence = h.persistence.lock().unwrap();
+            let slot = persistence.as_mut().unwrap();
+            slot.manager
+                .set_fault_for_test(FaultPoint::CommitAppendFails);
+        }
+        let st = unsafe { factory_batch_commit_locked(handle, batch_id) };
+        assert_eq!(st, PERSIST_STATUS_INTERNAL, "the faulted commit fails");
+        // The prepared batch survives the failed commit (same id pending).
+        {
+            let h = unsafe { &*handle };
+            let persistence = h.persistence.lock().unwrap();
+            let slot = persistence.as_ref().unwrap();
+            assert_eq!(
+                slot.pending.as_ref().map(|p| p.batch_id),
+                Some(batch_id),
+                "a failed commit must not destroy the prepared batch"
+            );
+        }
+        // The reporter slot reflects THIS failed attempt: the stale entry is
+        // cleared, nothing leaks into the locked scope.
+        {
+            let h = unsafe { &*handle };
+            assert!(h.transfer_results.lock().unwrap().is_empty());
+        }
+        // Disarm the commit fault (the setter overwrites the armed point with
+        // a non-commit one) and retry: the same commit now succeeds.
+        {
+            let h = unsafe { &*handle };
+            let mut persistence = h.persistence.lock().unwrap();
+            let slot = persistence.as_mut().unwrap();
+            slot.manager.set_fault_for_test(FaultPoint::CheckpointFails);
+        }
+        let st = unsafe { factory_batch_commit_locked(handle, batch_id) };
+        assert_eq!(st, PERSIST_STATUS_OK, "the retried commit succeeds");
+        {
+            let h = unsafe { &*handle };
+            let persistence = h.persistence.lock().unwrap();
+            let slot = persistence.as_ref().unwrap();
+            assert!(
+                slot.pending.is_none(),
+                "a durable commit consumes the prepared batch"
+            );
+        }
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe { factory_destroy(handle) };
+    }
+
+    #[test]
+    fn commit_reports_error_when_durable_delta_fails_to_decode() {
+        // Regression: after a DURABLE commit, a delta that fails to decode
+        // must surface an error status instead of a silent OK — the sim would
+        // otherwise diverge from the journal invisibly.
+        let world = TempWorld::new("commit_bad_delta");
+        let (handle, batch_id) = prepare_cycle_batch(&world);
+        // Corrupt the stashed delta bytes between prepare and commit.
+        {
+            let h = unsafe { &*handle };
+            let mut persistence = h.persistence.lock().unwrap();
+            let slot = persistence.as_mut().unwrap();
+            let pending = slot.pending.as_mut().unwrap();
+            pending.rust_delta = vec![0xff; 8];
+        }
+        let st = unsafe { factory_batch_commit_locked(handle, batch_id) };
+        assert_eq!(
+            st, PERSIST_STATUS_INTERNAL,
+            "a durable commit whose delta fails to decode must not return OK"
+        );
+        // The commit was durable: the batch is consumed, not left pending.
+        {
+            let h = unsafe { &*handle };
+            let persistence = h.persistence.lock().unwrap();
+            let slot = persistence.as_ref().unwrap();
+            assert!(slot.pending.is_none());
+        }
+        // The committed record landed: no unresolved prepared remains.
+        let journal = std::fs::read(world.path().join("factuanti_journal.log")).unwrap();
+        let scan = super::super::sim::persistence::journal_file::scan_journal(&journal);
+        assert!(scan.unresolved_prepared().is_none());
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe { factory_destroy(handle) };
+    }
+
+    #[test]
+    fn commit_reports_error_when_durable_delta_fails_to_apply() {
+        // Regression: same contract for the apply step — a delta that decodes
+        // but whose section payloads fail to restore must not return OK.
+        let world = TempWorld::new("commit_bad_section");
+        let (handle, batch_id) = prepare_cycle_batch(&world);
+        // Corrupt every section payload inside the stashed delta: the envelope
+        // still decodes, the section restore fails.
+        {
+            let h = unsafe { &*handle };
+            let mut persistence = h.persistence.lock().unwrap();
+            let slot = persistence.as_mut().unwrap();
+            let pending = slot.pending.as_mut().unwrap();
+            let mut delta = RustDelta::from_canonical_bytes(&pending.rust_delta).unwrap();
+            assert!(
+                !delta.sections.is_empty(),
+                "the cycle batch carries sections"
+            );
+            for section in delta.sections.iter_mut() {
+                section.bytes = vec![0xff; 8];
+            }
+            pending.rust_delta = delta.canonical_bytes().unwrap();
+        }
+        let st = unsafe { factory_batch_commit_locked(handle, batch_id) };
+        assert_eq!(
+            st, PERSIST_STATUS_INTERNAL,
+            "a durable commit whose delta fails to apply must not return OK"
+        );
+        {
+            let h = unsafe { &*handle };
+            let persistence = h.persistence.lock().unwrap();
+            let slot = persistence.as_ref().unwrap();
+            assert!(slot.pending.is_none());
+        }
+        assert!(unsafe { factory_write_transaction_end(handle) });
+        unsafe { factory_destroy(handle) };
     }
 
     #[test]
@@ -11046,7 +11347,10 @@ pub unsafe extern "C" fn factory_machine_exists(
     let Some(sim) = sim_lock(handle) else {
         return 0;
     };
-    u8::from(sim.machines.contains_key(&BlockPos { x, y, z }))
+    catch_unwind(AssertUnwindSafe(|| {
+        u8::from(sim.machines.contains_key(&BlockPos { x, y, z }))
+    }))
+    .unwrap_or(0)
 }
 
 // === Guidance guide form: build + submit decision live in Rust ============
@@ -11096,43 +11400,52 @@ pub unsafe extern "C" fn factory_build_guide_formspec(
 /// unknown), 1 = close the window (the "Got it!" button).
 ///
 /// # Safety
-/// `handle` and `player` are accepted but unused (a null handle/player fails
-/// closed). `fields` must be a NUL-terminated C string valid for the call
-/// (null fails closed to 0). Returns by value; nothing is allocated.
+/// `handle` must come from `factory_init()` (null or bad magic fails closed
+/// to 0); `player` is accepted but unused. `fields` must be a NUL-terminated
+/// C string valid for the call (null fails closed to 0). Returns by value;
+/// nothing is allocated.
 #[no_mangle]
 pub unsafe extern "C" fn factory_guide_form_submit(
     handle: *mut FactoryHandle,
     player: *const c_char,
     fields: *const c_char,
 ) -> u8 {
-    let _ = (handle, player);
-    if fields.is_null() {
-        return 0;
-    }
-    let fields = ffi_cstr_to_string(fields);
-    let mut quit = false;
-    let mut gotit = false;
-    for line in fields.split('\n') {
-        if line.is_empty() {
-            continue;
+    catch_unwind(AssertUnwindSafe(|| {
+        // The decision only reads `fields`, but the handle is still validated
+        // like every other entry point: a foreign/stale pointer fails closed.
+        if handle.is_null() || (*handle).magic != FACTORY_MAGIC {
+            return 0;
         }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key == "quit" && value == "true" {
-            quit = true;
+        let _ = player;
+        if fields.is_null() {
+            return 0;
         }
-        if key == "gotit" {
-            gotit = true;
+        let fields = ffi_cstr_to_string(fields);
+        let mut quit = false;
+        let mut gotit = false;
+        for line in fields.split('\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key == "quit" && value == "true" {
+                quit = true;
+            }
+            if key == "gotit" {
+                gotit = true;
+            }
         }
-    }
-    if quit {
-        return 0; // the client already closed it: never resend
-    }
-    if gotit {
-        return 1;
-    }
-    0
+        if quit {
+            return 0; // the client already closed it: never resend
+        }
+        if gotit {
+            return 1;
+        }
+        0
+    }))
+    .unwrap_or(0)
 }
 
 /// The human-readable phase name (guide form + phase HUD share it).
@@ -11143,7 +11456,10 @@ pub unsafe extern "C" fn factory_guide_form_submit(
 /// lifetime: never free it.
 #[no_mangle]
 pub unsafe extern "C" fn factory_phase_name(phase: u8) -> *const c_char {
-    crate::sim::guidance::phase_name_cstr(phase).as_ptr() as *const c_char
+    catch_unwind(AssertUnwindSafe(|| {
+        crate::sim::guidance::phase_name_cstr(phase).as_ptr() as *const c_char
+    }))
+    .unwrap_or(std::ptr::null())
 }
 
 // === Machine ownership + production credit (guidance plan §6-ter) =========
@@ -12389,6 +12705,94 @@ mod player_ffi_tests {
             ));
             assert_eq!(out.status, FACTUANTI_PLAYER_STATUS_INVALID);
             assert!(factory_write_transaction_end(handle));
+            factory_destroy(handle);
+        }
+    }
+}
+
+#[cfg(test)]
+mod ffi_boundary_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// A handle-shaped allocation with a bad magic: stands in for a
+    /// foreign/stale pointer that no entry point may act on. The caller
+    /// reclaims the box after the call — a double-free there would mean the
+    /// entry point freed a pointer it must refuse.
+    fn foreign_handle() -> *mut FactoryHandle {
+        Box::into_raw(Box::new(FactoryHandle {
+            magic: 0xDEAD_BEEF,
+            sim: Mutex::new(FactorySim::new(1)),
+            persistence: Mutex::new(None),
+            write_tx_owner: AtomicU64::new(0),
+            world_seed: AtomicU64::new(WORLD_SEED_UNSET),
+            transfer_results: Mutex::new(Vec::new()),
+        }))
+    }
+
+    #[test]
+    fn destroy_checks_magic_before_freeing() {
+        // Regression: factory_destroy must refuse a foreign pointer instead
+        // of freeing it (every other entry point fails closed on bad magic).
+        unsafe {
+            // Null is a no-op.
+            factory_destroy(std::ptr::null_mut());
+
+            let foreign = foreign_handle();
+            factory_destroy(foreign);
+            let reclaimed = Box::from_raw(foreign);
+            assert_eq!(
+                reclaimed.magic, 0xDEAD_BEEF,
+                "a bad-magic pointer must not be freed"
+            );
+
+            // The accept path: a live handle carries the init magic and is
+            // destroyed (exercised by every test cleanup; the premise is
+            // locked here so the magic gate cannot drift from factory_init).
+            let handle = factory_init();
+            assert!(!handle.is_null());
+            assert_eq!((*handle).magic, FACTORY_MAGIC);
+            factory_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn guide_form_submit_validates_handle() {
+        // Regression: the submit decision must fail closed on a null or
+        // foreign handle instead of ignoring it, while a live handle keeps
+        // deciding from the fields alone.
+        unsafe {
+            let player = CString::new("alice").unwrap();
+            let gotit = CString::new("gotit=true").unwrap();
+            assert_eq!(
+                factory_guide_form_submit(std::ptr::null_mut(), player.as_ptr(), gotit.as_ptr()),
+                0,
+                "a null handle fails closed"
+            );
+
+            let handle = factory_init();
+            assert!(!handle.is_null());
+            assert_eq!(
+                factory_guide_form_submit(handle, player.as_ptr(), gotit.as_ptr()),
+                1,
+                "gotit closes the window"
+            );
+            let quit = CString::new("quit=true\ngotit=true").unwrap();
+            assert_eq!(
+                factory_guide_form_submit(handle, player.as_ptr(), quit.as_ptr()),
+                0,
+                "quit never resends"
+            );
+
+            let foreign = foreign_handle();
+            assert_eq!(
+                factory_guide_form_submit(foreign, player.as_ptr(), gotit.as_ptr()),
+                0,
+                "a bad-magic handle fails closed on the same fields"
+            );
+            let reclaimed = Box::from_raw(foreign);
+            assert_eq!(reclaimed.magic, 0xDEAD_BEEF);
+
             factory_destroy(handle);
         }
     }

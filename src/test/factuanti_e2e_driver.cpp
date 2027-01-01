@@ -1308,7 +1308,7 @@ private:
 			// Record the content ids the scenarios assert on.
 			for (const char *name : {"factuanti:chest",
 					"factuanti:generator_coal", "factuanti:furnace_mk1",
-					"factuanti:purifier_mk1", "factuanti:miner_mk1",
+					"factuanti:furnace_mk2", "factuanti:purifier_mk1", "factuanti:miner_mk1",
 					"factuanti:belt_mk1", "factuanti:stone",
 					"factuanti:dirt", "factuanti:dirt_with_grass",
 					"factuanti:cobble", "factuanti:sand",
@@ -2063,9 +2063,10 @@ private:
 	// cycle-commit holds run through the REAL server/bridge — stock protocol
 	// only (placement confirmations, formspec submits, inventory moves,
 	// digs, node-meta journals). Progression is EARNED by real actions
-	// (M0 coal dig, M1 turbine build, M3 solar build); /giveme is the
-	// documented admin bootstrap for the materials only, never for the
-	// milestones. Rows recorded: steel conservation, the tier-2 assembler
+	// (M0 coal dig, M2 electrification run, M1 turbine build, M3 solar
+	// build); /giveme is the documented admin bootstrap for the materials
+	// only, never for the milestones. Rows recorded: steel conservation,
+	// the tier-2 assembler
 	// chain (wafer -> circuit board -> solar panel), the tier-3 chain (gold
 	// wire -> processor -> advanced circuit), and the concrete holds: the
 	// watered recipe holds at its cycle length (NoInput state, progress at
@@ -2085,6 +2086,7 @@ private:
 				"/giveme factuanti:pickaxe_wood 1",
 				"/giveme factuanti:coal 1600",
 				"/giveme factuanti:iron_ingot 8",
+				"/giveme factuanti:iron_ore 16",
 				"/giveme factuanti:silicon 4",
 				"/giveme factuanti:copper_plate 8",
 				"/giveme factuanti:glass 4",
@@ -2099,6 +2101,7 @@ private:
 				"/giveme factuanti:solar_panel 1",
 				"/giveme factuanti:generator_coal 4",
 				"/giveme factuanti:furnace_mk1 1",
+				"/giveme factuanti:furnace_mk2 1",
 				"/giveme factuanti:assembler_mk1 1",
 				"/giveme factuanti:mixer 1",
 			}) {
@@ -2268,12 +2271,48 @@ private:
 			return fail("f11: M0 (coal discovery) never fired");
 		log("f11: M0 fired — the ceiling lifted to tier 1");
 
+		// --- M2: electrification — earn the tier-2 ceiling by real
+		// production BEFORE the steel chain (owner decision session 4:
+		// steel + furnace_mk2 moved to tier 2). The grid is demand-driven:
+		// a running tier-1 mk1 furnace is what makes the generator produce
+		// (50 EU/tick draw -> 10k EU in ~200 ticks, ~21 coal at 500 EU per
+		// coal). M1 still fires later on the turbine build.
+		v3s16 gen0{}, furn0{};
+		bool m2_placed = false;
+		for (const v3s16 &step : steps5)
+			if (placeStack("factuanti:generator_coal",
+					"factuanti:furnace_mk1", step * 2, &gen0, &furn0)) {
+				m2_placed = true;
+				break;
+			}
+		if (!m2_placed)
+			return fail("f11: no mk1 stack layout around the feet");
+		if (!openForm(gen0) || !openForm(furn0))
+			return fail("f11: the mk1 formspec never arrived");
+		if (!feed(gen0, "factuanti:coal", 100))
+			return fail("f11: the M2 generator never took the coal");
+		// Row 1 of the unlocked-only mk1 list is the iron smelting (first
+		// registered recipe, tier-1 items) at ceiling 1.
+		sendFormspecSubmit(formspecFormname(furn0),
+				{{"recipe_list", "CHG:1"}});
+		if (!feed(furn0, "factuanti:iron_ore", 12))
+			return fail("f11: the M2 iron ore never landed");
+		if (!waitFor([this] { return chatHas("Grid stabilized!"); }, 90000,
+				"M2"))
+			return fail("f11: M2 (electrification) never fired");
+		log("f11: M2 fired — the ceiling lifted to tier 2");
+		// Clear the M2 stack (the dig returns the machine contents) so the
+		// later distance-2 placements (turbine, solar) find a clean ring.
+		if (digNodeAt(furn0, 1100, nullptr, pick) != DigOutcome::Removed ||
+			digNodeAt(gen0, 1100, nullptr, pick) != DigOutcome::Removed)
+			return fail("f11: the M2 stack cleanup dig failed");
+
 		// --- Steel chain: furnace over a generator -----------------------
 		v3s16 gen1{}, furn1{};
 		bool steel_placed = false;
 		for (const v3s16 &step : steps5)
 			if (placeStack("factuanti:generator_coal",
-					"factuanti:furnace_mk1", step, &gen1, &furn1)) {
+					"factuanti:furnace_mk2", step, &gen1, &furn1)) {
 				steel_placed = true;
 				break;
 			}
@@ -2284,7 +2323,7 @@ private:
 		if (!feed(gen1, "factuanti:coal", 400))
 			return fail("f11: the generator never took the coal");
 		sendFormspecSubmit(formspecFormname(furn1),
-				{{"recipe_list", "CHG:5"}}); // steel: furnace row 5
+				{{"recipe_list", "CHG:1"}}); // steel: mk2 furnace row 1 (only recipe)
 		if (!feed(furn1, "factuanti:iron_ingot", 2) ||
 				!feed(furn1, "factuanti:coal", 1))
 			return fail("f11: the steel inputs never landed");
@@ -2309,7 +2348,7 @@ private:
 		if (!waitFor([this] { return chatHas("Steam power online!"); },
 				10000, "M1"))
 			return fail("f11: M1 (steam power) never fired");
-		log("f11: M1 fired — the ceiling lifted to tier 2");
+		log("f11: M1 fired — steam power online (ceiling already 2 via M2)");
 
 		// --- Tier-2 assembler chain: wafer -> circuit -> solar -----------
 		v3s16 gen2{}, asm2{};
@@ -2381,7 +2420,7 @@ private:
 			 << " wafers=" << (wafer_made ? 2 : 0)
 			 << " circuits=" << (circuit_made ? 1 : 0)
 			 << " gold_wire=" << (gold_wire_made ? 2 : 0)
-			 << " milestones=M0,M1,M3";
+			 << " milestones=M0,M2,M1,M3";
 		record(pass, elapsedMsSince(t_start), "f11-chains", detail.str());
 		return pass ? 0 : 1;
 	}

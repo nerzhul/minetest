@@ -6,6 +6,13 @@ player guide landed in `8166861e6`, `98faf93dc` and `0fda5e8c3`. FFI repair and 
 verification are tracked as T0.0–T0.3 and E4 in the roadmap. Where this design and the code
 differ, the code and roadmap win.
 
+**Update 2027-01-01 (session-4 tier move):** steel_ingot + furnace_mk2 moved to tier 2 by owner
+decision, so the P1 « Smelt steel » objective is gated behind **M2** — in survival M2
+(Electrification, 10k EU from a tier-1 generator powering a machine) now fires **before** M1,
+because the steam_turbine craft needs tier-2 steel. The ceiling math (max over completed
+milestones) is unaffected — no deadlock. Rewording the objective/message is roadmap **E6**
+(owner decision); the phase table below is annotated accordingly.
+
 **Goal:** give the player a visible thread from spawn to rocket using only stock-client formspecs,
 chat and HUD packets. Rust owns every piece of guidance state; there is no client change, protocol
 change or game Lua.
@@ -32,7 +39,7 @@ advances only on milestone completion, never on a manual button or chat command.
 | Phase | Entered by | Objectives | Exit |
 |---|---|---|---|
 | P0 Survival | join | Chop wood → craft the wooden pickaxe → mine stone with it → discover coal | M0 |
-| P1 Coal & Tier-1 | M0 | Mine coal; place generator and furnace; smelt a first ingot; smelt steel | M1 |
+| P1 Coal & Tier-1 | M0 | Mine coal; place generator and furnace; smelt a first ingot; smelt steel *(gated behind M2 since the 2027-01-01 tier move — steel is tier 2; roadmap E6)* | M1 *(in survival M2 fires first — the turbine craft needs tier-2 steel)* |
 | P2 Steam | M1 | Pump + pipes + boiler; fuel the boiler; build the steam turbine; supply grid EU | M3 |
 | P3 Solar & electronics | M3 | Produce a circuit board; place a solar panel | M4 |
 | P4 Advanced & nuclear | M4 | Produce a processor; later uranium/nuclear content | F18/F27/F19 sinks |
@@ -51,8 +58,9 @@ objective; the roadmap tracks the current pickaxe and generator/furnace mapping 
 - The C++ bridge consumes guidance/quest deltas and calls native formspec, chat and HUD senders.
   It does not own a second phase or quest authority.
 - Every FFI string must be explicitly NUL-terminated or length-aware, and every returned
-  pod/buffer must have a documented owner and bounded lifetime. T0.0 repairs the current guide,
-  recap and completion-list violations of that contract before human acceptance.
+  pod/buffer must have a documented owner and bounded lifetime. T0.0 repaired the guide,
+  recap and completion-list violations of that contract (2026-12-28); the session-2 FFI
+  hardening pass extended the same discipline to every extern entry.
 
 ## 4. What the player sees
 

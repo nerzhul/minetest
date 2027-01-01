@@ -408,10 +408,12 @@ impl FluidGridManager {
         let network_ids: Vec<u32> = self.networks.keys().copied().collect();
 
         for net_id in network_ids {
-            let members: Vec<BlockPos> = match self.networks.get(&net_id) {
+            let mut members: Vec<BlockPos> = match self.networks.get(&net_id) {
                 Some(n) => n.members.iter().copied().collect(),
                 None => continue,
             };
+            // Deterministic order: the greedy matching below depends on it.
+            members.sort_by_key(|p| (p.x, p.y, p.z));
 
             if members.len() < 2 {
                 continue;
@@ -450,33 +452,74 @@ impl FluidGridManager {
                 continue;
             }
 
-            let target_ratio = total_volume as f32 / total_capacity as f32;
-
-            // Redistribute: each node aims at target_ratio * its capacity,
-            // at most EQUALIZE_STEP units of movement per tick.
+            // Zero-sum redistribution: donors give and receivers take against
+            // integer per-node targets, and the moved total is min(give, want).
+            // The old per-node clamped adjustment broke the zero-sum property
+            // and minted (or destroyed) fluid on asymmetric networks.
+            let mut donors: Vec<(BlockPos, u32)> = Vec::new();
+            let mut receivers: Vec<(BlockPos, u32)> = Vec::new();
             for pos in &members {
-                if let Some(node) = self.nodes.get_mut(pos) {
-                    let target = (target_ratio * node.capacity as f32) as u32;
-                    if node.volume != target {
-                        let diff = target as i32 - node.volume as i32;
-                        let adjustment = diff.clamp(-EQUALIZE_STEP, EQUALIZE_STEP);
-                        // diff >= -volume (target >= 0) -> no underflow
-                        node.volume = (node.volume as i32 + adjustment) as u32;
+                let Some(node) = self.nodes.get(pos) else {
+                    continue;
+                };
+                let target =
+                    (total_volume as u64 * node.capacity as u64 / total_capacity as u64) as u32;
+                if node.volume > target {
+                    donors.push((*pos, (node.volume - target).min(EQUALIZE_STEP as u32)));
+                } else if node.volume < target {
+                    receivers.push((*pos, (target - node.volume).min(EQUALIZE_STEP as u32)));
+                }
+            }
+            let give: u32 = donors.iter().map(|d| d.1).sum();
+            let want: u32 = receivers.iter().map(|r| r.1).sum();
+            let mut remaining = give.min(want);
 
+            // Greedy matching in sorted order: deterministic and conservative.
+            let mut changed: Vec<BlockPos> = Vec::new();
+            let (mut di, mut ri) = (0usize, 0usize);
+            let mut donor_left = donors.first().map(|d| d.1).unwrap_or(0);
+            let mut recv_left = receivers.first().map(|r| r.1).unwrap_or(0);
+            while remaining > 0 && di < donors.len() && ri < receivers.len() {
+                let amount = remaining.min(donor_left).min(recv_left);
+                if amount > 0 {
+                    let (from, to) = (donors[di].0, receivers[ri].0);
+                    if let Some(node) = self.nodes.get_mut(&from) {
+                        node.volume -= amount;
+                    }
+                    if let Some(node) = self.nodes.get_mut(&to) {
+                        node.volume += amount;
                         // Type propagation: a node receiving fluid with no
                         // known type adopts the network's dominant type.
-                        if node.volume > 0 && node.fluid_type == FluidType::None {
+                        if node.fluid_type == FluidType::None {
                             if let Some(dt) = dominant_type {
                                 node.fluid_type = dt;
                             }
                         }
-
-                        deltas.push(SimDelta::fluid_state_change(
-                            *pos,
-                            node.fluid_type as u8,
-                            node.fill_percent(),
-                        ));
                     }
+                    changed.push(from);
+                    changed.push(to);
+                    remaining -= amount;
+                    donor_left -= amount;
+                    recv_left -= amount;
+                }
+                if donor_left == 0 {
+                    di += 1;
+                    donor_left = donors.get(di).map(|d| d.1).unwrap_or(0);
+                }
+                if recv_left == 0 {
+                    ri += 1;
+                    recv_left = receivers.get(ri).map(|r| r.1).unwrap_or(0);
+                }
+            }
+            changed.sort_by_key(|p| (p.x, p.y, p.z));
+            changed.dedup();
+            for pos in changed {
+                if let Some(node) = self.nodes.get(&pos) {
+                    deltas.push(SimDelta::fluid_state_change(
+                        pos,
+                        node.fluid_type as u8,
+                        node.fill_percent(),
+                    ));
                 }
             }
         }

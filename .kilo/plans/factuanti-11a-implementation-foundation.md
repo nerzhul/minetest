@@ -9,6 +9,17 @@ constraints.
 **Evidence convention:** “Target” symbols are proposed interfaces, not claims about the current
 tree. Tuning values and unexecuted tests remain labeled in their original design context.
 
+> **Status update (2027-01-01, post-remediation sessions 1–4).** Landed since the banners
+> below: T0.0–T0.3 (guidance FFI repair, P0 order, the `tier0_survival` E2E), the 2026-12-30
+> inventory authority migration (A1–A3 — Rust sole decider for container + player inventory
+> content, Lua inventory surface removed), the sounds wave (S1–S5), and the architecture
+> remediation sessions 1–4 (FFI safety hardening, persistence crash-safety + recovery
+> hardening, phase-2 remainder + phase-3 core, the T6 FurnaceMk2 move, the session-4 tier
+> move with the live `f11_chains` PASS). Suites: Rust **549/549** (debug + release), Catch2
+> `[factuanti]` 51 cases 42/9 + `[factuanti_e2e]` 19 cases 9/10 (recipe-drift baseline
+> family). Status authority remains `factuanti-roadmap.md` §3–§5; the architecture backlog is
+> `factuanti-architecture-remediation.md` §2. The banners below are historical snapshots.
+
 > **Status banner (2026-12-24, post-WP1/WP2/WP3 — committed `03609a559`).** Landed since the
 > original audit: the F08 persistence **lifecycle** (journal writer/scanner/compaction, snapshot
 > codec, §6.1 recovery engine, migration chain, `PersistenceManager`, `FactorySim`

@@ -28,8 +28,9 @@
 
 use super::sections::{
     BELTS_LOGISTICS_SECTION_VERSION, CONTAINERS_SECTION_VERSION, FLUID_SECTION_VERSION,
-    MACHINES_SECTION_VERSION, NEXT_INTENT_SECTION_VERSION, PLAYER_INVENTORIES_SECTION_VERSION,
-    POWER_SECTION_VERSION, PROGRESSION_SECTION_VERSION, STATISTICS_SECTION_VERSION,
+    MACHINES_SECTION_VERSION, MACHINE_OWNERS_SECTION_VERSION, NEXT_INTENT_SECTION_VERSION,
+    PLAYER_INVENTORIES_SECTION_VERSION, POWER_SECTION_VERSION, PROGRESSION_SECTION_VERSION,
+    QUESTS_SECTION_VERSION, STATISTICS_SECTION_VERSION,
 };
 use super::{LeReader, LeWriter, PersistenceError};
 
@@ -67,6 +68,8 @@ pub fn section_version_for(section_id: u32) -> Option<u32> {
         super::snapshot_payload::SECTION_PROGRESSION => Some(PROGRESSION_SECTION_VERSION),
         super::snapshot_payload::SECTION_STATISTICS => Some(STATISTICS_SECTION_VERSION),
         super::snapshot_payload::SECTION_NEXT_INTENT_ID => Some(NEXT_INTENT_SECTION_VERSION),
+        super::snapshot_payload::SECTION_QUESTS => Some(QUESTS_SECTION_VERSION),
+        super::snapshot_payload::SECTION_MACHINE_OWNERS => Some(MACHINE_OWNERS_SECTION_VERSION),
         super::snapshot_payload::SECTION_CONTAINERS => Some(CONTAINERS_SECTION_VERSION),
         super::snapshot_payload::SECTION_PLAYER_INVENTORIES => {
             Some(PLAYER_INVENTORIES_SECTION_VERSION)
@@ -171,7 +174,8 @@ fn prevalidate_count(
 #[cfg(test)]
 mod tests {
     use super::super::snapshot_payload::{
-        SECTION_MACHINE_PROGRESS, SECTION_NEXT_INTENT_ID, SECTION_PROGRESSION,
+        SECTION_MACHINE_OWNERS, SECTION_MACHINE_PROGRESS, SECTION_NEXT_INTENT_ID,
+        SECTION_PROGRESSION, SECTION_QUESTS,
     };
     use super::*;
 
@@ -223,6 +227,35 @@ mod tests {
         let decoded = RustDelta::from_canonical_bytes(&bytes).unwrap();
         assert_eq!(decoded, delta);
         assert!(decoded.sections.is_empty());
+    }
+
+    #[test]
+    fn delta_round_trip_covers_quests_and_machine_owners() {
+        // Regression: SECTION_QUESTS (8) and SECTION_MACHINE_OWNERS (9) were
+        // missing from section_version_for, so any delta carrying them was
+        // rejected BadHeader at decode (and the commit path swallowed it).
+        let delta = RustDelta {
+            base_snapshot_id: 2,
+            base_batch_id: 7,
+            next_intent_id: 9,
+            sections: vec![
+                DeltaSection {
+                    section_id: SECTION_QUESTS,
+                    version: QUESTS_SECTION_VERSION,
+                    bytes: vec![1, 2, 3],
+                },
+                DeltaSection {
+                    section_id: SECTION_MACHINE_OWNERS,
+                    version: MACHINE_OWNERS_SECTION_VERSION,
+                    bytes: vec![4, 5],
+                },
+            ],
+        };
+        let bytes = delta.canonical_bytes().unwrap();
+        let decoded = RustDelta::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(decoded, delta);
+        // Re-encoding is byte-identical (canonical).
+        assert_eq!(decoded.canonical_bytes().unwrap(), bytes);
     }
 
     #[test]

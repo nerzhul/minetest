@@ -6,7 +6,10 @@ store is now the single decider for inventory content. This file is the compact
 record — final architecture, binding contracts, decisions, open items. The
 step-by-step execution logs were removed; the history lives in the git log.
 Companion: `factuanti-roadmap.md` §7 (binding contracts — amendments A1–A3
-landed in its text).
+landed in its text). Refresh 2027-01-01 (post-remediation sessions 1–4): the
+architecture is unchanged; verification numbers updated in §4 and the live
+`f11_chains` PASS (session 4) adds stock-protocol driver evidence for the
+meta-formspec submit path (§5 item 8).
 
 ---
 
@@ -104,25 +107,32 @@ committed batch, read-only for the engine.
   until 3b/3c removed the surface.
 - **Q8** The generic chat-command transport landed as Increment 3 step 3a.
 
-## 4. Verification (2026-12-30)
+## 4. Verification (2026-12-30; refreshed 2027-01-01)
 
 - Rust: `cargo fmt`/`build --all-targets`/`clippy` zero warnings, **485/485
-  tests**, `cargo audit` rc=0.
+  tests** (2026-12-30) → **549/549 tests** debug + release (2027-01-01,
+  post-remediation sessions 1–4), `cargo audit` rc=0.
 - C++: `factuantiserver`/`factuanti`/`factuanti_e2e_driver` build with zero
-  warnings.
-- Catch2: `[factuanti]` 49 cases 41/8 and `[factuanti_e2e]` 19 cases 9/10 —
-  both failure sets are the documented F11 recipe-drift baseline (no new
-  breakage; the 3c structural guard row is green).
-- Tier-2 harness (`util/test_factuanti_e2e.sh`): **PASS** — spike-place,
-  cycle, drop-pickup (the runtime row for the live Lua→Rust pickup bridge:
-  routed Drop → builtin entity spawn → Rust TAKE → object punch →
-  `core.item_pickup` → adapter PUT), tier0-survival.
+  warnings (rebuilt 2027-01-01).
+- Catch2 (2027-01-01): `[factuanti]` 51 cases 42/9 and `[factuanti_e2e]`
+  19 cases 9/10 — the documented F11 recipe-drift baseline family; the
+  `[factuanti]` failure count grew by one after the T6 steel-recipe move
+  (furnace row indices shifted) — owner content-vs-tests decision pending
+  (§5 item 1, remediation plan §2.2).
+- Live e2e (2027-01-01): **`f11_chains` PASS** (146 s, milestones
+  M0,M2,M1,M3) — recipe submits rode `TOSERVER_NODEMETA_FIELDS` end-to-end
+  through the stock-protocol driver (§5 item 8 evidence); `spike` + `cycle`
+  PASS (session 3).
 
 ## 5. Open items and follow-ups
 
-1. **F11 recipe drift** — the Catch2 baseline failures (8 + 10 cases) and the
-   `f11_chains` gold-wire stall share the recipe-id-shift root cause; fixing
-   the stale expectations needs a user decision (content vs tests).
+1. **F11 recipe drift** — the Catch2 baseline failures and the `f11_chains`
+   recipe-switch stalls share the recipe-id/row-shift root cause; fixing the
+   stale expectations needs a user decision (content vs tests). Status
+   2027-01-01: the `[factuanti]` failure count grew by one after the T6
+   steel-recipe move (furnace row indices shifted); `f11_chains` itself
+   PASSes live (session 4) with the executed rows. Tracked in remediation
+   plan §2.2 and roadmap matrix row 3 (S1).
 2. **Load-time mirror rebuild** has no clean engine hook (blocks load lazily);
    the crash-window divergence (a dig reads a stale mirror until the position's
    next mutation) is accepted at development stage — the SIM store is what
@@ -151,7 +161,8 @@ committed batch, read-only for the engine.
    right-click (sneak bypasses → placement); field submits ride
    TOSERVER_NODEMETA_FIELDS, routed through the same canonical drained batch
    (F02 step 6 security: priv, distance, Rust access gate). Evidence: the
-   cycle row now submits the recipe via NODEMETA_FIELDS end-to-end + the C++
-   meta-formspec test. Open: manual client confirmation of the stock open
-   path; sync-cost tuning if a running machine's meta refresh (commit
-   cadence) proves heavy.
+   cycle row submits the recipe via NODEMETA_FIELDS end-to-end + the C++
+   meta-formspec test + the live `f11_chains` PASS (2027-01-01, session 4:
+   CHG submits through the stock-protocol driver on mk1/mk2/assembler).
+   Open: manual human-client confirmation of the stock open path; sync-cost
+   tuning if a running machine's meta refresh (commit cadence) proves heavy.

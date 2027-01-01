@@ -341,7 +341,9 @@ fn snapshot_without_journal_loads_committed() {
 #[test]
 fn committed_deltas_replay_above_snapshot() {
     let snapshot = build_snapshot(1, 10, 5, 0, [0; SHA256_LEN], DurableHashManifest::new());
-    let delta = sample_delta(1, 11, 7);
+    // Production semantics: the delta bases on the snapshot's
+    // committed-through batch (10), the batch itself is 11.
+    let delta = sample_delta(1, 10, 7);
     let images = StoreImageList::default();
     let payload = prepared_payload(&delta, &images, &DurableHashManifest::new());
     let mut journal = JournalBuf::new();
@@ -367,6 +369,156 @@ fn committed_deltas_replay_above_snapshot() {
             assert_eq!(deltas.len(), 1);
             // The replayed high-water wins over the snapshot's.
             assert_eq!(next_intent_id, 7);
+        }
+        other => panic!("expected LoadCommitted, got {other:?}"),
+    }
+}
+
+/// §4.3 regression: a committed delta whose prepared record bases on another
+/// snapshot must never be replayed onto this one (the hash chain alone does
+/// not bind each record's base field).
+#[test]
+fn replay_rejects_prepared_based_on_another_snapshot() {
+    let snapshot = build_snapshot(1, 10, 5, 0, [0; SHA256_LEN], DurableHashManifest::new());
+    let delta = sample_delta(1, 10, 7);
+    let payload = prepared_payload(
+        &delta,
+        &StoreImageList::default(),
+        &DurableHashManifest::new(),
+    );
+    let mut journal = JournalBuf::new();
+    journal.push_anchor(&anchor_for(&snapshot, 1, 10, 5));
+    // The prepared record's header claims base snapshot 99.
+    let prepared_hash = journal.push_prepared(11, 7, 99, &payload);
+    journal.push_committed(11, 7, 99, &commit_for(11, prepared_hash, &delta, 7));
+    let journal = journal.finish();
+
+    let stores = LiveStores::new();
+    let plan = plan_for!(
+        &stores,
+        Some(&snapshot),
+        None,
+        Some(&journal),
+        WorldOrigin::Existing
+    );
+    assert_eq!(
+        plan,
+        RecoveryPlan::Quarantine {
+            reason: QuarantineReason::JournalDamaged
+        }
+    );
+}
+
+/// §4.3 regression: the delta's own base field must agree too (the prepared
+/// header agrees with the snapshot, the delta inside does not).
+#[test]
+fn replay_rejects_delta_based_on_another_snapshot() {
+    let snapshot = build_snapshot(1, 10, 5, 0, [0; SHA256_LEN], DurableHashManifest::new());
+    // The delta inside the payload bases on snapshot 99.
+    let delta = sample_delta(99, 10, 7);
+    let payload = prepared_payload(
+        &delta,
+        &StoreImageList::default(),
+        &DurableHashManifest::new(),
+    );
+    let mut journal = JournalBuf::new();
+    journal.push_anchor(&anchor_for(&snapshot, 1, 10, 5));
+    let prepared_hash = journal.push_prepared(11, 7, 1, &payload);
+    journal.push_committed(11, 7, 1, &commit_for(11, prepared_hash, &delta, 7));
+    let journal = journal.finish();
+
+    let stores = LiveStores::new();
+    let plan = plan_for!(
+        &stores,
+        Some(&snapshot),
+        None,
+        Some(&journal),
+        WorldOrigin::Existing
+    );
+    assert_eq!(
+        plan,
+        RecoveryPlan::Quarantine {
+            reason: QuarantineReason::JournalDamaged
+        }
+    );
+}
+
+/// §4.3 chain regression: a committed delta whose base_batch_id does not
+/// chain from the previous batch (here: the snapshot's committed-through)
+/// is journal damage — never a silent mis-apply.
+#[test]
+fn replay_rejects_delta_with_a_broken_base_batch_chain() {
+    let snapshot = build_snapshot(1, 10, 5, 0, [0; SHA256_LEN], DurableHashManifest::new());
+    // The delta claims base batch 5; the chain expects 10 (the snapshot's
+    // committed-through).
+    let delta = sample_delta(1, 5, 7);
+    let payload = prepared_payload(
+        &delta,
+        &StoreImageList::default(),
+        &DurableHashManifest::new(),
+    );
+    let mut journal = JournalBuf::new();
+    journal.push_anchor(&anchor_for(&snapshot, 1, 10, 5));
+    let prepared_hash = journal.push_prepared(11, 7, 1, &payload);
+    journal.push_committed(11, 7, 1, &commit_for(11, prepared_hash, &delta, 7));
+    let journal = journal.finish();
+
+    let stores = LiveStores::new();
+    let plan = plan_for!(
+        &stores,
+        Some(&snapshot),
+        None,
+        Some(&journal),
+        WorldOrigin::Existing
+    );
+    assert_eq!(
+        plan,
+        RecoveryPlan::Quarantine {
+            reason: QuarantineReason::JournalDamaged
+        }
+    );
+}
+
+/// The chain advances batch by batch: two committed deltas replay in order
+/// when each bases on the previous batch (production prepare semantics).
+#[test]
+fn replay_chains_consecutive_batches() {
+    let snapshot = build_snapshot(1, 10, 5, 0, [0; SHA256_LEN], DurableHashManifest::new());
+    let mut journal = JournalBuf::new();
+    journal.push_anchor(&anchor_for(&snapshot, 1, 10, 5));
+    for (batch, base, intent) in [(11u64, 10u64, 7u64), (12, 11, 9)] {
+        let delta = sample_delta(1, base, intent);
+        let payload = prepared_payload(
+            &delta,
+            &StoreImageList::default(),
+            &DurableHashManifest::new(),
+        );
+        let prepared_hash = journal.push_prepared(batch, intent, 1, &payload);
+        journal.push_committed(
+            batch,
+            intent,
+            1,
+            &commit_for(batch, prepared_hash, &delta, intent),
+        );
+    }
+    let journal = journal.finish();
+
+    let stores = LiveStores::new();
+    let plan = plan_for!(
+        &stores,
+        Some(&snapshot),
+        None,
+        Some(&journal),
+        WorldOrigin::Existing
+    );
+    match plan {
+        RecoveryPlan::LoadCommitted {
+            deltas,
+            next_intent_id,
+            ..
+        } => {
+            assert_eq!(deltas.len(), 2, "both chained deltas replay");
+            assert_eq!(next_intent_id, 9, "the replayed high-water wins");
         }
         other => panic!("expected LoadCommitted, got {other:?}"),
     }
@@ -853,12 +1005,9 @@ fn older_anchor_with_proven_coverage_finishes_compaction() {
     match plan {
         RecoveryPlan::FinishCompaction {
             snapshot,
-            retained,
             next_intent_id,
         } => {
             assert_eq!(snapshot.snapshot_id, 2);
-            // No record is above the covered batch: nothing is retained.
-            assert!(retained.is_empty());
             assert_eq!(next_intent_id, 5);
         }
         other => panic!("expected FinishCompaction, got {other:?}"),
@@ -1157,7 +1306,9 @@ fn zero_bound_chain_without_snapshot_loads_committed() {
         next_intent_id: 0,
         native_manifest_hash: [0; SHA256_LEN],
     });
-    let delta = sample_delta(0, 1, 2);
+    // Production semantics on a fresh world: base_batch_id = 0 (the
+    // anchor's committed-through), the batch itself is 1.
+    let delta = sample_delta(0, 0, 2);
     let payload = prepared_payload(
         &delta,
         &StoreImageList::default(),

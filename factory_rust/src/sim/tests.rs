@@ -127,11 +127,11 @@ fn recipe_validation() {
 fn steel_recipes_require_iron_and_coal() {
     // F11: steel = iron_ingot x2 + coal x1 -> steel_ingot x1. The old recipes
     // used iron alone (coal was a comment-only intention); verify both the
-    // furnace and electric-furnace steel recipes now take coal as a real
+    // mk2-furnace and electric-furnace steel recipes now take coal as a real
     // second input. Identified by the iron_ingot x2 first input (the only
-    // furnace/EF recipe with that input — iron_plate uses iron x1).
+    // mk2/EF recipe with that input — iron_plate uses iron x1).
     let sim = sim_with_threads();
-    for machine in [MachineType::Furnace, MachineType::ElectricFurnace] {
+    for machine in [MachineType::FurnaceMk2, MachineType::ElectricFurnace] {
         let steel = sim
             .recipes()
             .all()
@@ -439,6 +439,42 @@ fn furnace_emits_cycle_complete_delta() {
         }
     }
     assert_eq!(cycles, 1, "exactement un CycleComplete après 60 ticks");
+}
+
+/// Regression: the synchronous path (tick_blocking) applies miner extractions
+/// against the sim mirror — the same committed poststate as the production
+/// batch (yield into the output, counter decremented, cycle consumed). Before
+/// the fix, apply_ready_cycles discarded the pending miner cycle with NO
+/// output and NO counter decrement: the drill spun forever without mining.
+#[test]
+fn sync_path_miner_cycle_produces_output_and_decrements_deposit() {
+    let (mut sim, p) = miner_with_target(); // target ITEM_IRON_ORE, 100 remaining
+    for _ in 0..MINER_CYCLE_TICKS {
+        sim.tick_blocking();
+    }
+    let taken = sim.machine_take_output(p, ITEM_IRON_ORE);
+    assert_eq!(
+        taken.count, 1,
+        "one cycle yields one raw ore on the sync path"
+    );
+    let machine = sim.get_machine(p).unwrap();
+    assert_eq!(
+        machine.miner_ore_remaining, 99,
+        "the mirror counter decrements by the yield"
+    );
+    assert_eq!(
+        machine.progress, 0,
+        "the cycle is consumed (progress reset)"
+    );
+    assert!(!machine.cycle_pending);
+
+    // A second cycle completes too (the reset progress re-arms the drill).
+    for _ in 0..MINER_CYCLE_TICKS {
+        sim.tick_blocking();
+    }
+    let taken = sim.machine_take_output(p, ITEM_IRON_ORE);
+    assert_eq!(taken.count, 1, "the second cycle yields as well");
+    assert_eq!(sim.get_machine(p).unwrap().miner_ore_remaining, 98);
 }
 
 #[test]
@@ -896,11 +932,9 @@ fn purifier_count_aware_no_truncation() {
     // Recipe 36: 4 raw_coal_impure -> 1 coal (concentrate) + 3 gangue.
     assert!(sim.set_machine_recipe(p, 36));
 
-    // Phase 6b.3: isolate the count-aware check. The concentrate slot has
-    // room (500), but every gangue slot is nearly full (ceiling-2) while
-    // the recipe outputs 3 gangue — the FULL count does not fit. The old
-    // slot-existence check would have accepted a nearly-full gangue slot
-    // (count < limit), produced, and truncated the surplus.
+    // Split semantics (remediation wave 2): the gangue output spreads across
+    // partial stacks (the add_to_slots rule). Slots at ceiling-2 offer 6 room
+    // total: the 3 gangue fits (2 + 1) and the cycle COMPLETES.
     let gangue_limit = stack_limit(ITEM_GANGUE);
     sim.debug_set_output_slot(
         p,
@@ -932,9 +966,75 @@ fn purifier_count_aware_no_truncation() {
         0
     ));
 
-    // Tick to the ready commit: gangue (3) fits nowhere -> OutputFull hold.
     let mut buffer = vec![SimDelta::dummy(); 512];
     let mut deltas: Vec<SimDelta> = Vec::new();
+    for _ in 0..64 {
+        sim.tick_blocking();
+        deltas.extend(poll(&mut sim, &mut buffer));
+    }
+
+    // The cycle completed: inputs consumed, outputs produced, nothing
+    // truncated (gangue split 2 + 1 across the partial stacks).
+    let machine = sim.get_machine(p).unwrap();
+    let gangue: u32 = machine
+        .output
+        .iter()
+        .filter(|s| s.item_id == ITEM_GANGUE)
+        .map(|s| s.count as u32)
+        .sum();
+    assert_eq!(
+        gangue,
+        3 * (gangue_limit - 2) + 3,
+        "gangue split across partial stacks, nothing truncated"
+    );
+    let coal: u32 = machine
+        .output
+        .iter()
+        .filter(|s| s.item_id == ITEM_COAL)
+        .map(|s| s.count as u32)
+        .sum();
+    assert_eq!(coal, 501, "concentrate produced");
+    let raw: u16 = machine
+        .input
+        .iter()
+        .filter(|s| s.item_id == ITEM_RAW_COAL_IMPURE)
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(raw, 0, "inputs consumed by the completed cycle");
+
+    // Refusal when the TOTAL gangue room is insufficient: two full slots and
+    // one at ceiling-2 (room 2 < 3) -> OutputFull hold, input preserved.
+    for slot in 1..3 {
+        sim.debug_set_output_slot(
+            p,
+            slot,
+            ItemStack {
+                item_id: ITEM_GANGUE,
+                count: gangue_limit as u16,
+                wear: 0,
+            },
+        );
+    }
+    sim.debug_set_output_slot(
+        p,
+        3,
+        ItemStack {
+            item_id: ITEM_GANGUE,
+            count: (gangue_limit - 2) as u16,
+            wear: 0,
+        },
+    );
+    assert!(sim.machine_put_input(
+        p,
+        ItemStack {
+            item_id: ITEM_RAW_COAL_IMPURE,
+            count: 4,
+            wear: 0
+        },
+        0
+    ));
+
+    deltas.clear();
     for _ in 0..64 {
         sim.tick_blocking();
         deltas.extend(poll(&mut sim, &mut buffer));
@@ -945,7 +1045,7 @@ fn purifier_count_aware_no_truncation() {
     });
     assert!(
         has_output_full,
-        "OutputFull expected: gangue count (3) does not fit a nearly-full slot"
+        "OutputFull expected: total gangue room (2) < recipe output (3)"
     );
 
     // No truncation + input preserved.
@@ -958,7 +1058,7 @@ fn purifier_count_aware_no_truncation() {
         .sum();
     assert_eq!(
         gangue,
-        3 * (gangue_limit - 2),
+        2 * gangue_limit + (gangue_limit - 2),
         "gangue stacks untouched (no truncation)"
     );
     let raw: u16 = machine
@@ -1300,9 +1400,10 @@ fn belt_add_and_remove() {
 #[test]
 fn belt_item_progresses_and_arrives() {
     let mut sim = sim_with_threads();
-    // Belt vers le vide (la cible n'est ni un belt ni une machine → chemin
-    // "chest" : un intent de transfert typé est émis vers (1,0,0)).
+    // Belt toward a chest at (1,0,0): the arrived item emits a typed
+    // transfer intent (F04 step 11) toward the known container.
     sim.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    assert!(sim.create_container(bp(1, 0, 0), &[("output", 8)]));
     sim.belt_push_item(
         bp(0, 0, 0),
         BeltItem {
@@ -2389,6 +2490,7 @@ fn sorter_allowlist_filters_items() {
     let mut sim = sim_with_threads();
     let pos = bp(0, 0, 0);
     sim.add_logistics(pos, LogisticsType::Sorter, 0); // face avant : Nord
+    assert!(sim.create_container(bp(0, 0, -1), &[("output", 8)]));
 
     // AllowList : seul le minerai (id 1) passe
     assert!(sim.get_logistics_mut(pos).is_some());
@@ -2412,8 +2514,8 @@ fn sorter_allowlist_filters_items() {
     let mut buffer = vec![SimDelta::dummy(); 64];
     sim.tick_blocking();
 
-    // Le minerai passe le AllowList : sa sortie vers la cible vide (Nord →
-    // 0,0,-1, chemin "chest") émet un TransferIntent typé (F04 step 11).
+    // Le minerai passe le AllowList : sa sortie vers le chest (Nord →
+    // 0,0,-1) émet un TransferIntent typé (F04 step 11).
     // La plaque reste au buffer. F04 step 11 : l'item transféré vers une
     // cible native REPART au buffer du nœud (backpressure) tant que le batch
     // drainé ne l'a pas approuvé — il n'en quitte jamais le buffer avant.
@@ -2446,6 +2548,8 @@ fn sorter_sortbytype_routes_to_outputs() {
     let pos = bp(0, 0, 0);
     sim.add_logistics(pos, LogisticsType::Sorter, 0); // avant = Nord
                                                       // Sorties : out0=Nord(0,0,-1), out1=Ouest(-1,0,0), out2=Sud(0,0,1)
+    assert!(sim.create_container(bp(0, 0, -1), &[("output", 8)]));
+    assert!(sim.create_container(bp(1, 0, 0), &[("output", 8)]));
 
     // SortByType : minerai → out0, charbon (id 5) → out2
     {
@@ -2520,8 +2624,9 @@ fn merger_merges_two_belts_without_loss() {
             progress: 0,
         },
     );
-    // Belt de sortie (1,0,0) pointant Est → cible vide (2,0,0) = chest
+    // Belt de sortie (1,0,0) pointant Est → chest en (2,0,0)
     sim.add_belt(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    assert!(sim.create_container(bp(2, 0, 0), &[("output", 8)]));
 
     // ~32 ticks de traversée par belt + merger + traversée de sortie
     let mut buffer = vec![SimDelta::dummy(); 64];
@@ -2558,6 +2663,9 @@ fn splitter_roundrobin_distributes_evenly() {
     let mut sim = sim_with_threads();
     // Répartiteur en (0,0,0), avant = Est → sorties [Est, Nord, Sud]
     sim.add_logistics(bp(0, 0, 0), LogisticsType::Splitter, 1);
+    assert!(sim.create_container(bp(1, 0, 0), &[("output", 8)]));
+    assert!(sim.create_container(bp(0, 0, -1), &[("output", 8)]));
+    assert!(sim.create_container(bp(0, 0, 1), &[("output", 8)]));
 
     // 6 items → round-robin sur 3 sorties : 2 chacun
     for _ in 0..6 {
@@ -2596,6 +2704,7 @@ fn splitter_priority_fills_then_overflows() {
     let mut sim = sim_with_threads();
     // Répartiteur avant = Est → sorties [Est(1,0,0), Nord(0,0,-1), Sud(0,0,1)]
     sim.add_logistics(bp(0, 0, 0), LogisticsType::Splitter, 1);
+    assert!(sim.create_container(bp(0, 0, 1), &[("output", 8)]));
 
     // Priorités : out1 (Nord) = haute (0), out2 (Sud) = 128, out0 (Est) = 255
     {
@@ -2630,7 +2739,7 @@ fn splitter_priority_fills_then_overflows() {
     let mut buffer = vec![SimDelta::dummy(); 64];
     sim.tick_blocking();
 
-    // out1 (Nord) plein → débordement vers out2 (Sud, cible vide → delta)
+    // out1 (Nord) plein → débordement vers out2 (Sud, chest → delta)
     let south = collect_puts(&mut sim, &mut buffer, bp(0, 0, 1));
     assert_eq!(
         south.len(),
@@ -2692,6 +2801,71 @@ fn logistics_backpressure_chain() {
         sim.get_logistics(bp(0, 0, 0)).unwrap().buffer.len(),
         LOGISTICS_MAX_BUFFER,
         "le buffer du trieur reste saturé"
+    );
+}
+
+/// Intent guard (remediation wave 2): a belt ending at an UNKNOWN target
+/// (stone, air, ...) emits NO transfer intent — the item stays on the belt
+/// (backpressure) instead of spamming a refused operation every tick.
+#[test]
+fn belt_unknown_target_emits_no_intent() {
+    let mut sim = sim_with_threads();
+    sim.add_belt(bp(0, 0, 0), BeltDirection::East, BELT_MK1_SPEED);
+    sim.belt_push_item(
+        bp(0, 0, 0),
+        BeltItem {
+            item_id: ITEM_IRON_ORE,
+            count: 1,
+            progress: 0,
+        },
+    );
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    for _ in 0..40 {
+        sim.tick_blocking();
+        let n = sim.poll_deltas(&mut buffer);
+        assert_eq!(
+            buffer[..n]
+                .iter()
+                .filter(|d| d.delta_type == DeltaType::TransferIntent)
+                .count(),
+            0,
+            "no intent toward an unknown target"
+        );
+    }
+    assert_eq!(sim.belt_item_total(), 1, "the item waits on the belt");
+}
+
+/// Same guard on the logistics path: an unknown output target is blocked,
+/// no intent is emitted and the item returns to the node buffer.
+#[test]
+fn logistics_unknown_target_emits_no_intent() {
+    let mut sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    sim.add_logistics(pos, LogisticsType::Sorter, 0); // front = Nord
+    {
+        let node = sim.get_logistics_mut(pos).unwrap();
+        node.set_sorter_filter(SorterMode::AllowList, vec![ITEM_IRON_ORE]);
+    }
+    assert!(sim.get_logistics_mut(pos).unwrap().try_input(BeltItem {
+        item_id: ITEM_IRON_ORE,
+        count: 1,
+        progress: 0,
+    }));
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+    let n = sim.poll_deltas(&mut buffer);
+    assert_eq!(
+        buffer[..n]
+            .iter()
+            .filter(|d| d.delta_type == DeltaType::TransferIntent)
+            .count(),
+        0,
+        "no intent toward an unknown target"
+    );
+    assert_eq!(
+        sim.get_logistics(pos).unwrap().buffer.len(),
+        1,
+        "the item is back in the buffer (blocked output)"
     );
 }
 
@@ -2889,6 +3063,41 @@ fn progression_queries_track_milestone_ceiling() {
 }
 
 #[test]
+fn steel_recipe_selection_gates_on_tier2_ceiling() {
+    // Owner decision (session 4): steel + furnace_mk2 are tier 2. M0 alone
+    // (ceiling 1) must leave the steel recipe unselectable on a mk2 furnace;
+    // reaching ceiling 2 (M2) opens it.
+    let mut sim = sim_with_threads();
+    sim.note_ore_mined(ITEM_COAL); // M0 DiscoverOre(coal) -> ceiling 1
+    let mut buffer = vec![SimDelta::dummy(); 64];
+    sim.tick_blocking();
+    let _ = sim.poll_deltas(&mut buffer);
+    assert_eq!(sim.tech_ceiling(), 1);
+
+    let steel = crate::content::item_registry().name_to_id("factuanti:steel_ingot");
+    let recipe_id = sim
+        .recipes()
+        .all()
+        .iter()
+        .find(|r| {
+            r.machine_type == MachineType::FurnaceMk2 && r.outputs.iter().any(|o| o.item == steel)
+        })
+        .expect("steel mk2 recipe")
+        .id;
+    let pos = bp(0, 0, 0);
+    sim.add_machine(pos, MachineType::FurnaceMk2);
+    assert!(!sim.is_item_unlocked(steel));
+    assert!(!sim.is_recipe_unlocked(recipe_id));
+    assert!(!sim.set_machine_recipe(pos, recipe_id));
+
+    sim.completed_milestones.insert(2); // M2 Electrification -> ceiling 2
+    assert_eq!(sim.tech_ceiling(), 2);
+    assert!(sim.is_item_unlocked(steel));
+    assert!(sim.is_recipe_unlocked(recipe_id));
+    assert!(sim.set_machine_recipe(pos, recipe_id));
+}
+
+#[test]
 fn coal_generator_unfueled_produces_nothing() {
     // F05/6.4: no free-power bypass. An unfueled coal generator produces
     // zero EU, accrues no production counter, and cannot reach the
@@ -2998,6 +3207,31 @@ fn item_lore_covers_the_core_materials() {
     assert_eq!(crate::content::items::item_lore("factuanti:unknown"), "");
 }
 
+/// Regression: the fuel lore joule values come from the sim's fuel table —
+/// a hardcoded lore number drifts on every rebalance (the 2026-12-31 x5
+/// rebalance left all seven fuel lores 5x off).
+#[test]
+fn fuel_lore_joules_match_the_sim_fuel_table() {
+    for name in [
+        "factuanti:coal",
+        "factuanti:wood",
+        "factuanti:charcoal",
+        "factuanti:raw_coal_impure",
+        "factuanti:raw_coal_normal",
+        "factuanti:raw_coal_rich",
+        "factuanti:raw_coal_pure",
+    ] {
+        let id = crate::content::item_registry().name_to_id(name);
+        assert_ne!(id, 0, "{name} must be registered");
+        let lore = crate::content::items::item_lore(name);
+        let expected = format!("Fuel ({} J)", crate::sim::fuel_joules(id));
+        assert!(
+            lore.starts_with(&expected),
+            "{name}: lore '{lore}' must start with '{expected}'"
+        );
+    }
+}
+
 #[test]
 fn coal_generator_fueled_produces_and_consumes() {
     // F05/6.4: a fueled generator produces EU and consumes its coal through
@@ -3041,6 +3275,53 @@ fn coal_generator_fueled_produces_and_consumes() {
         .map(|s| if s.item_id == ITEM_COAL { s.count } else { 0 })
         .sum();
     assert_eq!(coal_left, 9, "one coal consumed per production tick");
+}
+
+/// Deterministic multi-generator deficit (remediation wave 2): the split
+/// between several coal generators of one network must not depend on
+/// HashSet iteration order — the lowest position covers the deficit first,
+/// every tick, in every process (same world + same inputs = same journal).
+#[test]
+fn multi_generator_deficit_split_is_deterministic() {
+    let build = || {
+        let mut sim = sim_with_threads();
+        // Eight fueled coal generators in a line plus one consumer at the
+        // end: all on the same network (adjacency), demand 100 = exactly one
+        // generator cap (GENERATOR_PRODUCTION_EU).
+        for i in 0..8i16 {
+            let pos = bp(i, 0, 0);
+            sim.add_machine(pos, MachineType::Generator);
+            sim.machine_put_input(
+                pos,
+                ItemStack {
+                    item_id: ITEM_COAL,
+                    count: 10,
+                    wear: 0,
+                },
+                0,
+            );
+        }
+        sim.add_power_node(bp(8, 0, 0), PowerNodeType::Consumer, 0, 100, 128, 0);
+        sim
+    };
+    let productions = |sim: &mut FactorySim| -> Vec<u32> {
+        for _ in 0..10 {
+            sim.tick_blocking();
+        }
+        (0..8i16)
+            .map(|i| sim.power_production_at(bp(i, 0, 0)))
+            .collect()
+    };
+    let mut a = build();
+    let mut b = build();
+    let pa = productions(&mut a);
+    let pb = productions(&mut b);
+    assert_eq!(pa, pb, "identical sims must split the deficit identically");
+    let expected: Vec<u32> = vec![GENERATOR_PRODUCTION_EU, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        pa, expected,
+        "the lowest position covers the deficit first, stably across ticks"
+    );
 }
 
 /// Regression (2026-12-30): machine grid demand is synced from the processing
@@ -4193,5 +4474,327 @@ fn machine_pauses_and_resumes_when_power_is_cut() {
         "resumes from held progress (held {} now {})",
         held,
         m.progress
+    );
+}
+
+// ============================================================================
+// Architecture remediation — Phase 0 regression tests (see
+// .kilo/plans/factuanti-architecture-remediation.md)
+// ============================================================================
+
+use super::machine::Machine;
+use super::RecipeRegistry;
+
+/// T1: a completed cycle whose hint never reaches the drained batch must
+/// not stall the machine forever. The watchdog releases the hold after a
+/// bounded number of ticks and the machine re-hints on its own.
+#[test]
+fn cycle_pending_watchdog_releases_stale_hold() {
+    let recipes = RecipeRegistry::new();
+    let mut m = Machine::new(bp(0, 0, 0), MachineType::Furnace);
+    m.recipe_id = 0; // iron_ore -> iron_ingot, 60 ticks
+    m.has_power = true;
+    m.cycle_pending = true;
+    m.progress = 60;
+
+    // No batch ever commits: 200 ticks is far beyond any commit round-trip.
+    for _ in 0..200 {
+        m.tick(&recipes);
+    }
+    assert!(
+        !m.cycle_pending,
+        "a lost cycle hint must not stall the machine forever"
+    );
+    assert_eq!(m.progress, 0, "the released hold resets progress");
+
+    // Self-heal: with inputs present the machine re-hints a fresh cycle.
+    m.input[0] = ItemStack {
+        item_id: ITEM_IRON_ORE,
+        count: 1,
+        wear: 0,
+    };
+    let mut reheinted = false;
+    for _ in 0..61 {
+        m.tick(&recipes);
+        if m.cycle_pending {
+            reheinted = true;
+            break;
+        }
+    }
+    assert!(
+        reheinted,
+        "after recovery the machine must re-hint its cycle"
+    );
+}
+
+/// T3: fluid equalisation must conserve volume exactly. The old per-node
+/// clamped adjustment broke the zero-sum property and minted fluid on
+/// asymmetric networks (three nodes: 100 -> 110 in a single tick).
+#[test]
+fn fluid_equalization_conserves_volume() {
+    let mut sim = sim_with_threads();
+    // Three pipes in a line, A full, B and C empty (asymmetric network).
+    for x in 0..3 {
+        sim.add_fluid_node(bp(x, 0, 0), FluidNodeType::Pipe);
+    }
+    {
+        let a = sim.fluid_grid.get_node_mut(bp(0, 0, 0)).unwrap();
+        a.volume = 100;
+        a.fluid_type = FluidType::Water;
+    }
+
+    for tick in 0..50 {
+        sim.tick_blocking();
+        let total: u32 = (0..3)
+            .map(|x| sim.fluid_grid.get_node(bp(x, 0, 0)).unwrap().volume)
+            .sum();
+        assert_eq!(total, 100, "volume must be conserved (tick {tick})");
+    }
+
+    // And it still converges towards communicating-vessels equilibrium.
+    let volumes: Vec<u32> = (0..3)
+        .map(|x| sim.fluid_grid.get_node(bp(x, 0, 0)).unwrap().volume)
+        .collect();
+    let max = *volumes.iter().max().unwrap();
+    let min = *volumes.iter().min().unwrap();
+    assert!(
+        max - min <= 1,
+        "levels must converge towards equilibrium (got {volumes:?})"
+    );
+}
+
+/// T4: satisfaction must be computed on deliverable FLOW, not on stored
+/// charge. A full battery bank must not mark a network as satisfied beyond
+/// what its discharge rate can actually deliver this tick.
+#[test]
+fn battery_charge_does_not_inflate_satisfaction_beyond_discharge_rate() {
+    let mut sim = sim_with_threads();
+    sim.add_power_node(
+        bp(0, 0, 0),
+        PowerNodeType::Consumer,
+        0,
+        500,
+        DEFAULT_PRIORITY,
+        0,
+    );
+    sim.add_power_node(
+        bp(1, 0, 0),
+        PowerNodeType::Storage,
+        0,
+        0,
+        DEFAULT_PRIORITY,
+        10_000,
+    );
+    sim.power_grid.get_node_mut(bp(1, 0, 0)).unwrap().charge = 10_000;
+    sim.power_grid.recompute_totals();
+
+    let net = sim.power_grid.get_network(bp(0, 0, 0)).unwrap();
+    // Deliverable this tick: 0 production + min(10_000 charge, 100 rate).
+    assert!(
+        (net.satisfaction - 100.0 / 500.0).abs() < 0.01,
+        "satisfaction must use the discharge rate, got {}",
+        net.satisfaction
+    );
+    assert!(
+        !sim.power_grid
+            .is_machine_powered(bp(0, 0, 0), DEFAULT_PRIORITY),
+        "a 100 EU/tick discharge cannot power a 500 EU/tick demand"
+    );
+}
+
+// ============================================================================
+// Remediation wave 2 — generation discipline, determinism, transfers
+// ============================================================================
+
+/// Owner/access mutations must invalidate in-flight ticks (the worker
+/// snapshot carries them), but a redundant set must NOT bump: the bridge
+/// retries pending owner assignments every poll.
+#[test]
+fn owner_access_changes_bump_generation_only_on_divergence() {
+    let mut sim = sim_with_threads();
+    let pos = bp(0, 0, 0);
+    sim.add_machine(pos, MachineType::Furnace);
+    let g0 = sim.current_generation();
+    assert!(sim.set_machine_owner(pos, "alice"));
+    assert!(
+        sim.current_generation() > g0,
+        "a real owner change must invalidate in-flight ticks"
+    );
+    let g1 = sim.current_generation();
+    assert!(sim.set_machine_owner(pos, "alice"));
+    assert_eq!(
+        sim.current_generation(),
+        g1,
+        "a redundant owner set must not bump (bridge retries every poll)"
+    );
+    assert!(sim.set_machine_access(pos, super::MachineAccess::Private));
+    assert!(sim.current_generation() > g1);
+    let g2 = sim.current_generation();
+    assert!(sim.set_machine_access(pos, super::MachineAccess::Private));
+    assert_eq!(sim.current_generation(), g2);
+}
+
+/// Identical sims must produce identical quest completion orders: HashMap /
+/// HashSet iteration order must never leak into player-facing delivery.
+#[test]
+fn credit_production_is_deterministic_across_identical_sims() {
+    const ID_STEEL: u16 = 4; // steel recipe id (recipe_tests ID_STEEL_FURNACE)
+    let steel = crate::content::item_registry().name_to_id("factuanti:steel_ingot");
+    assert_ne!(steel, 0);
+    let build = || {
+        let mut sim = sim_with_threads();
+        sim.quest_join_player("alice");
+        sim.quest_join_player("bob");
+        for (i, owner) in ["alice", "bob"].iter().enumerate() {
+            let pos = bp(i as i16, 0, 0);
+            sim.add_machine(pos, MachineType::FurnaceMk2);
+            sim.set_machine_owner(pos, owner);
+            let m = sim.machines.get_mut(&pos).unwrap();
+            m.has_power = true;
+            m.recipe_id = ID_STEEL;
+        }
+        sim.note_item_produced(steel, 1);
+        sim
+    };
+    let mut a = build();
+    let mut b = build();
+    a.credit_production();
+    b.credit_production();
+    let da = a.quest_drain_completions();
+    let db = b.quest_drain_completions();
+    assert!(
+        !da.is_empty(),
+        "steel production must complete the feat for credited players"
+    );
+    assert_eq!(
+        da, db,
+        "identical sims must produce identical completion orders"
+    );
+}
+
+/// Ejection emits ONE transfer intent per output stack, not one per
+/// insertable neighbour (the old code relied on batch-side dedup alone).
+#[test]
+fn eject_emits_one_intent_per_stack_not_per_neighbour() {
+    let source = bp(0, 0, 0);
+    let mut machines = std::collections::HashMap::new();
+    let mut m = Machine::new(source, MachineType::Furnace);
+    m.output[0] = ItemStack {
+        item_id: ITEM_IRON_INGOT,
+        count: 5,
+        wear: 0,
+    };
+    machines.insert(source, m);
+    let mut belts = std::collections::HashMap::new();
+    // Two adjacent belts, both insertable (east and west of the source).
+    belts.insert(
+        bp(1, 0, 0),
+        super::Belt::new(bp(1, 0, 0), BeltDirection::East, BELT_MK1_SPEED),
+    );
+    belts.insert(
+        bp(-1, 0, 0),
+        super::Belt::new(bp(-1, 0, 0), BeltDirection::West, BELT_MK1_SPEED),
+    );
+    let mut deltas = Vec::new();
+    super::eject_machine_outputs(&mut machines, &mut belts, &mut deltas);
+    let intents = deltas
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::TransferIntent)
+        .count();
+    assert_eq!(
+        intents, 1,
+        "one transfer intent per output stack, got {intents}"
+    );
+}
+
+/// Output reservation splits across partial stacks: 4 stacks with 4 room
+/// each fit an output of 8 even though no single stack holds it whole and
+/// no slot is empty (the old code returned a false OutputFull).
+#[test]
+fn reserve_outputs_splits_across_partial_stacks() {
+    let item = ITEM_IRON_INGOT;
+    let limit = stack_limit(item);
+    assert!(limit >= 8, "test needs a stack limit >= 8, got {limit}");
+    let near_full = (limit - 4) as u16;
+    let current = [
+        ItemStack {
+            item_id: item,
+            count: near_full,
+            wear: 0,
+        },
+        ItemStack {
+            item_id: item,
+            count: near_full,
+            wear: 0,
+        },
+        ItemStack {
+            item_id: item,
+            count: near_full,
+            wear: 0,
+        },
+        ItemStack {
+            item_id: item,
+            count: near_full,
+            wear: 0,
+        },
+    ];
+    let recipe = super::Recipe::new(
+        u16::MAX - 1,
+        vec![],
+        vec![super::RecipeSlot::new(item, 8)],
+        vec![],
+        1,
+        MachineType::Furnace,
+    );
+    let post = super::machine::reserve_outputs(&current, &recipe)
+        .expect("split across partial stacks must fit");
+    let total: u32 = post.iter().map(|s| s.count as u32).sum();
+    assert_eq!(
+        total,
+        4 * near_full as u32 + 8,
+        "conservation: nothing lost"
+    );
+    assert!(
+        post.iter().all(|s| s.count as u32 <= limit),
+        "registry ceilings respected"
+    );
+}
+
+/// Behavior lock: a machine-bound logistics transfer emits its intent AND
+/// keeps the item in the source buffer until the batch approves (the intent
+/// is only emitted when the re-insert succeeded — never a duplication
+/// vector).
+#[test]
+fn logistics_machine_intent_keeps_item_in_buffer_until_batch() {
+    let mut logistics = std::collections::HashMap::new();
+    let source = bp(0, 0, 0);
+    let mut node = super::LogisticsNode::new_sorter(source, BeltDirection::East);
+    node.try_input(BeltItem {
+        item_id: ITEM_IRON_INGOT,
+        count: 3,
+        progress: 0,
+    });
+    logistics.insert(source, node);
+    let mut machines = std::collections::HashMap::new();
+    let target = bp(1, 0, 0);
+    machines.insert(target, Machine::new(target, MachineType::Furnace));
+    let mut belts = std::collections::HashMap::new();
+    let mut deltas = Vec::new();
+    super::tick_logistics(
+        &mut logistics,
+        &mut belts,
+        &mut machines,
+        &std::collections::HashSet::new(),
+        &mut deltas,
+    );
+    let intents = deltas
+        .iter()
+        .filter(|d| d.delta_type == DeltaType::TransferIntent)
+        .count();
+    assert_eq!(intents, 1, "one intent for the machine-bound item");
+    assert_eq!(
+        logistics.get(&source).unwrap().buffer.len(),
+        1,
+        "the item waits in the buffer until the batch approves"
     );
 }

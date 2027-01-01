@@ -16,14 +16,15 @@
 //   thin C pointer -- that loses the length and is undefined to reconstruct).
 //   Every allocated element (CString, byte blob) is dropped by its free.
 // - Functions return an int32 status: 0 = ok, 1 = invalid, 2 = I/O error,
-//   -2 = absent. No panic escapes (`catch_unwind`).
+//   -2 = absent. No panic escapes: every entry wraps its body in
+//   `catch_unwind` and falls back to 2 (null / no-op for non-status returns)
+//   if the body panics.
 
 use super::{
     auth::AuthEntry,
-    players::{InventorySave, PlayerLoadData, PlayerSaveData},
+    players::{InventoryLoad, InventorySave, PlayerLoadData, PlayerSaveData},
     WorldStorage,
 };
-use rusqlite::Connection;
 use std::alloc::{alloc, dealloc, Layout};
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -52,6 +53,17 @@ unsafe fn c_str(p: *const c_char) -> Option<String> {
 
 fn alloc_cstring(s: &str) -> Option<*mut c_char> {
     CString::new(s).ok().map(|c| c.into_raw())
+}
+
+/// `from_raw_parts` requires a non-null pointer even when `len == 0`, so a
+/// null/empty caller buffer must not be passed through: map it to the shared
+/// empty slice instead. Callers still reject null with `len > 0` upstream.
+unsafe fn slice_or_empty<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+    if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(ptr, len)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -83,9 +95,11 @@ pub unsafe extern "C" fn factory_world_open(
 /// `handle` is null or was returned by `factory_world_open` and not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn factory_world_destroy(handle: *mut WorldHandle) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -103,21 +117,24 @@ pub unsafe extern "C" fn factory_world_map_save_block(
     data: *const u8,
     len: usize,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    if data.is_null() != (len == 0) {
-        return ERR_INVALID;
-    }
-    let data = std::slice::from_raw_parts(data, len);
-    match h.storage.save_block(x, y, z, data) {
-        Ok(()) => OK,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        if data.is_null() && len > 0 {
+            return ERR_INVALID;
+        }
+        let data = slice_or_empty(data, len);
+        match h.storage.save_block(x, y, z, data) {
+            Ok(()) => OK,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// # Safety
@@ -132,32 +149,35 @@ pub unsafe extern "C" fn factory_world_map_load_block(
     out_cap: usize,
     out_len: *mut usize,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    match h.storage.load_block(x, y, z) {
-        Ok(Some(bytes)) => {
-            if bytes.len() > out_cap {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        match h.storage.load_block(x, y, z) {
+            Ok(Some(bytes)) => {
+                if bytes.len() > out_cap {
+                    if !out_len.is_null() {
+                        *out_len = bytes.len();
+                    }
+                    return SIZE;
+                }
+                if !out.is_null() && !bytes.is_empty() {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+                }
                 if !out_len.is_null() {
                     *out_len = bytes.len();
                 }
-                return SIZE;
+                OK
             }
-            if !out.is_null() && !bytes.is_empty() {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
-            }
-            if !out_len.is_null() {
-                *out_len = bytes.len();
-            }
-            OK
+            Ok(None) => ABSENT,
+            Err(_) => ERR_IO,
         }
-        Ok(None) => ABSENT,
-        Err(_) => ERR_IO,
-    }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// # Safety
@@ -169,21 +189,31 @@ pub unsafe extern "C" fn factory_world_map_delete_block(
     y: i16,
     z: i16,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    match h.storage.delete_block(x, y, z) {
-        Ok(true) => OK,
-        Ok(false) => ABSENT,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        match h.storage.delete_block(x, y, z) {
+            Ok(true) => OK,
+            Ok(false) => ABSENT,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// Two-pass list into caller-allocated parallel i16 arrays.
+///
+/// Returns the written count (>= 0) on success, a NEGATIVE code on error —
+/// a count is never negative, so errors can never be mistaken for a count
+/// (the status codes OK/ERR_* of the other entries would collide with
+/// small counts). `out_count` (the total, for the two-pass protocol) is
+/// zeroed before any fallible work: a panic or a DB error leaves the
+/// caller with an empty list, never a stale count.
 ///
 /// # Safety
 /// `handle` valid; `xs`/`ys`/`zs` are null or point to `count_cap` writable
@@ -197,33 +227,39 @@ pub unsafe extern "C" fn factory_world_map_list_blocks(
     count_cap: usize,
     out_count: *mut usize,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let blocks = match h.storage.list_blocks() {
-        Ok(b) => b,
-        Err(_) => return ERR_IO,
-    };
     if !out_count.is_null() {
-        *out_count = blocks.len();
+        *out_count = 0;
     }
-    let n = blocks.len().min(count_cap);
-    for (i, &(x, y, z)) in blocks.iter().take(n).enumerate() {
-        if !xs.is_null() {
-            *xs.add(i) = x;
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return -1;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let blocks = match h.storage.list_blocks() {
+            Ok(b) => b,
+            Err(_) => return -1,
+        };
+        if !out_count.is_null() {
+            *out_count = blocks.len();
         }
-        if !ys.is_null() {
-            *ys.add(i) = y;
+        let n = blocks.len().min(count_cap);
+        for (i, &(x, y, z)) in blocks.iter().take(n).enumerate() {
+            if !xs.is_null() {
+                *xs.add(i) = x;
+            }
+            if !ys.is_null() {
+                *ys.add(i) = y;
+            }
+            if !zs.is_null() {
+                *zs.add(i) = z;
+            }
         }
-        if !zs.is_null() {
-            *zs.add(i) = z;
-        }
-    }
-    n as c_int
+        n as c_int
+    }))
+    .unwrap_or(-1)
 }
 
 // ---------------------------------------------------------------------------
@@ -242,25 +278,28 @@ pub unsafe extern "C" fn factory_world_modstorage_set(
     value: *const u8,
     value_len: usize,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(modname) = c_str(modname) else {
-        return ERR_INVALID;
-    };
-    if (key.is_null() && key_len > 0) || (value.is_null() && value_len > 0) {
-        return ERR_INVALID;
-    }
-    let key = std::slice::from_raw_parts(key, key_len);
-    let value = std::slice::from_raw_parts(value, value_len);
-    match h.storage.set_mod_entry(&modname, key, value) {
-        Ok(()) => OK,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(modname) = c_str(modname) else {
+            return ERR_INVALID;
+        };
+        if (key.is_null() && key_len > 0) || (value.is_null() && value_len > 0) {
+            return ERR_INVALID;
+        }
+        let key = slice_or_empty(key, key_len);
+        let value = slice_or_empty(value, value_len);
+        match h.storage.set_mod_entry(&modname, key, value) {
+            Ok(()) => OK,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// # Safety
@@ -276,39 +315,42 @@ pub unsafe extern "C" fn factory_world_modstorage_get(
     out_cap: usize,
     out_len: *mut usize,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(modname) = c_str(modname) else {
-        return ERR_INVALID;
-    };
-    if key.is_null() && key_len > 0 {
-        return ERR_INVALID;
-    }
-    let key = std::slice::from_raw_parts(key, key_len);
-    match h.storage.get_mod_entry(&modname, key) {
-        Ok(Some(bytes)) => {
-            if bytes.len() > out_cap {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(modname) = c_str(modname) else {
+            return ERR_INVALID;
+        };
+        if key.is_null() && key_len > 0 {
+            return ERR_INVALID;
+        }
+        let key = slice_or_empty(key, key_len);
+        match h.storage.get_mod_entry(&modname, key) {
+            Ok(Some(bytes)) => {
+                if bytes.len() > out_cap {
+                    if !out_len.is_null() {
+                        *out_len = bytes.len();
+                    }
+                    return SIZE;
+                }
+                if !out.is_null() && !bytes.is_empty() {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+                }
                 if !out_len.is_null() {
                     *out_len = bytes.len();
                 }
-                return SIZE;
+                OK
             }
-            if !out.is_null() && !bytes.is_empty() {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
-            }
-            if !out_len.is_null() {
-                *out_len = bytes.len();
-            }
-            OK
+            Ok(None) => ABSENT,
+            Err(_) => ERR_IO,
         }
-        Ok(None) => ABSENT,
-        Err(_) => ERR_IO,
-    }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// # Safety
@@ -320,25 +362,28 @@ pub unsafe extern "C" fn factory_world_modstorage_has(
     key: *const u8,
     key_len: usize,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(modname) = c_str(modname) else {
-        return ERR_INVALID;
-    };
-    if key.is_null() && key_len > 0 {
-        return ERR_INVALID;
-    }
-    let key = std::slice::from_raw_parts(key, key_len);
-    match h.storage.has_mod_entry(&modname, key) {
-        Ok(true) => OK,
-        Ok(false) => ABSENT,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(modname) = c_str(modname) else {
+            return ERR_INVALID;
+        };
+        if key.is_null() && key_len > 0 {
+            return ERR_INVALID;
+        }
+        let key = slice_or_empty(key, key_len);
+        match h.storage.has_mod_entry(&modname, key) {
+            Ok(true) => OK,
+            Ok(false) => ABSENT,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// # Safety
@@ -350,25 +395,28 @@ pub unsafe extern "C" fn factory_world_modstorage_remove(
     key: *const u8,
     key_len: usize,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(modname) = c_str(modname) else {
-        return ERR_INVALID;
-    };
-    if key.is_null() && key_len > 0 {
-        return ERR_INVALID;
-    }
-    let key = std::slice::from_raw_parts(key, key_len);
-    match h.storage.remove_mod_entry(&modname, key) {
-        Ok(true) => OK,
-        Ok(false) => ABSENT,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(modname) = c_str(modname) else {
+            return ERR_INVALID;
+        };
+        if key.is_null() && key_len > 0 {
+            return ERR_INVALID;
+        }
+        let key = slice_or_empty(key, key_len);
+        match h.storage.remove_mod_entry(&modname, key) {
+            Ok(true) => OK,
+            Ok(false) => ABSENT,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// # Safety
@@ -378,21 +426,24 @@ pub unsafe extern "C" fn factory_world_modstorage_remove_mod(
     handle: *mut WorldHandle,
     modname: *const c_char,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(modname) = c_str(modname) else {
-        return ERR_INVALID;
-    };
-    match h.storage.remove_mod_entries(&modname) {
-        Ok(true) => OK,
-        Ok(false) => ABSENT,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(modname) = c_str(modname) else {
+            return ERR_INVALID;
+        };
+        match h.storage.remove_mod_entries(&modname) {
+            Ok(true) => OK,
+            Ok(false) => ABSENT,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 // ---------------------------------------------------------------------------
@@ -408,7 +459,8 @@ pub struct FactoryWorldStringList {
 }
 
 /// Allocate + fill a Rust-owned string list. Returns false (leaving `out`
-/// empty) if any string contains an interior NUL.
+/// empty) on interior NUL or allocation failure; the partial fill is freed
+/// before returning.
 unsafe fn write_string_list(list: &[String], out: *mut FactoryWorldStringList) -> bool {
     let count = list.len();
     let o = &mut *out;
@@ -421,6 +473,9 @@ unsafe fn write_string_list(list: &[String], out: *mut FactoryWorldStringList) -
         return false;
     };
     let arr = unsafe { alloc(layout) as *mut *mut c_char };
+    if arr.is_null() {
+        return false;
+    }
     for i in 0..count {
         *arr.add(i) = ptr::null_mut();
     }
@@ -450,24 +505,26 @@ unsafe fn write_string_list(list: &[String], out: *mut FactoryWorldStringList) -
 /// `list` was returned by a world FFI `*_list` function and not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn factory_world_string_list_free(list: *mut FactoryWorldStringList) {
-    if list.is_null() {
-        return;
-    }
-    let o = &mut *list;
-    let count = o.count as usize;
-    if count > 0 && !o.items.is_null() {
-        if let Ok(layout) = Layout::array::<*mut c_char>(count) {
-            for i in 0..count {
-                let p = *o.items.add(i);
-                if !p.is_null() {
-                    drop(CString::from_raw(p));
-                }
-            }
-            dealloc(o.items as *mut u8, layout);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if list.is_null() {
+            return;
         }
-    }
-    o.count = 0;
-    o.items = ptr::null_mut();
+        let o = &mut *list;
+        let count = o.count as usize;
+        if count > 0 && !o.items.is_null() {
+            if let Ok(layout) = Layout::array::<*mut c_char>(count) {
+                for i in 0..count {
+                    let p = *o.items.add(i);
+                    if !p.is_null() {
+                        drop(CString::from_raw(p));
+                    }
+                }
+                dealloc(o.items as *mut u8, layout);
+            }
+        }
+        o.count = 0;
+        o.items = ptr::null_mut();
+    }));
 }
 
 /// # Safety
@@ -477,21 +534,24 @@ pub unsafe extern "C" fn factory_world_modstorage_list_mods(
     handle: *mut WorldHandle,
     out: *mut FactoryWorldStringList,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    if out.is_null() {
-        return ERR_INVALID;
-    }
-    match h.storage.list_mods() {
-        Ok(mods) if write_string_list(&mods, out) => OK,
-        Ok(_) => ERR_INVALID,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        if out.is_null() {
+            return ERR_INVALID;
+        }
+        match h.storage.list_mods() {
+            Ok(mods) if write_string_list(&mods, out) => OK,
+            Ok(_) => ERR_INVALID,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 // ---------------------------------------------------------------------------
@@ -539,6 +599,9 @@ unsafe fn write_blob_list(blobs: &[Vec<u8>], out: *mut FactoryWorldBlobList) -> 
         return false;
     };
     let arr = alloc(layout) as *mut FactoryWorldBlob;
+    if arr.is_null() {
+        return false;
+    }
     for i in 0..count {
         ptr::write(
             arr.add(i),
@@ -548,14 +611,19 @@ unsafe fn write_blob_list(blobs: &[Vec<u8>], out: *mut FactoryWorldBlobList) -> 
             },
         );
     }
-    for (i, b) in blobs.iter().enumerate() {
-        *arr.add(i) = FactoryWorldBlob {
-            data: alloc_bytes(b),
-            len: b.len(),
-        };
-    }
+    // Publish before filling so a partial fill is released by `free_blob_list`
+    // on the error path below (null data slots are skipped there).
     o.count = count as u32;
     o.items = arr;
+    for (i, b) in blobs.iter().enumerate() {
+        let blob = &mut *arr.add(i);
+        blob.data = alloc_bytes(b);
+        blob.len = b.len();
+        if blob.data.is_null() && !b.is_empty() {
+            free_blob_list(out);
+            return false;
+        }
+    }
     true
 }
 
@@ -595,65 +663,78 @@ pub unsafe extern "C" fn factory_world_modstorage_get_entries(
     modname: *const c_char,
     out: *mut FactoryWorldModEntryList,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(modname) = c_str(modname) else {
-        return ERR_INVALID;
-    };
-    if out.is_null() {
-        return ERR_INVALID;
-    }
-    match h.storage.get_mod_entries(&modname) {
-        Ok(entries) => {
-            let count = entries.len();
-            let o = &mut *out;
-            o.count = 0;
-            o.entries = ptr::null_mut();
-            if count == 0 {
-                return OK;
-            }
-            let Ok(layout) = Layout::array::<FactoryWorldModEntry>(count) else {
-                return ERR_INVALID;
-            };
-            let arr = alloc(layout) as *mut FactoryWorldModEntry;
-            for i in 0..count {
-                ptr::write(
-                    arr.add(i),
-                    FactoryWorldModEntry {
-                        key: FactoryWorldBlob {
-                            data: ptr::null_mut(),
-                            len: 0,
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(modname) = c_str(modname) else {
+            return ERR_INVALID;
+        };
+        if out.is_null() {
+            return ERR_INVALID;
+        }
+        match h.storage.get_mod_entries(&modname) {
+            Ok(entries) => {
+                let count = entries.len();
+                let o = &mut *out;
+                o.count = 0;
+                o.entries = ptr::null_mut();
+                if count == 0 {
+                    return OK;
+                }
+                let Ok(layout) = Layout::array::<FactoryWorldModEntry>(count) else {
+                    return ERR_INVALID;
+                };
+                let arr = alloc(layout) as *mut FactoryWorldModEntry;
+                if arr.is_null() {
+                    return ERR_INVALID;
+                }
+                for i in 0..count {
+                    ptr::write(
+                        arr.add(i),
+                        FactoryWorldModEntry {
+                            key: FactoryWorldBlob {
+                                data: ptr::null_mut(),
+                                len: 0,
+                            },
+                            value: FactoryWorldBlob {
+                                data: ptr::null_mut(),
+                                len: 0,
+                            },
                         },
-                        value: FactoryWorldBlob {
-                            data: ptr::null_mut(),
-                            len: 0,
-                        },
-                    },
-                );
-            }
-            for (i, (k, v)) in entries.iter().enumerate() {
-                *arr.add(i) = FactoryWorldModEntry {
-                    key: FactoryWorldBlob {
+                    );
+                }
+                // Publish before filling so a partial fill is released by
+                // `factory_world_modstorage_free_entries` on the error path.
+                o.count = count as u32;
+                o.entries = arr;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    let e = &mut *arr.add(i);
+                    e.key = FactoryWorldBlob {
                         data: alloc_bytes(k),
                         len: k.len(),
-                    },
-                    value: FactoryWorldBlob {
+                    };
+                    e.value = FactoryWorldBlob {
                         data: alloc_bytes(v),
                         len: v.len(),
-                    },
-                };
+                    };
+                    if (e.key.data.is_null() && !k.is_empty())
+                        || (e.value.data.is_null() && !v.is_empty())
+                    {
+                        factory_world_modstorage_free_entries(out);
+                        return ERR_INVALID;
+                    }
+                }
+                OK
             }
-            o.count = count as u32;
-            o.entries = arr;
-            OK
+            Err(_) => ERR_IO,
         }
-        Err(_) => ERR_IO,
-    }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// Free a `FactoryWorldModEntryList` from `factory_world_modstorage_get_entries`.
@@ -664,29 +745,31 @@ pub unsafe extern "C" fn factory_world_modstorage_get_entries(
 pub unsafe extern "C" fn factory_world_modstorage_free_entries(
     list: *mut FactoryWorldModEntryList,
 ) {
-    if list.is_null() {
-        return;
-    }
-    let o = &mut *list;
-    let count = o.count as usize;
-    if count > 0 && !o.entries.is_null() {
-        if let Ok(layout) = Layout::array::<FactoryWorldModEntry>(count) {
-            for i in 0..count {
-                let e = &mut *o.entries.add(i);
-                for blob in [&mut e.key, &mut e.value] {
-                    if !blob.data.is_null() {
-                        if let Ok(bl) = Layout::from_size_align(blob.len, 1) {
-                            dealloc(blob.data, bl);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if list.is_null() {
+            return;
+        }
+        let o = &mut *list;
+        let count = o.count as usize;
+        if count > 0 && !o.entries.is_null() {
+            if let Ok(layout) = Layout::array::<FactoryWorldModEntry>(count) {
+                for i in 0..count {
+                    let e = &mut *o.entries.add(i);
+                    for blob in [&mut e.key, &mut e.value] {
+                        if !blob.data.is_null() {
+                            if let Ok(bl) = Layout::from_size_align(blob.len, 1) {
+                                dealloc(blob.data, bl);
+                            }
+                            blob.data = ptr::null_mut();
                         }
-                        blob.data = ptr::null_mut();
                     }
                 }
+                dealloc(o.entries as *mut u8, layout);
             }
-            dealloc(o.entries as *mut u8, layout);
         }
-    }
-    o.count = 0;
-    o.entries = ptr::null_mut();
+        o.count = 0;
+        o.entries = ptr::null_mut();
+    }));
 }
 
 /// Read all keys for a mod (Rust-owned; free with
@@ -701,24 +784,27 @@ pub unsafe extern "C" fn factory_world_modstorage_get_keys(
     modname: *const c_char,
     out: *mut FactoryWorldBlobList,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(modname) = c_str(modname) else {
-        return ERR_INVALID;
-    };
-    if out.is_null() {
-        return ERR_INVALID;
-    }
-    match h.storage.get_mod_keys(&modname) {
-        Ok(keys) if write_blob_list(&keys, out) => OK,
-        Ok(_) => ERR_INVALID,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(modname) = c_str(modname) else {
+            return ERR_INVALID;
+        };
+        if out.is_null() {
+            return ERR_INVALID;
+        }
+        match h.storage.get_mod_keys(&modname) {
+            Ok(keys) if write_blob_list(&keys, out) => OK,
+            Ok(_) => ERR_INVALID,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// Free a `FactoryWorldBlobList` from `factory_world_modstorage_get_keys`.
@@ -727,7 +813,9 @@ pub unsafe extern "C" fn factory_world_modstorage_get_keys(
 /// `list` was returned by `factory_world_modstorage_get_keys` and not freed.
 #[no_mangle]
 pub unsafe extern "C" fn factory_world_modstorage_free_keys(list: *mut FactoryWorldBlobList) {
-    free_blob_list(list);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        free_blob_list(list);
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -747,6 +835,45 @@ pub struct FactoryWorldAuthEntry {
     pub privs: *mut *mut c_char,
 }
 
+/// Fill `tmp` from a database entry. Every allocation is published to `tmp`
+/// as soon as it succeeds, so on failure (OOM / interior NUL) the caller
+/// releases the partial fill with `factory_world_auth_free(&mut tmp)`; the
+/// privs array is pre-nulled and published with its final count before being
+/// filled, because the free walks `priv_count` slots and skips null ones.
+unsafe fn fill_auth_entry(entry: &AuthEntry, tmp: &mut FactoryWorldAuthEntry) -> bool {
+    let Some(name) = alloc_cstring(&entry.name) else {
+        return false;
+    };
+    tmp.name = name;
+    let Some(password) = alloc_cstring(&entry.password) else {
+        return false;
+    };
+    tmp.password = password;
+    let count = entry.privileges.len();
+    if count == 0 {
+        return true;
+    }
+    let Ok(layout) = Layout::array::<*mut c_char>(count) else {
+        return false;
+    };
+    let arr = alloc(layout) as *mut *mut c_char;
+    if arr.is_null() {
+        return false;
+    }
+    for i in 0..count {
+        *arr.add(i) = ptr::null_mut();
+    }
+    tmp.privs = arr;
+    tmp.priv_count = count as u32;
+    for (i, pr) in entry.privileges.iter().enumerate() {
+        let Some(p) = alloc_cstring(pr) else {
+            return false;
+        };
+        *arr.add(i) = p;
+    }
+    true
+}
+
 /// # Safety
 /// `handle` valid; `name` NUL-terminated; `out` writable; on OK the caller must
 /// later `factory_world_auth_free(out)`.
@@ -756,69 +883,46 @@ pub unsafe extern "C" fn factory_world_auth_get(
     name: *const c_char,
     out: *mut FactoryWorldAuthEntry,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(name) = c_str(name) else {
-        return ERR_INVALID;
-    };
-    if out.is_null() {
-        return ERR_INVALID;
-    }
-    match h.storage.get_auth(&name) {
-        Ok(Some(entry)) => {
-            let o = &mut *out;
-            o.id = entry.id;
-            o.name = ptr::null_mut();
-            o.password = ptr::null_mut();
-            o.last_login = entry.last_login;
-            o.priv_count = 0;
-            o.privs = ptr::null_mut();
-            match (alloc_cstring(&entry.name), alloc_cstring(&entry.password)) {
-                (Some(n), Some(p)) => {
-                    o.name = n;
-                    o.password = p;
-                    let mut privs: Vec<*mut c_char> = Vec::with_capacity(entry.privileges.len());
-                    let mut ok = true;
-                    for pr in &entry.privileges {
-                        match alloc_cstring(pr) {
-                            Some(pp) => privs.push(pp),
-                            None => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        o.priv_count = privs.len() as u32;
-                        if !privs.is_empty() {
-                            if let Ok(layout) = Layout::array::<*mut c_char>(privs.len()) {
-                                let arr = alloc(layout) as *mut *mut c_char;
-                                for (i, pp) in privs.into_iter().enumerate() {
-                                    *arr.add(i) = pp;
-                                }
-                                o.privs = arr;
-                            }
-                        }
-                        OK
-                    } else {
-                        factory_world_auth_free(out);
-                        ERR_INVALID
-                    }
-                }
-                _ => {
-                    factory_world_auth_free(out);
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(name) = c_str(name) else {
+            return ERR_INVALID;
+        };
+        if out.is_null() {
+            return ERR_INVALID;
+        }
+        match h.storage.get_auth(&name) {
+            Ok(Some(entry)) => {
+                // Fill a temporary entry and publish it to `out` only on full
+                // success, so every error path releases the partial fill through
+                // `factory_world_auth_free(&mut tmp)` instead of leaking it.
+                let mut tmp = FactoryWorldAuthEntry {
+                    id: entry.id,
+                    name: ptr::null_mut(),
+                    password: ptr::null_mut(),
+                    last_login: entry.last_login,
+                    priv_count: 0,
+                    privs: ptr::null_mut(),
+                };
+                if fill_auth_entry(&entry, &mut tmp) {
+                    *out = tmp;
+                    OK
+                } else {
+                    factory_world_auth_free(&mut tmp);
                     ERR_INVALID
                 }
             }
+            Ok(None) => ABSENT,
+            Err(_) => ERR_IO,
         }
-        Ok(None) => ABSENT,
-        Err(_) => ERR_IO,
-    }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// Free the Rust-allocated strings/privileges of a `FactoryWorldAuthEntry`.
@@ -827,32 +931,34 @@ pub unsafe extern "C" fn factory_world_auth_get(
 /// `entry` was returned by `factory_world_auth_get` and not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn factory_world_auth_free(entry: *mut FactoryWorldAuthEntry) {
-    if entry.is_null() {
-        return;
-    }
-    let o = &mut *entry;
-    if !o.name.is_null() {
-        drop(CString::from_raw(o.name));
-        o.name = ptr::null_mut();
-    }
-    if !o.password.is_null() {
-        drop(CString::from_raw(o.password));
-        o.password = ptr::null_mut();
-    }
-    let count = o.priv_count as usize;
-    if count > 0 && !o.privs.is_null() {
-        if let Ok(layout) = Layout::array::<*mut c_char>(count) {
-            for i in 0..count {
-                let p = *o.privs.add(i);
-                if !p.is_null() {
-                    drop(CString::from_raw(p));
-                }
-            }
-            dealloc(o.privs as *mut u8, layout);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if entry.is_null() {
+            return;
         }
-    }
-    o.priv_count = 0;
-    o.privs = ptr::null_mut();
+        let o = &mut *entry;
+        if !o.name.is_null() {
+            drop(CString::from_raw(o.name));
+            o.name = ptr::null_mut();
+        }
+        if !o.password.is_null() {
+            drop(CString::from_raw(o.password));
+            o.password = ptr::null_mut();
+        }
+        let count = o.priv_count as usize;
+        if count > 0 && !o.privs.is_null() {
+            if let Ok(layout) = Layout::array::<*mut c_char>(count) {
+                for i in 0..count {
+                    let p = *o.privs.add(i);
+                    if !p.is_null() {
+                        drop(CString::from_raw(p));
+                    }
+                }
+                dealloc(o.privs as *mut u8, layout);
+            }
+        }
+        o.priv_count = 0;
+        o.privs = ptr::null_mut();
+    }));
 }
 
 /// A caller-provided flat auth input (create/save).
@@ -869,7 +975,12 @@ unsafe fn auth_input_to_entry(input: &FactoryWorldAuthInput) -> Option<AuthEntry
     let name = c_str(input.name)?;
     let password = c_str(input.password)?;
     let mut privileges = Vec::with_capacity(input.priv_count as usize);
-    if input.priv_count > 0 && !input.privs.is_null() {
+    if input.priv_count > 0 {
+        // Fail closed: a null array with a non-zero count is a caller bug,
+        // not "zero privileges".
+        if input.privs.is_null() {
+            return None;
+        }
         let slice = std::slice::from_raw_parts(input.privs, input.priv_count as usize);
         for p in slice {
             privileges.push(c_str(*p)?);
@@ -895,28 +1006,31 @@ pub unsafe extern "C" fn factory_world_auth_create(
     input: *const FactoryWorldAuthInput,
     out_id: *mut u64,
 ) -> c_int {
-    let Some(h) = handle.as_mut() else {
-        return ERR_INVALID;
-    };
-    if input.is_null() {
-        return ERR_INVALID;
-    }
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread writes auth on
-    // join while the Emerge threads load blocks.
-    let _storage_guard = super::storage_lock();
-    let Some(mut entry) = auth_input_to_entry(&*input) else {
-        return ERR_INVALID;
-    };
-    match h.storage.create_auth(&mut entry) {
-        Ok(()) => {
-            if !out_id.is_null() {
-                *out_id = entry.id;
-            }
-            OK
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_mut() else {
+            return ERR_INVALID;
+        };
+        if input.is_null() {
+            return ERR_INVALID;
         }
-        Err(_) => ERR_IO,
-    }
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread writes auth on
+        // join while the Emerge threads load blocks.
+        let _storage_guard = super::storage_lock();
+        let Some(mut entry) = auth_input_to_entry(&*input) else {
+            return ERR_INVALID;
+        };
+        match h.storage.create_auth(&mut entry) {
+            Ok(()) => {
+                if !out_id.is_null() {
+                    *out_id = entry.id;
+                }
+                OK
+            }
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// Update an existing account (by `id`) + rewrite its privileges.
@@ -929,24 +1043,27 @@ pub unsafe extern "C" fn factory_world_auth_save(
     id: u64,
     input: *const FactoryWorldAuthInput,
 ) -> c_int {
-    let Some(h) = handle.as_mut() else {
-        return ERR_INVALID;
-    };
-    if input.is_null() {
-        return ERR_INVALID;
-    }
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread writes auth
-    // (privilege changes, session end) while the Emerge threads load/save.
-    let _storage_guard = super::storage_lock();
-    let Some(mut entry) = auth_input_to_entry(&*input) else {
-        return ERR_INVALID;
-    };
-    entry.id = id;
-    match h.storage.save_auth(&entry) {
-        Ok(()) => OK,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_mut() else {
+            return ERR_INVALID;
+        };
+        if input.is_null() {
+            return ERR_INVALID;
+        }
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread writes auth
+        // (privilege changes, session end) while the Emerge threads load/save.
+        let _storage_guard = super::storage_lock();
+        let Some(mut entry) = auth_input_to_entry(&*input) else {
+            return ERR_INVALID;
+        };
+        entry.id = id;
+        match h.storage.save_auth(&entry) {
+            Ok(()) => OK,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// # Safety
@@ -956,21 +1073,24 @@ pub unsafe extern "C" fn factory_world_auth_delete(
     handle: *mut WorldHandle,
     name: *const c_char,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(name) = c_str(name) else {
-        return ERR_INVALID;
-    };
-    match h.storage.delete_auth(&name) {
-        Ok(true) => OK,
-        Ok(false) => ABSENT,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(name) = c_str(name) else {
+            return ERR_INVALID;
+        };
+        match h.storage.delete_auth(&name) {
+            Ok(true) => OK,
+            Ok(false) => ABSENT,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// # Safety
@@ -980,21 +1100,24 @@ pub unsafe extern "C" fn factory_world_auth_list_names(
     handle: *mut WorldHandle,
     out: *mut FactoryWorldStringList,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    if out.is_null() {
-        return ERR_INVALID;
-    }
-    match h.storage.list_names() {
-        Ok(names) if write_string_list(&names, out) => OK,
-        Ok(_) => ERR_INVALID,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        if out.is_null() {
+            return ERR_INVALID;
+        }
+        match h.storage.list_names() {
+            Ok(names) if write_string_list(&names, out) => OK,
+            Ok(_) => ERR_INVALID,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// No-op auth reload for interface parity (the C++ `AuthDatabase::reload` is
@@ -1004,15 +1127,18 @@ pub unsafe extern "C" fn factory_world_auth_list_names(
 /// `handle` valid.
 #[no_mangle]
 pub unsafe extern "C" fn factory_world_auth_reload(handle: *mut WorldHandle) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    h.storage.reload();
-    OK
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        h.storage.reload();
+        OK
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,6 +1181,9 @@ unsafe fn player_input_to_data(p: &FactoryWorldPlayer) -> Option<PlayerSaveData>
     let name = c_str(p.name)?;
     let mut inventories = Vec::with_capacity(p.inventory_count as usize);
     if p.inventory_count > 0 {
+        if p.inventories.is_null() {
+            return None;
+        }
         let inv_slice = std::slice::from_raw_parts(p.inventories, p.inventory_count as usize);
         for inv in inv_slice {
             let inv_name = if inv.name.is_null() {
@@ -1064,6 +1193,9 @@ unsafe fn player_input_to_data(p: &FactoryWorldPlayer) -> Option<PlayerSaveData>
             };
             let mut items = Vec::with_capacity(inv.item_count as usize);
             if inv.item_count > 0 {
+                if inv.item_slots.is_null() || inv.item_data.is_null() || inv.item_lens.is_null() {
+                    return None;
+                }
                 let slots = std::slice::from_raw_parts(inv.item_slots, inv.item_count as usize);
                 let datas = std::slice::from_raw_parts(inv.item_data, inv.item_count as usize);
                 let lens = std::slice::from_raw_parts(inv.item_lens, inv.item_count as usize);
@@ -1088,6 +1220,9 @@ unsafe fn player_input_to_data(p: &FactoryWorldPlayer) -> Option<PlayerSaveData>
     }
     let mut metadata = Vec::with_capacity(p.meta_count as usize);
     if p.meta_count > 0 {
+        if p.meta_keys.is_null() || p.meta_values.is_null() {
+            return None;
+        }
         let keys = std::slice::from_raw_parts(p.meta_keys, p.meta_count as usize);
         let vals = std::slice::from_raw_parts(p.meta_values, p.meta_count as usize);
         for (i, k) in keys.iter().enumerate() {
@@ -1143,21 +1278,24 @@ pub unsafe extern "C" fn factory_world_player_remove(
     handle: *mut WorldHandle,
     name: *const c_char,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(name) = c_str(name) else {
-        return ERR_INVALID;
-    };
-    match h.storage.remove_player(&name) {
-        Ok(true) => OK,
-        Ok(false) => ABSENT,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(name) = c_str(name) else {
+            return ERR_INVALID;
+        };
+        match h.storage.remove_player(&name) {
+            Ok(true) => OK,
+            Ok(false) => ABSENT,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// # Safety
@@ -1167,21 +1305,24 @@ pub unsafe extern "C" fn factory_world_player_list(
     handle: *mut WorldHandle,
     out: *mut FactoryWorldStringList,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    if out.is_null() {
-        return ERR_INVALID;
-    }
-    match h.storage.list_players() {
-        Ok(names) if write_string_list(&names, out) => OK,
-        Ok(_) => ERR_INVALID,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        if out.is_null() {
+            return ERR_INVALID;
+        }
+        match h.storage.list_players() {
+            Ok(names) if write_string_list(&names, out) => OK,
+            Ok(_) => ERR_INVALID,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// A Rust-owned loaded inventory (all arrays Rust-allocated).
@@ -1222,13 +1363,95 @@ fn alloc_bytes(bytes: &[u8]) -> *mut u8 {
     }
     // SAFETY: caller guarantees a valid layout for `bytes.len()`; the block is
     // copied in immediately and freed by `factory_world_player_load_free` with
-    // the matching `Layout::from_size_align(len, 1)`.
+    // the matching `Layout::from_size_align(len, 1)`. Returns null on OOM,
+    // which callers distinguish from the empty-blob null via `bytes.is_empty()`.
     let layout = Layout::from_size_align(bytes.len(), 1).unwrap();
     unsafe {
         let p = alloc(layout);
+        if p.is_null() {
+            return ptr::null_mut();
+        }
         ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
         p
     }
+}
+
+/// Zero-initialized inventory slot: every pointer null, so the matching free
+/// skips whatever has not been allocated yet.
+fn empty_loaded_inventory() -> FactoryWorldLoadedInventory {
+    FactoryWorldLoadedInventory {
+        inv_id: 0,
+        width: 0,
+        name: ptr::null_mut(),
+        size: 0,
+        item_count: 0,
+        item_slots: ptr::null_mut(),
+        item_data: ptr::null_mut(),
+        item_lens: ptr::null_mut(),
+    }
+}
+
+/// Fill one loaded-inventory slot. Each array is fully initialized then
+/// published to `slot` immediately, so on failure (OOM / interior NUL)
+/// `factory_world_player_load_free` releases the partial fill: the free skips
+/// null fields, and a published array is always safe to walk.
+unsafe fn fill_loaded_inventory(
+    inv: &InventoryLoad,
+    slot: &mut FactoryWorldLoadedInventory,
+) -> bool {
+    slot.inv_id = inv.inv_id;
+    slot.width = inv.width;
+    slot.size = inv.size;
+    let Some(name) = alloc_cstring(&inv.name) else {
+        return false;
+    };
+    slot.name = name;
+    let n = inv.items.len();
+    slot.item_count = n as u32;
+    if n == 0 {
+        return true;
+    }
+    let Ok(slots_layout) = Layout::array::<i32>(n) else {
+        return false;
+    };
+    let slots = alloc(slots_layout) as *mut i32;
+    if slots.is_null() {
+        return false;
+    }
+    for (j, (s, _)) in inv.items.iter().enumerate() {
+        *slots.add(j) = *s;
+    }
+    slot.item_slots = slots;
+    let Ok(lens_layout) = Layout::array::<usize>(n) else {
+        return false;
+    };
+    let lens = alloc(lens_layout) as *mut usize;
+    if lens.is_null() {
+        return false;
+    }
+    for (j, (_, b)) in inv.items.iter().enumerate() {
+        *lens.add(j) = b.len();
+    }
+    slot.item_lens = lens;
+    let Ok(data_layout) = Layout::array::<*mut u8>(n) else {
+        return false;
+    };
+    let datas = alloc(data_layout) as *mut *mut u8;
+    if datas.is_null() {
+        return false;
+    }
+    for j in 0..n {
+        *datas.add(j) = ptr::null_mut();
+    }
+    slot.item_data = datas;
+    for (j, (_, b)) in inv.items.iter().enumerate() {
+        let d = alloc_bytes(b);
+        if d.is_null() && !b.is_empty() {
+            return false;
+        }
+        *datas.add(j) = d;
+    }
+    true
 }
 
 unsafe fn write_loaded_player(data: &PlayerLoadData, out: *mut FactoryWorldLoadedPlayer) -> bool {
@@ -1247,87 +1470,67 @@ unsafe fn write_loaded_player(data: &PlayerLoadData, out: *mut FactoryWorldLoade
     o.meta_values = ptr::null_mut();
 
     if !data.inventories.is_empty() {
-        let Ok(layout) = Layout::array::<FactoryWorldLoadedInventory>(data.inventories.len())
-        else {
+        let count = data.inventories.len();
+        let Ok(layout) = Layout::array::<FactoryWorldLoadedInventory>(count) else {
             return false;
         };
         let invs = alloc(layout) as *mut FactoryWorldLoadedInventory;
-        for i in 0..data.inventories.len() {
-            *invs.add(i) = ptr::read(&FactoryWorldLoadedInventory {
-                inv_id: 0,
-                width: 0,
-                name: ptr::null_mut(),
-                size: 0,
-                item_count: 0,
-                item_slots: ptr::null_mut(),
-                item_data: ptr::null_mut(),
-                item_lens: ptr::null_mut(),
-            });
+        if invs.is_null() {
+            return false;
         }
+        for i in 0..count {
+            ptr::write(invs.add(i), empty_loaded_inventory());
+        }
+        // Publish before filling so the error paths below release a partial
+        // fill through `factory_world_player_load_free(out)`.
+        o.inventory_count = count as u32;
+        o.inventories = invs;
         for (i, inv) in data.inventories.iter().enumerate() {
-            let slot = &mut *invs.add(i);
-            slot.inv_id = inv.inv_id;
-            slot.width = inv.width;
-            slot.size = inv.size;
-            slot.name = match alloc_cstring(&inv.name) {
-                Some(p) => p,
-                None => {
-                    factory_world_player_load_free(out);
-                    return false;
-                }
-            };
-            let n = inv.items.len();
-            slot.item_count = n as u32;
-            if n > 0 {
-                // slots (i32 array)
-                if let Ok(l) = Layout::array::<i32>(n) {
-                    let p = alloc(l) as *mut i32;
-                    for (j, (s, _)) in inv.items.iter().enumerate() {
-                        *p.add(j) = *s;
-                    }
-                    slot.item_slots = p;
-                }
-                // lens (usize array) + data (blob array)
-                if let Ok(l) = Layout::array::<usize>(n) {
-                    let lp = alloc(l) as *mut usize;
-                    for (j, (_, b)) in inv.items.iter().enumerate() {
-                        *lp.add(j) = b.len();
-                    }
-                    slot.item_lens = lp;
-                }
-                if let Ok(l) = Layout::array::<*mut u8>(n) {
-                    let dp = alloc(l) as *mut *mut u8;
-                    for (j, (_, b)) in inv.items.iter().enumerate() {
-                        *dp.add(j) = alloc_bytes(b);
-                    }
-                    slot.item_data = dp;
-                }
+            if !fill_loaded_inventory(inv, &mut *invs.add(i)) {
+                factory_world_player_load_free(out);
+                return false;
             }
         }
-        o.inventory_count = data.inventories.len() as u32;
-        o.inventories = invs;
     }
 
     if !data.metadata.is_empty() {
         let m = data.metadata.len();
-        if let Ok(l) = Layout::array::<*mut c_char>(m) {
-            let kp = alloc(l) as *mut *mut c_char;
-            let vp = alloc(l) as *mut *mut c_char;
-            for (j, (k, v)) in data.metadata.iter().enumerate() {
-                match (alloc_cstring(k), alloc_cstring(v)) {
-                    (Some(kc), Some(vc)) => {
-                        *kp.add(j) = kc;
-                        *vp.add(j) = vc;
-                    }
-                    _ => {
-                        factory_world_player_load_free(out);
-                        return false;
-                    }
-                }
+        let Ok(layout) = Layout::array::<*mut c_char>(m) else {
+            factory_world_player_load_free(out);
+            return false;
+        };
+        let keys = alloc(layout) as *mut *mut c_char;
+        let values = alloc(layout) as *mut *mut c_char;
+        if keys.is_null() || values.is_null() {
+            if !keys.is_null() {
+                dealloc(keys as *mut u8, layout);
             }
-            o.meta_keys = kp;
-            o.meta_values = vp;
-            o.meta_count = m as u32;
+            if !values.is_null() {
+                dealloc(values as *mut u8, layout);
+            }
+            factory_world_player_load_free(out);
+            return false;
+        }
+        for j in 0..m {
+            *keys.add(j) = ptr::null_mut();
+            *values.add(j) = ptr::null_mut();
+        }
+        // Publish before filling (same reason as the inventories above): the
+        // free walks `meta_count` slots and skips the null ones.
+        o.meta_keys = keys;
+        o.meta_values = values;
+        o.meta_count = m as u32;
+        for (j, (k, v)) in data.metadata.iter().enumerate() {
+            let Some(kc) = alloc_cstring(k) else {
+                factory_world_player_load_free(out);
+                return false;
+            };
+            *keys.add(j) = kc;
+            let Some(vc) = alloc_cstring(v) else {
+                factory_world_player_load_free(out);
+                return false;
+            };
+            *values.add(j) = vc;
         }
     }
     true
@@ -1344,25 +1547,28 @@ pub unsafe extern "C" fn factory_world_player_load(
     name: *const c_char,
     out: *mut FactoryWorldLoadedPlayer,
 ) -> c_int {
-    let Some(h) = handle.as_ref() else {
-        return ERR_INVALID;
-    };
-    // Serialize the single sqlite connection (rusqlite's Connection is
-    // !Sync — concurrent borrows panic): the server thread and the Emerge
-    // threads both call these entries.
-    let _storage_guard = super::storage_lock();
-    let Some(name) = c_str(name) else {
-        return ERR_INVALID;
-    };
-    if out.is_null() {
-        return ERR_INVALID;
-    }
-    match h.storage.load_player(&name) {
-        Ok(Some(data)) if write_loaded_player(&data, out) => OK,
-        Ok(Some(_)) => ERR_INVALID,
-        Ok(None) => ABSENT,
-        Err(_) => ERR_IO,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle.as_ref() else {
+            return ERR_INVALID;
+        };
+        // Serialize the single sqlite connection (rusqlite's Connection is
+        // !Sync — concurrent borrows panic): the server thread and the Emerge
+        // threads both call these entries.
+        let _storage_guard = super::storage_lock();
+        let Some(name) = c_str(name) else {
+            return ERR_INVALID;
+        };
+        if out.is_null() {
+            return ERR_INVALID;
+        }
+        match h.storage.load_player(&name) {
+            Ok(Some(data)) if write_loaded_player(&data, out) => OK,
+            Ok(Some(_)) => ERR_INVALID,
+            Ok(None) => ABSENT,
+            Err(_) => ERR_IO,
+        }
+    }))
+    .unwrap_or(ERR_IO)
 }
 
 /// Free a `FactoryWorldLoadedPlayer` returned by `factory_world_player_load`.
@@ -1371,93 +1577,84 @@ pub unsafe extern "C" fn factory_world_player_load(
 /// `player` was returned by `factory_world_player_load` and not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn factory_world_player_load_free(player: *mut FactoryWorldLoadedPlayer) {
-    if player.is_null() {
-        return;
-    }
-    let o = &mut *player;
-    let inv_count = o.inventory_count as usize;
-    if inv_count > 0 && !o.inventories.is_null() {
-        if let Ok(layout) = Layout::array::<FactoryWorldLoadedInventory>(inv_count) {
-            for i in 0..inv_count {
-                let inv = &mut *o.inventories.add(i);
-                if !inv.name.is_null() {
-                    drop(CString::from_raw(inv.name));
-                    inv.name = ptr::null_mut();
-                }
-                let n = inv.item_count as usize;
-                if n > 0 {
-                    if !inv.item_slots.is_null() {
-                        if let Ok(l) = Layout::array::<i32>(n) {
-                            dealloc(inv.item_slots as *mut u8, l);
-                        }
-                        inv.item_slots = ptr::null_mut();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if player.is_null() {
+            return;
+        }
+        let o = &mut *player;
+        let inv_count = o.inventory_count as usize;
+        if inv_count > 0 && !o.inventories.is_null() {
+            if let Ok(layout) = Layout::array::<FactoryWorldLoadedInventory>(inv_count) {
+                for i in 0..inv_count {
+                    let inv = &mut *o.inventories.add(i);
+                    if !inv.name.is_null() {
+                        drop(CString::from_raw(inv.name));
+                        inv.name = ptr::null_mut();
                     }
-                    if !inv.item_lens.is_null() {
-                        if let Ok(l) = Layout::array::<usize>(n) {
-                            let lens = std::slice::from_raw_parts(inv.item_lens, n);
-                            if !inv.item_data.is_null() {
-                                if let Ok(dl) = Layout::array::<*mut u8>(n) {
-                                    let datas = std::slice::from_raw_parts(inv.item_data, n);
-                                    for (j, d) in datas.iter().enumerate() {
-                                        if !d.is_null() && j < lens.len() {
-                                            if let Ok(bl) = Layout::from_size_align(lens[j], 1) {
-                                                dealloc(*d, bl);
+                    let n = inv.item_count as usize;
+                    if n > 0 {
+                        if !inv.item_slots.is_null() {
+                            if let Ok(l) = Layout::array::<i32>(n) {
+                                dealloc(inv.item_slots as *mut u8, l);
+                            }
+                            inv.item_slots = ptr::null_mut();
+                        }
+                        if !inv.item_lens.is_null() {
+                            if let Ok(l) = Layout::array::<usize>(n) {
+                                let lens = std::slice::from_raw_parts(inv.item_lens, n);
+                                if !inv.item_data.is_null() {
+                                    if let Ok(dl) = Layout::array::<*mut u8>(n) {
+                                        let datas = std::slice::from_raw_parts(inv.item_data, n);
+                                        for (j, d) in datas.iter().enumerate() {
+                                            if !d.is_null() && j < lens.len() {
+                                                if let Ok(bl) = Layout::from_size_align(lens[j], 1)
+                                                {
+                                                    dealloc(*d, bl);
+                                                }
                                             }
                                         }
+                                        dealloc(inv.item_data as *mut u8, dl);
                                     }
-                                    dealloc(inv.item_data as *mut u8, dl);
                                 }
+                                dealloc(inv.item_lens as *mut u8, l);
                             }
-                            dealloc(inv.item_lens as *mut u8, l);
+                            inv.item_lens = ptr::null_mut();
+                            inv.item_data = ptr::null_mut();
                         }
-                        inv.item_lens = ptr::null_mut();
-                        inv.item_data = ptr::null_mut();
                     }
                 }
-            }
-            dealloc(o.inventories as *mut u8, layout);
-        }
-    }
-    let m = o.meta_count as usize;
-    if m > 0 {
-        if let Ok(l) = Layout::array::<*mut c_char>(m) {
-            if !o.meta_keys.is_null() {
-                for i in 0..m {
-                    let p = *o.meta_keys.add(i);
-                    if !p.is_null() {
-                        drop(CString::from_raw(p));
-                    }
-                }
-                dealloc(o.meta_keys as *mut u8, l);
-                o.meta_keys = ptr::null_mut();
-            }
-            if !o.meta_values.is_null() {
-                for i in 0..m {
-                    let p = *o.meta_values.add(i);
-                    if !p.is_null() {
-                        drop(CString::from_raw(p));
-                    }
-                }
-                dealloc(o.meta_values as *mut u8, l);
-                o.meta_values = ptr::null_mut();
+                dealloc(o.inventories as *mut u8, layout);
             }
         }
-    }
-    o.inventory_count = 0;
-    o.inventories = ptr::null_mut();
-    o.meta_count = 0;
-}
-
-/// Expose the raw connection for advanced/test use (increment 2 validation).
-///
-/// # Safety
-/// `handle` valid.
-#[no_mangle]
-pub unsafe extern "C" fn factory_world_connection_ptr(handle: *mut WorldHandle) -> *mut Connection {
-    match handle.as_ref() {
-        Some(h) => h.storage.connection() as *const Connection as *mut Connection,
-        None => ptr::null_mut(),
-    }
+        let m = o.meta_count as usize;
+        if m > 0 {
+            if let Ok(l) = Layout::array::<*mut c_char>(m) {
+                if !o.meta_keys.is_null() {
+                    for i in 0..m {
+                        let p = *o.meta_keys.add(i);
+                        if !p.is_null() {
+                            drop(CString::from_raw(p));
+                        }
+                    }
+                    dealloc(o.meta_keys as *mut u8, l);
+                    o.meta_keys = ptr::null_mut();
+                }
+                if !o.meta_values.is_null() {
+                    for i in 0..m {
+                        let p = *o.meta_values.add(i);
+                        if !p.is_null() {
+                            drop(CString::from_raw(p));
+                        }
+                    }
+                    dealloc(o.meta_values as *mut u8, l);
+                    o.meta_values = ptr::null_mut();
+                }
+            }
+        }
+        o.inventory_count = 0;
+        o.inventories = ptr::null_mut();
+        o.meta_count = 0;
+    }));
 }
 
 #[cfg(test)]
@@ -1523,6 +1720,21 @@ mod tests {
             },
             0
         );
+        // Fail-closed error path: a NEGATIVE return (never confusable with
+        // a count) and out_count zeroed — no stale count on error.
+        let mut stale = 99usize;
+        let st = unsafe {
+            factory_world_map_list_blocks(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut stale,
+            )
+        };
+        assert!(st < 0, "error returns must be negative, got {st}");
+        assert_eq!(stale, 0, "out_count is zeroed on error");
         unsafe { factory_world_destroy(h) };
     }
 
@@ -1783,6 +1995,293 @@ mod tests {
         assert_eq!(gk, wk);
         unsafe { factory_world_modstorage_free_keys(&mut keys) };
         assert!(keys.items.is_null());
+        unsafe { factory_world_destroy(h) };
+    }
+
+    #[test]
+    fn slice_or_empty_never_builds_a_null_slice() {
+        // null + 0 must map to the shared empty slice, never to
+        // from_raw_parts(null, 0) which is UB even for len == 0.
+        assert!(unsafe { slice_or_empty::<u8>(ptr::null(), 0) }.is_empty());
+        let b = b"abc";
+        assert!(unsafe { slice_or_empty(b.as_ptr(), 0) }.is_empty());
+        assert_eq!(unsafe { slice_or_empty(b.as_ptr(), 3) }, b"abc");
+    }
+
+    #[test]
+    fn map_save_block_accepts_null_with_zero_len() {
+        let dir = TempDir::new("mapnull");
+        let h = open(&dir);
+        // null data with len 0 is a valid empty block, not UB.
+        assert_eq!(
+            unsafe { factory_world_map_save_block(h, 1, 2, 3, ptr::null(), 0) },
+            OK
+        );
+        // null data with len > 0 is still rejected.
+        assert_eq!(
+            unsafe { factory_world_map_save_block(h, 1, 2, 3, ptr::null(), 4) },
+            ERR_INVALID
+        );
+        // The empty block round-trips as an empty blob.
+        let mut len = 99usize;
+        assert_eq!(
+            unsafe { factory_world_map_load_block(h, 1, 2, 3, ptr::null_mut(), 0, &mut len) },
+            OK
+        );
+        assert_eq!(len, 0);
+        unsafe { factory_world_destroy(h) };
+    }
+
+    #[test]
+    fn modstorage_accepts_null_with_zero_len() {
+        let dir = TempDir::new("modnull");
+        let h = open(&dir);
+        let modname = CString::new("alpha").unwrap();
+        // Empty key + empty value via null pointers: valid, no UB.
+        assert_eq!(
+            unsafe {
+                factory_world_modstorage_set(h, modname.as_ptr(), ptr::null(), 0, ptr::null(), 0)
+            },
+            OK
+        );
+        assert_eq!(
+            unsafe { factory_world_modstorage_has(h, modname.as_ptr(), ptr::null(), 0) },
+            OK
+        );
+        let mut len = 99usize;
+        assert_eq!(
+            unsafe {
+                factory_world_modstorage_get(
+                    h,
+                    modname.as_ptr(),
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    &mut len,
+                )
+            },
+            OK
+        );
+        assert_eq!(len, 0);
+        // null with a non-zero length is still rejected.
+        assert_eq!(
+            unsafe {
+                factory_world_modstorage_set(h, modname.as_ptr(), ptr::null(), 1, ptr::null(), 0)
+            },
+            ERR_INVALID
+        );
+        // Bulk reads over the empty blob: null data + len 0 is the convention.
+        let mut entries: FactoryWorldModEntryList = FactoryWorldModEntryList {
+            count: 0,
+            entries: ptr::null_mut(),
+        };
+        assert_eq!(
+            unsafe { factory_world_modstorage_get_entries(h, modname.as_ptr(), &mut entries) },
+            OK
+        );
+        assert_eq!(entries.count, 1);
+        let e = unsafe { &*entries.entries };
+        assert!(e.key.data.is_null() && e.key.len == 0);
+        assert!(e.value.data.is_null() && e.value.len == 0);
+        unsafe { factory_world_modstorage_free_entries(&mut entries) };
+        assert_eq!(
+            unsafe { factory_world_modstorage_remove(h, modname.as_ptr(), ptr::null(), 0) },
+            OK
+        );
+        assert_eq!(
+            unsafe { factory_world_modstorage_has(h, modname.as_ptr(), ptr::null(), 0) },
+            ABSENT
+        );
+        unsafe { factory_world_destroy(h) };
+    }
+
+    fn empty_player(name: *const c_char) -> FactoryWorldPlayer {
+        FactoryWorldPlayer {
+            name,
+            pitch: 0.0,
+            yaw: 0.0,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            hp: 20,
+            breath: 10,
+            inventory_count: 0,
+            inventories: ptr::null(),
+            meta_count: 0,
+            meta_keys: ptr::null(),
+            meta_values: ptr::null(),
+        }
+    }
+
+    #[test]
+    fn player_save_rejects_null_arrays_with_nonzero_counts() {
+        let dir = TempDir::new("playernull");
+        let h = open(&dir);
+        let name = CString::new("p").unwrap();
+
+        // Sanity: zero counts with null arrays is the valid empty player.
+        let p = empty_player(name.as_ptr());
+        assert_eq!(unsafe { factory_world_player_save(h, &p) }, OK);
+
+        // inventory_count > 0 with null inventories: invalid, no OOB read.
+        let mut p = empty_player(name.as_ptr());
+        p.inventory_count = 1;
+        assert_eq!(unsafe { factory_world_player_save(h, &p) }, ERR_INVALID);
+
+        // meta_count > 0 with null meta_keys / meta_values.
+        let mut p = empty_player(name.as_ptr());
+        p.meta_count = 1;
+        assert_eq!(unsafe { factory_world_player_save(h, &p) }, ERR_INVALID);
+        let mk = CString::new("k").unwrap();
+        let keys = [mk.as_ptr()];
+        let mut p = empty_player(name.as_ptr());
+        p.meta_count = 1;
+        p.meta_keys = keys.as_ptr();
+        p.meta_values = ptr::null();
+        assert_eq!(unsafe { factory_world_player_save(h, &p) }, ERR_INVALID);
+
+        // item_count > 0 with null item arrays inside an inventory.
+        let inv = FactoryWorldInventory {
+            inv_id: 0,
+            width: 1,
+            name: ptr::null(),
+            size: 1,
+            item_count: 1,
+            item_slots: ptr::null(),
+            item_data: ptr::null(),
+            item_lens: ptr::null(),
+        };
+        let mut p = empty_player(name.as_ptr());
+        p.inventory_count = 1;
+        p.inventories = &inv;
+        assert_eq!(unsafe { factory_world_player_save(h, &p) }, ERR_INVALID);
+
+        // Only item_slots null (the other two arrays valid): still invalid.
+        let datas: [*const u8; 1] = [b"x".as_ptr()];
+        let lens = [1usize];
+        let inv = FactoryWorldInventory {
+            inv_id: 0,
+            width: 1,
+            name: ptr::null(),
+            size: 1,
+            item_count: 1,
+            item_slots: ptr::null(),
+            item_data: datas.as_ptr(),
+            item_lens: lens.as_ptr(),
+        };
+        let mut p = empty_player(name.as_ptr());
+        p.inventory_count = 1;
+        p.inventories = &inv;
+        assert_eq!(unsafe { factory_world_player_save(h, &p) }, ERR_INVALID);
+
+        // All arrays valid but a null item data pointer: still invalid.
+        let slots = [0i32];
+        let datas: [*const u8; 1] = [ptr::null()];
+        let lens = [0usize];
+        let inv = FactoryWorldInventory {
+            inv_id: 0,
+            width: 1,
+            name: ptr::null(),
+            size: 1,
+            item_count: 1,
+            item_slots: slots.as_ptr(),
+            item_data: datas.as_ptr(),
+            item_lens: lens.as_ptr(),
+        };
+        let mut p = empty_player(name.as_ptr());
+        p.inventory_count = 1;
+        p.inventories = &inv;
+        assert_eq!(unsafe { factory_world_player_save(h, &p) }, ERR_INVALID);
+
+        unsafe { factory_world_destroy(h) };
+    }
+
+    #[test]
+    fn player_load_empty_inventories_and_meta() {
+        let dir = TempDir::new("playerempty");
+        let h = open(&dir);
+        let name = CString::new("p").unwrap();
+        let p = empty_player(name.as_ptr());
+        assert_eq!(unsafe { factory_world_player_save(h, &p) }, OK);
+
+        let mut out: FactoryWorldLoadedPlayer = FactoryWorldLoadedPlayer {
+            pitch: 0.0,
+            yaw: 0.0,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            hp: 0,
+            breath: 0,
+            inventory_count: 0,
+            inventories: ptr::null_mut(),
+            meta_count: 0,
+            meta_keys: ptr::null_mut(),
+            meta_values: ptr::null_mut(),
+        };
+        assert_eq!(
+            unsafe { factory_world_player_load(h, name.as_ptr(), &mut out) },
+            OK
+        );
+        assert_eq!(out.hp, 20);
+        assert_eq!(out.inventory_count, 0);
+        assert!(out.inventories.is_null());
+        assert_eq!(out.meta_count, 0);
+        assert!(out.meta_keys.is_null() && out.meta_values.is_null());
+        unsafe { factory_world_player_load_free(&mut out) };
+        unsafe { factory_world_destroy(h) };
+    }
+
+    #[test]
+    fn auth_input_rejects_null_privs_with_nonzero_count() {
+        let dir = TempDir::new("authnull");
+        let h = open(&dir);
+        let name = CString::new("nerzhul").unwrap();
+        let pass = CString::new("hashed").unwrap();
+
+        // priv_count > 0 with privs == null must fail closed, not silently
+        // mean "zero privileges".
+        let input = FactoryWorldAuthInput {
+            name: name.as_ptr(),
+            password: pass.as_ptr(),
+            last_login: 0,
+            priv_count: 1,
+            privs: ptr::null(),
+        };
+        let mut id = 0u64;
+        assert_eq!(
+            unsafe { factory_world_auth_create(h, &input, &mut id) },
+            ERR_INVALID
+        );
+        assert_eq!(
+            unsafe { factory_world_auth_save(h, 1, &input) },
+            ERR_INVALID
+        );
+
+        // The rejected create must not have persisted anything.
+        let mut out: FactoryWorldAuthEntry = FactoryWorldAuthEntry {
+            id: 0,
+            name: ptr::null_mut(),
+            password: ptr::null_mut(),
+            last_login: 0,
+            priv_count: 0,
+            privs: ptr::null_mut(),
+        };
+        assert_eq!(
+            unsafe { factory_world_auth_get(h, name.as_ptr(), &mut out) },
+            ABSENT
+        );
+
+        // priv_count == 0 with null privs remains the valid "no privileges".
+        let input = FactoryWorldAuthInput {
+            name: name.as_ptr(),
+            password: pass.as_ptr(),
+            last_login: 0,
+            priv_count: 0,
+            privs: ptr::null(),
+        };
+        assert_eq!(unsafe { factory_world_auth_create(h, &input, &mut id) }, OK);
+        assert!(id > 0);
         unsafe { factory_world_destroy(h) };
     }
 }

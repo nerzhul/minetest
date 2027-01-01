@@ -16,6 +16,16 @@ adapter. When Rust replaces a path, delete obsolete C++ hooks, classification ta
 and FFI and update call sites/tests in the same change. Add world migration only when saved IDs
 or save layouts change; hook/FFI removal alone does not require one.
 
+> **Status update (2027-01-01).** Per the roadmap feature register: natural water liquids are
+> landed; **F20 oil-field biome/finite oil, F21 pumping/refining, F22 gangue terrain, F23
+> geological scanner, F25 weather and F26 hydro are NOT started** (the F26 hydro section of
+> this document is still pending). Landed around them since this guide's last update: the
+> 2026-12-30 inventory migration (A1–A3), the sounds wave (S1–S5) and the remediation
+> sessions 1–4 (persistence crash-safety + recovery hardening relevant to §0.4–§0.6 below,
+> live `f11_chains` PASS 2027-01-01). Suites: Rust **549/549**, Catch2 `[factuanti]` 51 cases
+> 42/9 + `[factuanti_e2e]` 19 cases 9/10. Status authority: `factuanti-roadmap.md` §3–§6;
+> architecture backlog: `factuanti-architecture-remediation.md` §2.
+
 ---
 
 ## 0. Cross-cutting contracts (read before implementing any feature)

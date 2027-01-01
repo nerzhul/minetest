@@ -193,7 +193,10 @@ impl PowerNetwork {
         if self.total_demand == 0 {
             self.satisfaction = 1.0;
         } else {
-            let available = self.total_production + self.total_charge;
+            // Satisfaction must reflect the power deliverable THIS tick:
+            // production plus what the batteries can actually discharge
+            // (capped by CHARGE_RATE_PER_TICK), never their stored stock.
+            let available = self.total_production + self.total_charge.min(CHARGE_RATE_PER_TICK);
             self.satisfaction = if available >= self.total_demand {
                 1.0
             } else {

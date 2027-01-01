@@ -61,6 +61,12 @@ pub fn load_all_crafts() -> Vec<CraftDef> {
         // purifier sits on the first-ingot critical path, the generator stays
         // the grid-max power source).
         craft("factuanti:furnace_mk1", 1, &[("factuanti:stone", 8)]),
+        // MK2 upgrade path (placeholder balance: mk1 + extra stone).
+        craft(
+            "factuanti:furnace_mk2",
+            1,
+            &[("factuanti:furnace_mk1", 1), ("factuanti:stone", 4)],
+        ),
         craft("factuanti:chest", 1, &[("factuanti:stone", 4)]),
         craft("factuanti:generator_coal", 1, &[("factuanti:stone", 9)]),
         craft("factuanti:purifier_mk1", 1, &[("factuanti:stone", 6)]),
